@@ -72,6 +72,8 @@ function format(event: EngineEvent, prefix: string): string {
       return `${prefix} [cancel] no cancelUrl — legacy stop-polling runId=${id(event.runId)}`;
     case 'zombie-reaped':
       return `${prefix} reaped ${event.count} zombie lock(s) older than ${fmtTime(event.olderThan)}`;
+    case 'orphaned-run':
+      return `${prefix} failed orphaned run ${event.taskName} run=${id(event.runId)} started=${fmtTime(event.startedAt)}`;
     case 'recovered-orphans':
       return `${prefix} recovered ${event.count} orphaned run(s), released ${event.clearedLocks} lock(s)`;
     case 'retention-pruned':

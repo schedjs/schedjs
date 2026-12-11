@@ -151,9 +151,9 @@ describe('toTasks', () => {
     expect(tasks[0]!.timeoutMs).toBe(3_600_000);
   });
 
-  it('defaults task-level timeoutMs to -1 when absent (never auto-terminate)', () => {
+  it('defaults task-level timeoutMs to null when absent (the engine ceiling guards the run)', () => {
     const tasks = toTasks([{ name: 'a', schedules: [{ cron: '0 9 * * *' }], config: { url: 'http://x' } }], NOON);
-    expect(tasks[0]!.timeoutMs).toBe(-1);
+    expect(tasks[0]!.timeoutMs).toBeNull();
   });
 
   it('rejects task-level timeoutMs: 0, negatives other than -1, NaN, and strings', () => {
@@ -730,10 +730,10 @@ describe('syncTasks', () => {
     );
     expect((await storage.getTask('sync'))!.timeoutMs).toBe(-1);
 
-    // absent in the file = -1 default (never auto-terminate) — the operator
-    // contract: no need to write timeoutMs for the safe default
+    // absent in the file = null = the engine ceiling (issue:251) — an explicit
+    // -1 is the operator's opt-out from every ceiling
     await syncTasks(storage, [{ name: 'sync', schedules: [{ interval: 'every 5 minutes' }], config: { url: 'http://x' } }], NOON);
-    expect((await storage.getTask('sync'))!.timeoutMs).toBe(-1);
+    expect((await storage.getTask('sync'))!.timeoutMs).toBeNull();
   });
 
   it('does not touch runtime pause/disabled flags (task or schedule)', async () => {

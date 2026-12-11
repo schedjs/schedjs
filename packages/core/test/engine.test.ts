@@ -686,7 +686,7 @@ describe('engine — policy inheritance (slice 3)', () => {
       disabled: false,
       fileManaged: true,
     });
-    const ops = createTaskOps(storage);
+    const ops = createTaskOps(storage, { now: () => NOON });
     await ops.pauseTask('task-a'); // family stop
     const { runner, calls } = makeRunner();
     const engine = createEngine({ storage, runner, now: () => NOON, maxConcurrent: 2 });
@@ -694,16 +694,20 @@ describe('engine — policy inheritance (slice 3)', () => {
     expect(calls).toHaveLength(0); // neither schedule fired
 
     await ops.resumeTask('task-a'); // clears ONLY the task level
+    // issue:251 — the resume re-plans the overdue slots to their next FUTURE one
+    // (a repair window must not replay a stale payload): no catch-up fire.
     await engine.runOnce(new Date('2026-08-16T12:00:01Z'));
+    expect(calls).toHaveLength(0);
+    await engine.runOnce(new Date('2026-08-16T12:01:00Z')); // next interval slot
     expect(calls).toHaveLength(1); // ceiling 1: the first schedule fires, its sibling waits
-    await engine.runOnce(new Date('2026-08-16T12:00:02Z'));
+    await engine.runOnce(new Date('2026-08-16T12:02:00Z'));
     expect(calls).toHaveLength(2); // sibling fires once the first completed
   });
 
   it('pause AND: schedule.paused stops one instance; resumeSchedule clears only its own level', async () => {
     const storage = new MemoryStorage();
     await seedTask(storage, makeTask({ nextRunAt: new Date('2026-08-16T11:59:00Z') }));
-    const ops = createTaskOps(storage);
+    const ops = createTaskOps(storage, { now: () => NOON });
     await ops.pauseTask('task-a'); // task paused
     await ops.pauseSchedule('task-a'); // schedule also paused
     await ops.resumeTask('task-a'); // task level cleared — schedule level still paused
@@ -713,7 +717,9 @@ describe('engine — policy inheritance (slice 3)', () => {
     expect(calls).toHaveLength(0); // still paused at the schedule level
 
     await ops.resumeSchedule('task-a');
-    await engine.runOnce(new Date('2026-08-16T12:00:01Z'));
+    await engine.runOnce(new Date('2026-08-16T12:00:01Z')); // slot skipped on purpose (issue:251)
+    expect(calls).toHaveLength(0);
+    await engine.runOnce(new Date('2026-08-17T09:00:00Z')); // the next cron slot ('0 9 * * *')
     expect(calls).toHaveLength(1);
   });
 
@@ -1851,6 +1857,27 @@ describe('engine — async accepted + poll loop', () => {
     expect((await storage.getSchedule('task-a'))!.failCount).toBe(1);
   });
 
+  it('a sync run with no timeoutMs is capped by the engine ceiling (issue:251: unset ≠ forever)', async () => {
+    const storage = new MemoryStorage();
+    await seedTask(storage, makeTask({ timeoutMs: null, nextRunAt: new Date('2026-08-16T11:59:00Z') }));
+    const { runner } = makeRunner(
+      (_t, _id, _at, hooks) =>
+        new Promise((_resolve, reject) => {
+          hooks?.signal?.addEventListener('abort', () =>
+            reject(Object.assign(new Error('aborted'), { name: 'AbortError' })),
+          );
+        }),
+    );
+    const engine = createEngine({ storage, runner, now: () => NOON, pollTimeoutMs: 40 });
+
+    await engine.runOnce();
+
+    const [run] = [...storage.runs.values()];
+    expect(run!.status).toBe('failed');
+    expect(run!.error).toContain('run timeout after 40ms');
+    expect((await storage.getSchedule('task-a'))!.lockedAt).toBeNull(); // slot freed — the next window can run
+  });
+
   it('timeoutMs: -1 lets a sync run finish on its own (no deadline, no abort)', async () => {
     const storage = new MemoryStorage();
     await seedTask(storage, makeTask({ timeoutMs: -1, nextRunAt: new Date('2026-08-16T11:59:00Z') }));
@@ -2470,6 +2497,138 @@ describe('engine — startup recovery (recoverOrphanRuns)', () => {
     const engine = createEngine({ storage, runner: makeRunner().runner, now: () => NOON, onEvent: (e) => events.push(e) });
     expect(await engine.recoverOrphanRuns()).toBe(0);
     expect(events).toHaveLength(0);
+  });
+});
+
+describe('engine — orphan sweep without a restart (issue:251)', () => {
+  // Every in-flight run owns its schedule lock; a live owner keeps it fresh
+  // (`lockHeartbeatMs`), a dead one stops — so lock freshness is the ownership
+  // proof the sweep relies on. `lockAge` seeds that state.
+  const seedRun = async (
+    storage: MemoryStorage,
+    lockAge: 'stale' | 'fresh' | null,
+    over: Record<string, unknown> = {},
+  ): Promise<void> => {
+    await storage.createSchedule(
+      makeSchedule({
+        id: 'sched-1',
+        lockedAt:
+          lockAge === null
+            ? null
+            : new Date(lockAge === 'fresh' ? '2026-08-16T11:59:00Z' : '2026-08-16T10:00:00Z'),
+      }),
+    );
+    await storage.createRun(staleRun(over));
+  };
+
+  const staleRun = (over: Record<string, unknown> = {}) => ({
+    id: 'stale',
+    taskName: 'a',
+    runner: 'http' as const,
+    startedAt: new Date('2026-08-16T09:00:00Z'),
+    finishedAt: null as Date | null,
+    status: 'running' as const,
+    data: null,
+    result: null,
+    error: null,
+    progress: null,
+    log: null,
+    artifacts: null,
+    workerRef: null,
+    attempt: 1,
+    trigger: 'schedule' as const,
+    triggeredBy: null,
+    scheduleId: 'sched-1' as string | null,
+    temporary: false,
+    retryOf: null,
+    ...over,
+  });
+
+  it('fails a stale run whose owner is gone (lock reaped or aged) and reports it', async () => {
+    const storage = new MemoryStorage();
+    await seedRun(storage, 'stale');
+    const events: EngineEvent[] = [];
+    const engine = createEngine({ storage, runner: makeRunner().runner, now: () => NOON, onEvent: (e) => events.push(e) });
+
+    expect(await engine.runOrphanSweep()).toBe(1);
+
+    const run = (await storage.getRun('stale'))!;
+    expect(run.status).toBe('failed');
+    expect(run.error).toContain('orphaned');
+    expect(run.finishedAt).not.toBeNull();
+    expect(events).toContainEqual({ type: 'orphaned-run', taskName: 'a', runId: 'stale', startedAt: new Date('2026-08-16T09:00:00Z') });
+  });
+
+  it('also sweeps a run whose lock was already cleared (the reap frees the lock, the sweep retires the run)', async () => {
+    const storage = new MemoryStorage();
+    await seedRun(storage, null);
+    const engine = createEngine({ storage, runner: makeRunner().runner, now: () => NOON });
+
+    expect(await engine.runOrphanSweep()).toBe(1);
+    expect((await storage.getRun('stale'))!.status).toBe('failed');
+  });
+
+  it('leaves a young run alone (a fresh row may belong to a live peer — the next pass decides)', async () => {
+    const storage = new MemoryStorage();
+    await seedRun(storage, 'stale', { startedAt: new Date('2026-08-16T11:59:00Z') }); // 1 min old
+    const engine = createEngine({ storage, runner: makeRunner().runner, now: () => NOON });
+
+    expect(await engine.runOrphanSweep()).toBe(0);
+    expect((await storage.getRun('stale'))!.status).toBe('running');
+  });
+
+  it('never touches a run this engine is polling (a live async run is not an orphan)', async () => {
+    const storage = new MemoryStorage();
+    await seedTask(storage, makeTask({ nextRunAt: new Date('2026-08-16T11:59:00Z') }));
+    const { runner } = makeRunner(async () => ({
+      status: 'accepted' as const,
+      statusUrl: 'http://worker:3000/status/r1',
+      pollIntervalMs: 3_600_000, // never polled inside this test
+    }));
+    const engine = createEngine({ storage, runner, now: () => NOON });
+    await engine.runOnce(); // accepted → queued + tracked
+    const runId = [...storage.runs.keys()][0]!;
+
+    expect(await engine.runOrphanSweep(new Date('2026-08-20T12:00:00Z'))).toBe(0);
+    expect((await storage.getRun(runId))!.status).toBe('queued');
+  });
+
+  it('sweeps a stale QUEUED run too (an accepted run whose worker died is just as dead)', async () => {
+    const storage = new MemoryStorage();
+    await seedRun(storage, 'stale', { status: 'queued' as const });
+    const engine = createEngine({ storage, runner: makeRunner().runner, now: () => NOON });
+
+    expect(await engine.runOrphanSweep()).toBe(1);
+    expect((await storage.getRun('stale'))!.status).toBe('failed');
+  });
+
+  it('never sweeps a MANUAL run (no schedule lock = no ownership proof, and it blocks no task)', async () => {
+    const storage = new MemoryStorage();
+    await storage.createRun(staleRun({ scheduleId: null, trigger: 'manual' as const, startedAt: new Date('2026-08-01T09:00:00Z') }));
+    const engine = createEngine({ storage, runner: makeRunner().runner, now: () => NOON });
+
+    expect(await engine.runOrphanSweep()).toBe(0);
+    expect((await storage.getRun('stale'))!.status).toBe('running');
+  });
+
+  it('leaves a run whose schedule lock is still fresh alone (a peer replica is refreshing it)', async () => {
+    const storage = new MemoryStorage();
+    await storage.createSchedule(makeSchedule({ lockedAt: new Date('2026-08-16T11:59:00Z') })); // 1 min old
+    await storage.createRun(staleRun({ scheduleId: 'sched-1' }));
+    const engine = createEngine({ storage, runner: makeRunner().runner, now: () => NOON });
+
+    expect(await engine.runOrphanSweep()).toBe(0);
+    expect((await storage.getRun('stale'))!.status).toBe('running');
+  });
+
+  it('runs on the watchdog pass — no restart and no operator action needed', async () => {
+    const storage = new MemoryStorage();
+    await seedRun(storage, 'stale');
+    const engine = createEngine({ storage, runner: makeRunner().runner, now: () => NOON });
+
+    await engine.runWatchdogOnce();
+
+    expect((await storage.getRun('stale'))!.status).toBe('failed');
   });
 });
 

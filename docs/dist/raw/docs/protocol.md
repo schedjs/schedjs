@@ -110,14 +110,17 @@ success (same doctrine as the stdio runners).
 - `accepted` without a `statusUrl`, or with an unresolvable one → run fails.
 - **Run deadline (task timeoutMs):** `> 0` force-fails the run after N ms
 from start (async: the per-task poll ceiling, overriding the global
-`pollTimeoutMs`; sync: abort via the runner's signal). Before failing, sched
+`pollTimeoutMs`; sync: abort via the runner's signal); omitted = the global
+`pollTimeoutMs` ceiling governs the run; `-1` = no ceiling at all. Before
+failing, sched
 **signals the worker to stop** when the accepted envelope advertised a
 `cancelUrl` — same `POST { runId }` as user cancel, so the worker halts at
 the next stage boundary *before* any further external mutations (a timed-out
 run must not keep publishing while the verdict says `failed`). A signal
 failure is appended to the run error (`cancel signal failed: <reason>`) so
-the operator knows the worker may still be running. `-1` (the default
-when omitted) = never auto-terminate — only manual cancel stops the run.
+the operator knows the worker may still be running. `-1` = never auto-terminate
+— only manual cancel stops the run; omitted = the engine's `pollTimeoutMs`
+ceiling applies (25 min by default).
 - **Transient poll errors are retried** (network errors, 5xx, 408/429 — 2
 retries by default, 500 ms apart) before the run is given up; permanent poll
 errors (4xx, non-envelope, unexpected status) fail immediately.
@@ -126,7 +129,7 @@ errors (4xx, non-envelope, unexpected status) fail immediately.
 the operator can tell a lost poll connection apart from a worker-reported
 terminal failure.
 - Poll errors (non-2xx after retries, malformed envelope, unexpected status) → run `failed`.
-- `pollTimeoutMs` (default 25 min, must be < `lockTtlMs` — 5 min margin under the 30 min default so the poll fails a hung async run before the zombie watchdog can re-dispatch it) caps a hung async run (a task with `timeoutMs: -1` opts out of every ceiling; its lock is kept fresh by the poll loop instead, so a long run never gets a parallel copy). On firing, sched **signals the worker to stop** via the accepted envelope's `cancelUrl` (same `POST { runId }` as user cancel) before failing the run — the worker halts at the next stage boundary, so a `failed` verdict is not contradicted by a worker that keeps mutating. A worker without a `cancelUrl` keeps the legacy stop-polling semantics (it may finish on its own). Configure it via `createEngine({ pollTimeoutMs })` in embedded mode, or `--poll-timeout SECONDS` / `DaemonOptions.pollTimeoutMs` in the daemon.
+- `pollTimeoutMs` (default 25 min, must be < `lockTtlMs` — 5 min margin under the 30 min default so the poll fails a hung async run before the zombie watchdog can re-dispatch it) caps a hung async run **and any run whose task omits timeoutMs** (one rule for sync and async; a task with `timeoutMs: -1` opts out of every ceiling; its lock is kept fresh by the poll loop instead, so a long run never gets a parallel copy). On firing, sched **signals the worker to stop** via the accepted envelope's `cancelUrl` (same `POST { runId }` as user cancel) before failing the run — the worker halts at the next stage boundary, so a `failed` verdict is not contradicted by a worker that keeps mutating. A worker without a `cancelUrl` keeps the legacy stop-polling semantics (it may finish on its own). Configure it via `createEngine({ pollTimeoutMs })` in embedded mode, or `--poll-timeout SECONDS` / `DaemonOptions.pollTimeoutMs` in the daemon.
 
 ## Worker examples by language
 

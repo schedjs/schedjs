@@ -162,6 +162,38 @@ The recovery fires the `recovered-orphans` engine event (see
 and is safe with the lock heartbeat: a heartbeat only lives in a live process, so
 at startup every lock is by definition orphaned.
 
+## Orphan sweep (no restart required)
+
+Startup recovery only helps if someone restarts the daemon. A long-lived process
+keeps a run left behind by a *dead worker* (deploy that recreated the container,
+OOM-killed child, wedged connection) `running` forever, and with the per-task
+claim the task never fires again — silently (issue:251: 7 days, `paused: false`,
+`nextRunAt` in the past, nothing logged).
+
+The watchdog therefore runs the **orphan sweep** on every pass
+(`engine.runOrphanSweep()`, `orphanAfterMs`, default = `lockTtlMs`):
+
+- any `running`/`queued` run that this engine is **not** tracking (no live
+sync-run registry entry, not in the poll queue) and that is older than
+`orphanAfterMs` → **failed**, `error: "orphaned run — no live worker holds it"`;
+- each one fires an `orphaned-run` engine event — the operator learns about it
+without reading the DB;
+- the zombie reap on the same pass releases the lock, so the next due slot runs.
+- **Ownership is the schedule lock**: an in-flight run always claims one, and its
+owner keeps it fresh (`lockHeartbeatMs` sync, the poll loop for async). The
+sweep only touches a run whose lock is gone (the zombie reap clears it on the
+same pass) or has aged past `lockTtlMs` — a peer replica's live run keeps its
+lock fresh and is never swept.
+- a run this process is tracking is never touched, and a run younger than the
+threshold is not judged yet.
+- a **manual** run (`scheduleId: null` — `POST /tasks/:name/run`, a retry) has no
+schedule lock, hence no ownership signal — it is never swept. It also blocks no
+task (overlap detection is registry based), so a stuck one is a history row the
+operator can cancel, not a silent dead task.
+
+Embedded mode: `createEngine({ orphanAfterMs: 10 * 60 * 1000 })` shortens the
+threshold; `engine.runOrphanSweep()` runs one pass on demand.
+
 ## Long runs and the lock heartbeat
 
 A **sync run longer than lockTtlMs** (default 30 min) would otherwise be reaped by
@@ -177,10 +209,10 @@ duplicate dispatch.
 watchdog reaps it on restart → the run re-dispatches. At-least-once intact.
 
 Trade-off: a *hung* sync run whose heartbeat still fires keeps its lock fresh — the
-heartbeat is liveness, not a timeout. The ceiling for a hung run stays at the
-**runner level** (process / docker / http / ssh `timeoutMs`); there is no engine-level
-sync timeout. If your sync workers have no runner timeout, a truly wedged worker
-blocks the task until the daemon restarts — set the runner timeouts.
+heartbeat is liveness, not a timeout. The ceiling for a hung run is the task
+`timeoutMs`, or the engine's `pollTimeoutMs` when the task does not set one
+(see [Run deadline](tasks#run-deadline-timeoutms)); a runner-level timeout
+(process / docker / http / ssh `config.timeoutMs`) caps the worker side as well.
 
 Async (`accepted`) runs get the same protection from the **poll loop**: while a run
 is in the poll queue, the loop refreshes its schedule lock every `lockHeartbeatMs`
@@ -188,7 +220,12 @@ the same way the sync heartbeat does. The poll loop is the run's liveness signal
 so a daemon that dies stops refreshing and the watchdog reaps the lock as before.
 
 On top of that, `pollTimeoutMs` (default 25 min) **must be < lockTtlMs** so a hung
-run is failed by the poll ceiling. A task with `timeoutMs: -1` deliberately opts out
+run is failed by the poll ceiling. The ceiling is enforced by **the run's own
+deadline timer**, not by the poll loop: a worker that vanishes mid-run (deploy
+recreates the container, its `statusUrl` answers 404 — or the run's task timeout
+expires while the poll loop itself is stuck) still gets the run closed `failed`.
+Neither a missing worker nor a worker-advertised `pollIntervalMs` postpones it.
+A task with `timeoutMs: -1` deliberately opts out
 of every ceiling — its run may live for hours; the heartbeat is what keeps the
 watchdog from re-dispatching a parallel copy of the same slot in the meantime
 (prod defect, books 2026-11-19: 11 overlapping `running` runs). If a task must never

@@ -387,6 +387,13 @@ POST /tasks/:name/pause    → pause the task
 POST /tasks/:name/resume   → resume the task
 ```
 
+`resume` re-plans the overdue slots of that task's schedules the way a queue
+resume does: a recurring slot that came due while the task was paused moves to
+the next **future** one (no catch-up storm), while a `once` slot or a pending
+retry stays due and plays once (a schedule with `nextRunAt: null` — one-shot
+already fired — stays as is). Without this a resume left `nextRunAt` in the
+past and the task never fired again (issue:251).
+
 `triggerTask` executes immediately through the runner and records run history — it works
 for paused/disabled tasks too (explicit manual trigger). A manual run updates the task's
 `lastRunId`/`lastRunAt` but never touches the schedule (`nextRunAt` stays put).
@@ -517,7 +524,9 @@ id, 400 on a bad rule/tz.
 
 `DELETE /schedules/:id` removes the schedule but **keeps its runs** — the audit trail
 survives. `POST /schedules/:id/pause|resume` toggles only the schedule-level flag
-(`pauseTask` remains the family stop).
+(`pauseTask` remains the family stop). Like the task-level resume, a schedule
+`resume` re-plans that schedule's overdue slot to the next future one (a
+schedule with `nextRunAt: null` stays as is).
 
 ## Errors
 

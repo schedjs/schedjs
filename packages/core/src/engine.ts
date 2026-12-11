@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { nextRun } from './cron.js';
 import { InputValidationError, validateInput } from './input-schema.js';
 import { resolveSchedulePolicy } from './policy.js';
+import { skipOverdueSlots } from './reschedule.js';
 import type { Storage } from './storage.js';
 import type { ArtifactRef, RetryPolicy, RunRecord, ScheduleRecord, TaskRecord } from './types.js';
 
@@ -112,6 +113,12 @@ export type EngineEvent =
   | { type: 'overlap-skipped'; taskName: string; scheduleId: string; liveRunId: string; slotAt: Date }
   | { type: 'poll'; taskName: string; runId: string; status: PollResult['status']; progress: number | null }
   | { type: 'zombie-reaped'; olderThan: Date; count: number }
+  /**
+   * A run left in flight by a dead process was failed by the sweep (issue:251) —
+   * recovered without waiting for a daemon restart, which is the only thing that
+   * used to free the slot.
+   */
+  | { type: 'orphaned-run'; taskName: string; runId: string; startedAt: Date }
   /**
    * The queue was frozen ({@link Engine.pause}) — no new claims until resume.
    * `startPaused` distinguishes a process-start freeze (daemon `startPaused` /
@@ -312,6 +319,12 @@ export interface EngineConfig {
   /** Zombie-lock threshold. Default: 30 min. */
   lockTtlMs?: number;
   /**
+   * How old a `running`/`queued` run must be before the sweep treats it as an
+   * orphan (a run this engine is not tracking and has not moved for this long).
+   * Default: `lockTtlMs`. See {@link Engine.runOrphanSweep}.
+   */
+  orphanAfterMs?: number;
+  /**
    * Lock-heartbeat cadence: while a sync run is in flight, the engine refreshes
    * the task's lock every `lockHeartbeatMs` so a long run (longer than
    * `lockTtlMs`) is never reaped mid-flight by the zombie watchdog. Must be
@@ -372,6 +385,12 @@ export interface Engine {
   runOnce(now?: Date): Promise<void>;
   /** One watchdog pass: reap zombie locks older than `now - lockTtl`. */
   runWatchdogOnce(now?: Date): Promise<void>;
+  /**
+   * Fail runs left `running`/`queued` by a process that is gone — the in-process
+   * twin of {@link Engine.recoverOrphanRuns} (issue:251: a 7-day orphan froze a
+   * task until the container was restarted). Returns how many were failed.
+   */
+  runOrphanSweep(now?: Date): Promise<number>;
   /** One poll pass: poll every queued async run whose interval has elapsed. */
   runPollOnce(now?: Date): Promise<void>;
   /**
@@ -466,6 +485,10 @@ export function createEngine(config: EngineConfig): Engine {
   const { storage, runner } = config;
   const clock = config.now ?? (() => new Date());
   const lockTtlMs = config.lockTtlMs ?? 30 * 60 * 1000;
+  const orphanAfterMs = config.orphanAfterMs ?? lockTtlMs;
+  /** Page size for the orphan scan (listRuns caps at 100 — a stuck tenant can hold more). */
+  const runScanPage = 500;
+  let sweeping = false;
   const lockHeartbeatMs = config.lockHeartbeatMs ?? Math.floor(lockTtlMs / 3);
   const retentionMs = config.retentionMs ?? 30 * 24 * 60 * 60 * 1000; // 30 days
   const temporaryRetentionMs = config.temporaryRetentionMs ?? 24 * 60 * 60 * 1000; // 24 hours
@@ -530,9 +553,6 @@ export function createEngine(config: EngineConfig): Engine {
    * generation check beats re-reading every schedule at dispatch time.
    */
   let pauseGeneration = 0;
-  /** Page size for the resume skip scan (keeps a 1000+ schedule tenant from silently skipping only the first page). */
-  const scheduleScanPage = 500;
-
   /** Emit an engine-lifecycle event; observer errors never break the engine. */
   function fire(event: EngineEvent): void {
     if (!config.onEvent) return;
@@ -562,7 +582,7 @@ export function createEngine(config: EngineConfig): Engine {
     pollIntervalMs: number;
     nextPollAt: number;
     acceptedAt: number;
-    /** The run's own deadline timer (task:4754) — see {@link asyncCeilingMs}. */
+    /** The run's own deadline timer (task:4754) — see {@link runCeilingMs}. */
     deadlineTimer: NodeJS.Timeout | null;
     /** Last async lock refresh (task:4724) — see the poll loop's heartbeat. */
     lastLockRefreshAt: number;
@@ -615,27 +635,37 @@ export function createEngine(config: EngineConfig): Engine {
     return { status: 'failed', error: err instanceof Error ? err.message : String(err) };
   }
 
+  interface RunDeadline {
+    fired: () => boolean;
+    dispose: () => void;
+    /** null = the operator opted out with `timeoutMs: -1` — no ceiling at all. */
+    ceiling: { ms: number; label: string } | null;
+  }
+
   /**
-   * Arm the run-deadline abort for a sync run (task.timeoutMs > 0). The engine
-   * aborts the runner via its signal at the deadline; the runner reports
-   * cancelled/failed and `applyRunDeadline` rewrites the outcome to a clear
-   * timeout failure. `-1`/absent → no deadline (manual cancel is the only stop).
+   * Arm the run-deadline abort for a sync run — the same ceiling the async path
+   * uses (see {@link runCeilingMs}): an unset `timeoutMs` is capped by the
+   * engine's `pollTimeoutMs`, an explicit `-1` is not. Without this a silent
+   * worker hung the whole tick loop (issue:251, 7 days).
    */
-  function armRunDeadline(task: TaskRecord, controller: AbortController): { fired: () => boolean; dispose: () => void } {
-    const timeoutMs = task.timeoutMs ?? null;
-    if (timeoutMs === null || timeoutMs <= 0) return { fired: () => false, dispose: () => {} };
+  function armRunDeadline(task: TaskRecord, controller: AbortController): RunDeadline {
+    const ceiling = runCeilingMs(task);
+    if (ceiling === null) return { fired: () => false, dispose: () => {}, ceiling: null };
+    // A sync run's deadline is the run's own; "poll timeout" is the async word for
+    // the same knob and would mislead the operator reading a sync failure.
+    const label = { ms: ceiling.ms, label: 'run timeout' };
     let fired = false;
     const timer = setTimeout(() => {
       fired = true;
       controller.abort();
-    }, timeoutMs);
-    return { fired: () => fired, dispose: () => clearTimeout(timer) };
+    }, ceiling.ms);
+    return { fired: () => fired, dispose: () => clearTimeout(timer), ceiling: label };
   }
 
-  /** A sync run that aborted because its deadline fired reports a timeout failure (never 'cancelled by user'). */
-  function applyRunDeadline(outcome: RunOutcome, deadline: { fired: () => boolean }, timeoutMs: number): RunOutcome {
-    if (deadline.fired() && (outcome.status === 'cancelled' || outcome.status === 'failed')) {
-      return { status: 'failed', error: `run timeout after ${timeoutMs}ms` };
+  /** A run that aborted because its deadline fired reports a timeout failure (never 'cancelled by user'). */
+  function applyRunDeadline(outcome: RunOutcome, deadline: RunDeadline): RunOutcome {
+    if (deadline.ceiling !== null && deadline.fired() && (outcome.status === 'cancelled' || outcome.status === 'failed')) {
+      return { status: 'failed', error: `${deadline.ceiling.label} after ${deadline.ceiling.ms}ms` };
     }
     return outcome;
   }
@@ -855,13 +885,14 @@ export function createEngine(config: EngineConfig): Engine {
   }
 
   /**
-   * The run's ceiling and the label its failure carries: `task.timeoutMs` > 0
-   * wins, `-1` removes every ceiling (only manual cancel stops the run), a null
-   * (legacy DB row not yet re-synced) falls back to the engine's `pollTimeoutMs`.
-   * `0` is not a legal task value (tasks.json rejects it) — it falls back to the
-   * global ceiling, i.e. the run still has a guard.
+   * The run's ceiling and the label its failure carries — one rule for sync and
+   * async runs: `task.timeoutMs` > 0 wins, `-1` removes every ceiling (only
+   * manual cancel stops the run), and ``null`` (unset in tasks.json, or a legacy
+   * row not yet re-synced) falls back to the engine's `pollTimeoutMs`. `0` is not
+   * a legal task value (tasks.json rejects it) — it falls back to the global
+   * ceiling too, i.e. the run still has a guard.
    */
-  function asyncCeilingMs(task: TaskRecord): { ms: number; label: string } | null {
+  function runCeilingMs(task: TaskRecord): { ms: number; label: string } | null {
     const t = task.timeoutMs ?? null;
     if (t === -1) return null;
     if (t !== null && t > 0) return { ms: t, label: 'run timeout' };
@@ -887,7 +918,7 @@ export function createEngine(config: EngineConfig): Engine {
    * was moved out of may be wedged too (task:4754).
    */
   function rearmAfterFailedFinish(runId: string, ar: AsyncRun): void {
-    const ceiling = asyncCeilingMs(ar.task);
+    const ceiling = runCeilingMs(ar.task);
     if (ceiling === null || asyncRuns.get(runId) !== ar) return; // no ceiling, or the entry is gone
     armAsyncDeadline(runId, ar, ceiling, Math.min(ceiling.ms, deadlineRetryCapMs));
   }
@@ -971,7 +1002,7 @@ export function createEngine(config: EngineConfig): Engine {
     // was 25 min — the ceiling used to be a check INSIDE the poll loop, so it
     // died with the poll loop (wedged poll request, hung storage await) as
     // surely as it died with the worker. A timer does not depend on either.
-    const ceiling = asyncCeilingMs(task);
+    const ceiling = runCeilingMs(task);
     if (ceiling !== null) armAsyncDeadline(runId, ar, ceiling, ceiling.ms);
     return true;
   }
@@ -1043,7 +1074,7 @@ export function createEngine(config: EngineConfig): Engine {
       // (≈ run start for async). Checked BEFORE the poll-interval gate — the
       // ceiling is not a property of the worker's advertised poll cadence
       // (task:4754: a long pollIntervalMs must not postpone the verdict).
-      const ceiling = asyncCeilingMs(ar.task);
+      const ceiling = runCeilingMs(ar.task);
       if (ceiling !== null && at - ar.acceptedAt >= ceiling.ms) {
         const cancelError = await signalCancel(runId, ar);
         await finishAsyncRun(runId, ar, {
@@ -1234,7 +1265,7 @@ export function createEngine(config: EngineConfig): Engine {
         // AbortError (user cancel) is a cancelled run.
         outcome = outcomeFromThrow(err);
       }
-      outcome = applyRunDeadline(outcome, deadline, task.timeoutMs ?? 0);
+      outcome = applyRunDeadline(outcome, deadline);
 
       if (outcome.status === 'accepted') {
         await startAsyncRun(runId, task, schedule, outcome);
@@ -1328,6 +1359,64 @@ export function createEngine(config: EngineConfig): Engine {
     }
   }
 
+  /**
+   * Orphan sweep (issue:251): a run left `running`/`queued` by a process that
+   * died mid-flight used to be recovered only at the next daemon start, so a
+   * long-lived process kept the corpse forever — with `maxConcurrent: 1` and a
+   * per-task slot claim, the task never ran again and nothing said so.
+   *
+   * Ownership is the run's schedule lock: an in-flight run always claims one, and
+   * its owner keeps it fresh (`lockHeartbeatMs` sync, the poll loop for async).
+   * The sweep fails a run this engine is not tracking, older than
+   * `orphanAfterMs`, whose lock is gone (the zombie reap runs on the same pass and
+   * clears it) or has aged past `lockTtlMs` — no owner is left in either case.
+   *
+   * A run with NO schedule (`scheduleId: null` — manual trigger/retry) carries no
+   * ownership signal and is never swept: it blocks no task (overlap detection is
+   * registry based), so it stays the operator's call.
+   */
+  async function sweepOrphans(now: Date): Promise<number> {
+    if (sweeping) return 0; // a slow scan must not stack with itself on the watchdog interval
+    sweeping = true;
+    try {
+      const cutoff = now.getTime() - orphanAfterMs;
+      const lockCutoff = now.getTime() - lockTtlMs;
+      // listRuns caps at 100 rows — page, or the OLDEST orphans (the ones that
+      // matter) would be the ones missed.
+      const candidates: RunRecord[] = [];
+      for (const status of ['running', 'queued'] as const) {
+        for (let offset = 0; ; offset += runScanPage) {
+          const page = await storage.listRuns({ status, limit: runScanPage, offset });
+          candidates.push(...page);
+          if (page.length < runScanPage) break;
+        }
+      }
+      const orphans: RunRecord[] = [];
+      for (const run of candidates) {
+        if (runningRuns.has(run.id) || asyncRuns.has(run.id)) continue; // live in this process
+        if (run.startedAt.getTime() > cutoff) continue; // too young to judge
+        const schedule = run.scheduleId === null ? null : await storage.getSchedule(run.scheduleId);
+        if (schedule === null) continue; // no schedule → no ownership signal (manual run / deleted task)
+        if (schedule.lockedAt !== null && schedule.lockedAt.getTime() > lockCutoff) continue; // a live owner is refreshing it
+        orphans.push(run);
+      }
+      for (const run of orphans) {
+        await storage.finishRun(run.id, {
+          status: 'failed',
+          error: 'orphaned run — no live worker holds it',
+        });
+        fire({ type: 'orphaned-run', taskName: run.taskName, runId: run.id, startedAt: run.startedAt });
+      }
+      return orphans.length;
+    } catch (err) {
+      // Same boundary as reap(): a storage blip must never crash the daemon loop.
+      fire({ type: 'error', message: err instanceof Error ? err.message : String(err) });
+      return 0;
+    } finally {
+      sweeping = false;
+    }
+  }
+
   /** Retention pass — prune terminal runs past their class TTL (see runRetentionOnce). */
   async function retentionOnce(now: Date): Promise<void> {
     // Prod defect 6 (books post-cutover 2026-08-22): 0 = retention disabled —
@@ -1361,42 +1450,15 @@ export function createEngine(config: EngineConfig): Engine {
 
   /**
    * Resume skip pass: an overdue recurring slot is dropped (nextRunAt jumps to
-   * the next FUTURE slot via the existing computeNext), an overdue one-shot or
-   * pending retry is left in place (it carries an operator intent and must play
-   * once). Runs while the queue is still marked frozen — the state flips to
-   * active only after every skip write landed, so a concurrent tick can never
-   * claim a slot this pass was about to skip.
+   * the next FUTURE slot), an overdue one-shot or pending retry is left in place
+   * (it carries an operator intent and must play once). Runs while the queue is
+   * still marked frozen — the state flips to active only after every skip write
+   * landed, so a concurrent tick can never claim a slot this pass was about to
+   * skip. Shared with the task/schedule resume paths (issue:251) — one rule,
+   * one implementation.
    */
   async function skipPausedSlots(now: Date): Promise<{ skippedSchedules: number; deferredRuns: number }> {
-    const overdue: ScheduleRecord[] = [];
-    for (let offset = 0; ; offset += scheduleScanPage) {
-      const page = await storage.listSchedules({ limit: scheduleScanPage, offset });
-      overdue.push(
-        ...page.filter(
-          (s) =>
-            s.nextRunAt !== null &&
-            s.nextRunAt.getTime() <= now.getTime() &&
-            s.lockedAt === null && // an in-flight run's slot is not a lost slot
-            !s.paused &&
-            !s.disabled,
-        ),
-      );
-      if (page.length < scheduleScanPage) break;
-    }
-    let skippedSchedules = 0;
-    let deferredRuns = 0;
-    for (const s of overdue) {
-      // One-shot, or a schedule sitting on a pending retry — DEFERRED: nextRunAt
-      // stays put, so the very next tick after resume plays it exactly once
-      // (the slot carries an operator intent; silently dropping it loses work).
-      if (s.schedule.kind === 'once' || s.retryCount > 0) {
-        deferredRuns += 1;
-        continue;
-      }
-      await storage.updateSchedule(s.id, { nextRunAt: computeNext(s, now) });
-      skippedSchedules += 1;
-    }
-    return { skippedSchedules, deferredRuns };
+    return skipOverdueSlots(storage, now);
   }
 
   /**
@@ -1566,7 +1628,7 @@ export function createEngine(config: EngineConfig): Engine {
         // Timer lifecycle unchanged from the pre-fix shape: disarmed as soon as
         // the runner settled, before the terminal bookkeeping below.
         deadline.dispose();
-        outcome = applyRunDeadline(outcome, deadline, task.timeoutMs ?? 0);
+        outcome = applyRunDeadline(outcome, deadline);
 
         if (outcome.status === 'accepted') {
           await startAsyncRun(runId, task, null, outcome);
@@ -1644,7 +1706,7 @@ export function createEngine(config: EngineConfig): Engine {
         }
         // Timer lifecycle unchanged from the pre-fix shape (see triggerTask).
         deadline.dispose();
-        outcome = applyRunDeadline(outcome, deadline, task.timeoutMs ?? 0);
+        outcome = applyRunDeadline(outcome, deadline);
 
         if (outcome.status === 'accepted') {
           await startAsyncRun(newRunId, task, null, outcome);
@@ -1673,6 +1735,11 @@ export function createEngine(config: EngineConfig): Engine {
     async runWatchdogOnce(now) {
       const at = now ?? clock();
       await reap(new Date(at.getTime() - lockTtlMs));
+      await sweepOrphans(at);
+    },
+
+    async runOrphanSweep(now) {
+      return sweepOrphans(now ?? clock());
     },
 
     async runPollOnce(now) {
@@ -1708,6 +1775,7 @@ export function createEngine(config: EngineConfig): Engine {
       }, tickIntervalMs);
       watchdogTimer = setInterval(() => {
         void reap(new Date(clock().getTime() - lockTtlMs));
+        void sweepOrphans(clock());
       }, watchdogIntervalMs);
       pollTimer = setInterval(() => {
         void pollOnce(clock());

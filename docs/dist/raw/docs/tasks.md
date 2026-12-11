@@ -94,17 +94,19 @@ finishing on its own.
 
 | Value | Meaning |
 |---|---|---|
-| `-1` (default when omitted) | **Never auto-terminate.** The run lives until it finishes or is manually cancelled (`POST /runs/:id/cancel`). For long pipelines that may go silent for hours |
-| `> 0` | Force-fail the run this many **milliseconds** after it starts (sync: abort via the runner's signal; async: the poll ceiling) |
+| *(omitted)* | **The engine ceiling applies** — `pollTimeoutMs` (25 min by default) caps the run for both sync and async runners. This is the guard against a worker that goes silent (issue:251: an unset `timeoutMs` used to mean «forever», and one wedged worker froze its task for days) |
+| `-1` | **Never auto-terminate** — an explicit opt-out from every ceiling. The run lives until it finishes or is manually cancelled (`POST /runs/:id/cancel`). For long pipelines that may go silent for hours |
+| `> 0` | Force-fail the run this many **milliseconds** after it starts (sync: abort via the runner's signal; async: the engine's own deadline timer, which does not depend on the worker or the poll loop) |
 
 ```json
 { "name": "ozon-seller-pipeline", "timeoutMs": -1, "config": { "url": "http://worker/run" } }
 ```
 
-`timeoutMs` **defaults to -1 when omitted** — a task that may run for hours
-without reporting progress is never killed automatically; only the operator
-can, via cancel. Write an explicit positive `timeoutMs` only when you *want* a
-force-fail deadline (e.g. a stuck worker must fail loudly after N minutes).
+`timeoutMs` **defaults to the engine ceiling** when omitted (`pollTimeoutMs`, 25
+min): a run that hangs silently is failed and its slot goes back to the queue
+instead of blocking it. Write an explicit `-1` when a run is allowed to stay
+silent for hours (hour-scale pipelines), or a positive value when the deadline
+belongs to one task in particular.
 
 ### Trigger-only tasks (no schedule)
 
@@ -481,17 +483,21 @@ Resolved like `retry`/`priority`: the schedule entry wins, then the task, then
     </td>
     
     <td>
-      <code>
-        -1
-      </code>
+      <em>
+        (engine ceiling)
+      </em>
     </td>
     
     <td>
-      Run-deadline contract: <code>
+      Run-deadline contract: omitted = the engine's <code>
+        pollTimeoutMs
+      </code>
+      
+       ceiling (25 min default), <code>
         -1
       </code>
       
-       (default) = never auto-terminate (manual cancel only), <code>
+       = never auto-terminate (manual cancel only), <code>
         > 0
       </code>
       

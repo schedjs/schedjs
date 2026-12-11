@@ -3,6 +3,41 @@
 All notable changes to sched. The format follows [Keep a Changelog](https://keepachangelog.com/);
 versioning is per-package (monorepo), so every release lists the versions it shipped.
 
+## [0.60.0] — 2026-12-11
+
+core 0.60.0 · storage-mongo 0.6.5 · storage-mysql 0.6.4 · storage-postgres 0.6.4 ·
+admin-api 0.6.2 · mcp 0.6.5 · ui 0.4.2 · daemon 0.14.2 · cli 0.3.4
+
+No silent dead task (issue:251). Three stalls on one prod tenant — a run hung
+`running` for 7 days, the task stayed `paused`-then-resumed with `nextRunAt` in
+the past, and nothing failed, ran or said so — shared a single shape: a run that
+dies quietly holds the slot, and only a daemon restart broke the deadlock.
+
+### Added
+
+- **`Engine.runOrphanSweep()` + `orphanAfterMs`** — the watchdog now fails any
+  `running`/`queued` run this process is not tracking, older than `orphanAfterMs`
+  (default `lockTtlMs`), whose schedule lock is gone (the zombie reap clears it
+  on the same pass) or has aged past `lockTtlMs`. Ownership is the lock: a live
+  owner — this process or a peer replica, sync heartbeat or poll loop — keeps it
+  fresh and is never swept. Each reaped run fires an `orphaned-run` engine event.
+  A run with no schedule (manual trigger/retry) has no ownership signal and is
+  never swept.
+
+### Changed
+
+- **An unset `timeoutMs` is no longer «forever».** The run ceiling is now one
+  rule for sync and async runs: `> 0` = that deadline, `-1` = no ceiling
+  (explicit opt-out), omitted = the engine's `pollTimeoutMs` (25 min by
+  default). A wedged sync worker used to hang the whole tick loop; it now fails
+  with `run timeout after Nms` (async keeps the `poll timeout` wording).
+- **Resume re-plans overdue slots.** `resumeTask` / `resumeSchedule` (admin API,
+  CLI) moved the flag back but left `nextRunAt` in the past, so the task read
+  «active» and never fired. Both now share the engine's queue-resume rule: an
+  overdue recurring slot moves to its next future window, `once` slots and
+  pending retries stay due and play once, a locked slot is left to its owner,
+  and the task row only ever moves forward.
+
 ## [0.59.1] — 2026-11-21
 
 core 0.59.1 · storage-mongo 0.6.4 · storage-mysql 0.6.3 · storage-postgres 0.6.3 ·

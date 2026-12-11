@@ -273,8 +273,9 @@ to `cancelUrl` before the engine fails the run, so a timed-out worker stops at
 the next stage boundary instead of mutating after the `failed` verdict. A worker
 without a `cancelUrl` is left to finish on its own (legacy stop-polling).
 - **Run deadline.** The dispatch request is capped by the task-level `timeoutMs`
-when it governs: `timeoutMs: -1` (the default when omitted) removes the
-transport timeout entirely (only the engine/manual abort stops the run — for
-hour-scale sync tasks), a positive `timeoutMs` caps the dispatch at the
-deadline. Poll requests keep their own short transport guard (the run duration
+when it governs: `timeoutMs: -1` removes the transport timeout entirely (only
+the engine/manual abort stops the run — for hour-scale sync tasks), a positive
+`timeoutMs` caps the dispatch at the deadline, and an omitted `timeoutMs`
+leaves the run bounded by the engine's `pollTimeoutMs` ceiling (25 min by
+default). Poll requests keep their own short transport guard (the run duration
 is bounded by the task deadline / engine `pollTimeoutMs`, not by poll latency).

@@ -533,6 +533,40 @@ The events (all carry `taskName` / `runId` / `attempt` where relevant):
   <tr>
     <td>
       <code>
+        orphaned-run
+      </code>
+    </td>
+    
+    <td>
+      the watchdog failed a <code>
+        running
+      </code>
+      
+      /<code>
+        queued
+      </code>
+      
+       run left by a dead worker — recovered without a restart
+    </td>
+    
+    <td>
+      <code>
+        taskName
+      </code>
+      
+      , <code>
+        runId
+      </code>
+      
+      , <code>
+        startedAt
+      </code>
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
         recovered-orphans
       </code>
     </td>

@@ -4,6 +4,27 @@ Version history for sched, newest first. Versioning is **per-package** (monorepo
 so each wave lists the version matrix it shipped. The full, commit-level history
 lives in the repository [`CHANGELOG.md`](https://github.com/schedjs/schedjs/blob/main/CHANGELOG.md){rel="&#x22;nofollow&#x22;"}.
 
+## 0.60.0 — no silent dead task (2026-12-11) (core 0.60.0 / storage-mongo 0.6.5 / storage-mysql 0.6.4 / storage-postgres 0.6.4 / admin-api 0.6.2 / mcp 0.6.5 / daemon 0.14.2)
+
+Three silent stalls on one prod tenant (7 days, Ozon postings never written) had
+one shape: **nothing failed, nothing ran, nothing said so**.
+
+- **Orphan sweep — no restart required.** The watchdog now fails any
+  `running`/`queued` run left by a dead worker that this engine is not tracking
+  and that is older than `orphanAfterMs` (default `lockTtlMs`), emitting an
+  `orphaned-run` event. Before, a ghost run was recovered only at daemon start;
+  a long-lived process kept the corpse and the task never fired again.
+  `engine.runOrphanSweep()` runs one pass on demand.
+- **An unset `timeoutMs` is no longer «forever».** The run ceiling is now one
+  rule for sync and async: `> 0` = that value, `-1` = no ceiling (explicit
+  opt-out), omitted = the engine's `pollTimeoutMs` (25 min by default). A wedged
+  sync worker used to hang the tick loop indefinitely.
+- **Resume re-plans overdue slots.** `POST /tasks/:name/resume` and
+  `POST /schedules/:id/resume` moved the flag back but left `nextRunAt` in the
+  past, so the task read «active» and never ran. A resume now skips a missed
+  recurring window to the next future slot (same rule as a queue resume);
+  `once` slots and pending retries still play once.
+
 ## 2026-11-19 — overlap policy, boot grace, lock truth (core 0.59.0 / storage-mongo 0.6.3 / storage-mysql 0.6.2 / storage-postgres 0.6.2 / admin-api 0.6.0 / mcp 0.6.3 / ui 0.4.2 / daemon 0.14.0 / cli 0.3.3)
 
 - **`onOverlap` — one task never runs twice.** Schedule-fired runs were already
@@ -850,17 +871,19 @@ finishing on its own.
 
 \| Value | Meaning |
 \|---|---|---|
-\| `-1` (default when omitted) | &#x2A;*Never auto-terminate.** The run lives until it finishes or is manually cancelled (`POST /runs/:id/cancel`). For long pipelines that may go silent for hours |
-\| `> 0` | Force-fail the run this many **milliseconds** after it starts (sync: abort via the runner's signal; async: the poll ceiling) |
+\| &#x2A;(omitted)* | **The engine ceiling applies** — `pollTimeoutMs` (25 min by default) caps the run for both sync and async runners. This is the guard against a worker that goes silent (issue:251: an unset `timeoutMs` used to mean «forever», and one wedged worker froze its task for days) |
+\| `-1` | **Never auto-terminate** — an explicit opt-out from every ceiling. The run lives until it finishes or is manually cancelled (`POST /runs/:id/cancel`). For long pipelines that may go silent for hours |
+\| `> 0` | Force-fail the run this many **milliseconds** after it starts (sync: abort via the runner's signal; async: the engine's own deadline timer, which does not depend on the worker or the poll loop) |
 
 ```json
 { "name": "ozon-seller-pipeline", "timeoutMs": -1, "config": { "url": "http://worker/run" } }
 ```
 
-`timeoutMs` **defaults to `-1` when omitted** — a task that may run for hours
-without reporting progress is never killed automatically; only the operator
-can, via cancel. Write an explicit positive `timeoutMs` only when you *want* a
-force-fail deadline (e.g. a stuck worker must fail loudly after N minutes).
+`timeoutMs` **defaults to the engine ceiling** when omitted (`pollTimeoutMs`, 25
+min): a run that hangs silently is failed and its slot goes back to the queue
+instead of blocking it. Write an explicit `-1` when a run is allowed to stay
+silent for hours (hour-scale pipelines), or a positive value when the deadline
+belongs to one task in particular.
 
 ### Trigger-only tasks (no schedule)
 
@@ -999,20 +1022,20 @@ Resolved like `retry`/`priority`: the schedule entry wins, then the task, then
 
 ## Fields
 
-| Field         | Type   | Default  | Description                                                                                                                                                                                                                                                                      |
-| ------------- | ------ | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `name`        | string | —        | Unique task name. Runs are recorded against it                                                                                                                                                                                                                                   |
-| `runner`      | string | `"http"` | Which runner executes the task (http / docker / internal / custom)                                                                                                                                                                                                               |
-| `schedules`   | array  | —        | Optional. One or more firing rules, each with its own `data`/policy. Omit → **trigger-only** task (never due, launched manually / from the API)                                                                                                                                  |
-| `tz`          | string | `"UTC"`  | IANA timezone for cron wall-clock semantics (applies to schedules that don't set their own)                                                                                                                                                                                      |
-| `config`      | object | —        | Runner-specific config, validated per runner at load (fail-fast)                                                                                                                                                                                                                 |
-| `priority`    | number | `0`      | Task-level scheduling priority — the default for schedules that don't override it (engine feature)                                                                                                                                                                               |
-| `retry`       | object | —        | Task-level retry policy: `{ maxAttempts, backoffMs, multiplier? }` — the default for schedules that don't override it (engine feature)                                                                                                                                           |
-| `onOverlap`   | string | `"skip"` | What a due slot does while a run of the same task is still alive: `skip` (drop it, one `overlap-skipped` event) / `queue` (fire after the live run ends, no `missed-slot`) / `cancel` (stop the live run first). See [`onOverlap`](https://schedjs.github.io/schedjs/#onoverlap) |
-| `timeoutMs`   | number | `-1`     | Run-deadline contract: `-1` (default) = never auto-terminate (manual cancel only), `> 0` = force-fail after N ms (see [Run deadline](https://schedjs.github.io/schedjs/#run-deadline-timeoutms))                                                                                 |
-| `inputSchema` | object | —        | JSON Schema for run `data` (types, bounds, defaults, descriptions). Data is validated at schedule create/update and run\_once; defaults are applied (see [inputSchema](https://schedjs.github.io/schedjs/#inputschema))                                                          |
-| `label`       | string | —        | Human-readable label (admin UI); the engine ignores it                                                                                                                                                                                                                           |
-| `description` | string | —        | Longer description (admin UI); the engine ignores it                                                                                                                                                                                                                             |
+| Field         | Type   | Default            | Description                                                                                                                                                                                                                                                                      |
+| ------------- | ------ | ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `name`        | string | —                  | Unique task name. Runs are recorded against it                                                                                                                                                                                                                                   |
+| `runner`      | string | `"http"`           | Which runner executes the task (http / docker / internal / custom)                                                                                                                                                                                                               |
+| `schedules`   | array  | —                  | Optional. One or more firing rules, each with its own `data`/policy. Omit → **trigger-only** task (never due, launched manually / from the API)                                                                                                                                  |
+| `tz`          | string | `"UTC"`            | IANA timezone for cron wall-clock semantics (applies to schedules that don't set their own)                                                                                                                                                                                      |
+| `config`      | object | —                  | Runner-specific config, validated per runner at load (fail-fast)                                                                                                                                                                                                                 |
+| `priority`    | number | `0`                | Task-level scheduling priority — the default for schedules that don't override it (engine feature)                                                                                                                                                                               |
+| `retry`       | object | —                  | Task-level retry policy: `{ maxAttempts, backoffMs, multiplier? }` — the default for schedules that don't override it (engine feature)                                                                                                                                           |
+| `onOverlap`   | string | `"skip"`           | What a due slot does while a run of the same task is still alive: `skip` (drop it, one `overlap-skipped` event) / `queue` (fire after the live run ends, no `missed-slot`) / `cancel` (stop the live run first). See [`onOverlap`](https://schedjs.github.io/schedjs/#onoverlap) |
+| `timeoutMs`   | number | *(engine ceiling)* | Run-deadline contract: omitted = the engine's `pollTimeoutMs` ceiling (25 min default), `-1` = never auto-terminate (manual cancel only), `> 0` = force-fail after N ms (see [Run deadline](https://schedjs.github.io/schedjs/#run-deadline-timeoutms))                          |
+| `inputSchema` | object | —                  | JSON Schema for run `data` (types, bounds, defaults, descriptions). Data is validated at schedule create/update and run\_once; defaults are applied (see [inputSchema](https://schedjs.github.io/schedjs/#inputschema))                                                          |
+| `label`       | string | —                  | Human-readable label (admin UI); the engine ignores it                                                                                                                                                                                                                           |
+| `description` | string | —                  | Longer description (admin UI); the engine ignores it                                                                                                                                                                                                                             |
 
 ## `inputSchema`
 
@@ -1320,6 +1343,38 @@ The recovery fires the `recovered-orphans` engine event (see
 and is safe with the lock heartbeat: a heartbeat only lives in a live process, so
 at startup every lock is by definition orphaned.
 
+## Orphan sweep (no restart required)
+
+Startup recovery only helps if someone restarts the daemon. A long-lived process
+keeps a run left behind by a *dead worker* (deploy that recreated the container,
+OOM-killed child, wedged connection) `running` forever, and with the per-task
+claim the task never fires again — silently (issue:251: 7 days, `paused: false`,
+`nextRunAt` in the past, nothing logged).
+
+The watchdog therefore runs the **orphan sweep** on every pass
+(`engine.runOrphanSweep()`, `orphanAfterMs`, default = `lockTtlMs`):
+
+- any `running`/`queued` run that this engine is **not** tracking (no live
+  sync-run registry entry, not in the poll queue) and that is older than
+  `orphanAfterMs&#x60; → &#x2A;*`failed`**, `error: "orphaned run — no live worker holds it"`;
+- each one fires an `orphaned-run` engine event — the operator learns about it
+  without reading the DB;
+- the zombie reap on the same pass releases the lock, so the next due slot runs.
+- **Ownership is the schedule lock**: an in-flight run always claims one, and its
+  owner keeps it fresh (`lockHeartbeatMs` sync, the poll loop for async). The
+  sweep only touches a run whose lock is gone (the zombie reap clears it on the
+  same pass) or has aged past `lockTtlMs` — a peer replica's live run keeps its
+  lock fresh and is never swept.
+- a run this process is tracking is never touched, and a run younger than the
+  threshold is not judged yet.
+- a **manual** run (`scheduleId: null` — `POST /tasks/:name/run`, a retry) has no
+  schedule lock, hence no ownership signal — it is never swept. It also blocks no
+  task (overlap detection is registry based), so a stuck one is a history row the
+  operator can cancel, not a silent dead task.
+
+Embedded mode: `createEngine({ orphanAfterMs: 10 * 60 * 1000 })` shortens the
+threshold; `engine.runOrphanSweep()` runs one pass on demand.
+
 ## Long runs and the lock heartbeat
 
 A &#x2A;*sync run longer than `lockTtlMs`** (default 30 min) would otherwise be reaped by
@@ -1335,10 +1390,10 @@ while the run is in flight, so the watchdog only ever reaps genuinely dead locks
   watchdog reaps it on restart → the run re-dispatches. At-least-once intact.
 
 Trade-off: a *hung* sync run whose heartbeat still fires keeps its lock fresh — the
-heartbeat is liveness, not a timeout. The ceiling for a hung run stays at the
-**runner level** (process / docker / http / ssh `timeoutMs`); there is no engine-level
-sync timeout. If your sync workers have no runner timeout, a truly wedged worker
-blocks the task until the daemon restarts — set the runner timeouts.
+heartbeat is liveness, not a timeout. The ceiling for a hung run is the task
+`timeoutMs`, or the engine's `pollTimeoutMs` when the task does not set one
+(see [Run deadline](https://schedjs.github.io/schedjs/tasks#run-deadline-timeoutms)); a runner-level timeout
+(process / docker / http / ssh `config.timeoutMs`) caps the worker side as well.
 
 Async (`accepted`) runs get the same protection from the **poll loop**: while a run
 is in the poll queue, the loop refreshes its schedule lock every `lockHeartbeatMs`
@@ -1346,7 +1401,12 @@ the same way the sync heartbeat does. The poll loop is the run's liveness signal
 so a daemon that dies stops refreshing and the watchdog reaps the lock as before.
 
 On top of that, `pollTimeoutMs` (default 25 min) &#x2A;*must be < `lockTtlMs`** so a hung
-run is failed by the poll ceiling. A task with `timeoutMs: -1` deliberately opts out
+run is failed by the poll ceiling. The ceiling is enforced by **the run's own
+deadline timer**, not by the poll loop: a worker that vanishes mid-run (deploy
+recreates the container, its `statusUrl` answers 404 — or the run's task timeout
+expires while the poll loop itself is stuck) still gets the run closed `failed`.
+Neither a missing worker nor a worker-advertised `pollIntervalMs` postpones it.
+A task with `timeoutMs: -1` deliberately opts out
 of every ceiling — its run may live for hours; the heartbeat is what keeps the
 watchdog from re-dispatching a parallel copy of the same slot in the meantime
 (prod defect, books 2026-11-19: 11 overlapping `running` runs). If a task must never
@@ -1537,14 +1597,17 @@ Callbacks (worker → daemon push) are a future option — they'd need an inboun
 - `accepted` without a `statusUrl`, or with an unresolvable one → run fails.
 - **Run deadline (task `timeoutMs`):** `> 0` force-fails the run after N ms
   from start (async: the per-task poll ceiling, overriding the global
-  `pollTimeoutMs`; sync: abort via the runner's signal). Before failing, sched
+  `pollTimeoutMs`; sync: abort via the runner's signal); omitted = the global
+  `pollTimeoutMs` ceiling governs the run; `-1` = no ceiling at all. Before
+  failing, sched
   **signals the worker to stop** when the accepted envelope advertised a
   `cancelUrl` — same `POST { runId }` as user cancel, so the worker halts at
   the next stage boundary *before* any further external mutations (a timed-out
   run must not keep publishing while the verdict says `failed`). A signal
   failure is appended to the run error (`cancel signal failed: <reason>`) so
-  the operator knows the worker may still be running. `-1` (the default
-  when omitted) = never auto-terminate — only manual cancel stops the run.
+  the operator knows the worker may still be running. `-1` = never auto-terminate
+  — only manual cancel stops the run; omitted = the engine's `pollTimeoutMs`
+  ceiling applies (25 min by default).
 - **Transient poll errors are retried** (network errors, 5xx, 408/429 — 2
   retries by default, 500 ms apart) before the run is given up; permanent poll
   errors (4xx, non-envelope, unexpected status) fail immediately.
@@ -1553,7 +1616,7 @@ Callbacks (worker → daemon push) are a future option — they'd need an inboun
   the operator can tell a lost poll connection apart from a worker-reported
   terminal failure.
 - Poll errors (non-2xx after retries, malformed envelope, unexpected status) → run `failed`.
-- `pollTimeoutMs` (default 25 min, must be < `lockTtlMs` — 5 min margin under the 30 min default so the poll fails a hung async run before the zombie watchdog can re-dispatch it) caps a hung async run (a task with `timeoutMs: -1` opts out of every ceiling; its lock is kept fresh by the poll loop instead, so a long run never gets a parallel copy). On firing, sched **signals the worker to stop** via the accepted envelope's `cancelUrl` (same `POST { runId }` as user cancel) before failing the run — the worker halts at the next stage boundary, so a `failed` verdict is not contradicted by a worker that keeps mutating. A worker without a `cancelUrl` keeps the legacy stop-polling semantics (it may finish on its own). Configure it via `createEngine({ pollTimeoutMs })` in embedded mode, or `--poll-timeout SECONDS` / `DaemonOptions.pollTimeoutMs` in the daemon.
+- `pollTimeoutMs` (default 25 min, must be < `lockTtlMs` — 5 min margin under the 30 min default so the poll fails a hung async run before the zombie watchdog can re-dispatch it) caps a hung async run &#x2A;*and any run whose task omits `timeoutMs`** (one rule for sync and async; a task with `timeoutMs: -1` opts out of every ceiling; its lock is kept fresh by the poll loop instead, so a long run never gets a parallel copy). On firing, sched **signals the worker to stop** via the accepted envelope's `cancelUrl` (same `POST { runId }` as user cancel) before failing the run — the worker halts at the next stage boundary, so a `failed` verdict is not contradicted by a worker that keeps mutating. A worker without a `cancelUrl` keeps the legacy stop-polling semantics (it may finish on its own). Configure it via `createEngine({ pollTimeoutMs })` in embedded mode, or `--poll-timeout SECONDS` / `DaemonOptions.pollTimeoutMs` in the daemon.
 
 ## Worker examples by language
 
@@ -1669,10 +1732,11 @@ and answers with a sync envelope or `202 accepted` + `statusUrl` — see the
   the next stage boundary instead of mutating after the `failed` verdict. A worker
   without a `cancelUrl` is left to finish on its own (legacy stop-polling).
 - **Run deadline.** The dispatch request is capped by the task-level `timeoutMs`
-  when it governs: `timeoutMs: -1` (the default when omitted) removes the
-  transport timeout entirely (only the engine/manual abort stops the run — for
-  hour-scale sync tasks), a positive `timeoutMs` caps the dispatch at the
-  deadline. Poll requests keep their own short transport guard (the run duration
+  when it governs: `timeoutMs: -1` removes the transport timeout entirely (only
+  the engine/manual abort stops the run — for hour-scale sync tasks), a positive
+  `timeoutMs` caps the dispatch at the deadline, and an omitted `timeoutMs`
+  leaves the run bounded by the engine's `pollTimeoutMs` ceiling (25 min by
+  default). Poll requests keep their own short transport guard (the run duration
   is bounded by the task deadline / engine `pollTimeoutMs`, not by poll latency).
 
 
@@ -3298,6 +3362,7 @@ The events (all carry `taskName` / `runId` / `attempt` where relevant):
 | `poll`                                                               | an async run was polled                                                                                                                                     | `status`, `progress`                                 |
 | `cancel-sent` / `cancel-ack` / `cancel-failed` / `cancel-no-channel` | an async cancel signal was POSTed to the worker's `cancelUrl`, acked with a status, failed with a reason, or skipped (no `cancelUrl` — legacy stop-polling) | `cancelUrl` (sent), `status` (ack), `error` (failed) |
 | `zombie-reaped`                                                      | stale locks were released (only when > 0)                                                                                                                   | `count`                                              |
+| `orphaned-run`                                                       | the watchdog failed a `running`/`queued` run left by a dead worker — recovered without a restart                                                            | `taskName`, `runId`, `startedAt`                     |
 | `recovered-orphans`                                                  | startup recovery cancelled orphaned in-flight runs                                                                                                          | `count`, `clearedLocks`                              |
 | `error`                                                              | a storage/runner failure was caught by the tick boundary                                                                                                    | `message`                                            |
 
@@ -3660,6 +3725,13 @@ POST /tasks/:name/pause    → pause the task
 POST /tasks/:name/resume   → resume the task
 ```
 
+`resume` re-plans the overdue slots of that task's schedules the way a queue
+resume does: a recurring slot that came due while the task was paused moves to
+the next **future** one (no catch-up storm), while a `once` slot or a pending
+retry stays due and plays once (a schedule with `nextRunAt: null` — one-shot
+already fired — stays as is). Without this a resume left `nextRunAt` in the
+past and the task never fired again (issue:251).
+
 `triggerTask` executes immediately through the runner and records run history — it works
 for paused/disabled tasks too (explicit manual trigger). A manual run updates the task's
 `lastRunId`/`lastRunAt` but never touches the schedule (`nextRunAt` stays put).
@@ -3790,7 +3862,9 @@ id, 400 on a bad rule/tz.
 
 `DELETE /schedules/:id` removes the schedule but **keeps its runs** — the audit trail
 survives. `POST /schedules/:id/pause|resume` toggles only the schedule-level flag
-(`pauseTask` remains the family stop).
+(`pauseTask` remains the family stop). Like the task-level resume, a schedule
+`resume` re-plans that schedule's overdue slot to the next future one (a
+schedule with `nextRunAt: null` stays as is).
 
 ## Errors
 

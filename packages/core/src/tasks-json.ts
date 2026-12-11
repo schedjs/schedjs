@@ -75,9 +75,8 @@ export interface TaskDefinition {
   /**
    * Run-deadline contract: force-termination timeout in ms from run start.
    * `-1` = never auto-terminate (only manual cancel); `> 0` = force-fail the
-   * run after this many ms. Absent = `-1` — the safe default (never
-   * auto-terminate); an explicit positive value opts into a force-fail
-   * deadline.
+   * run after this many ms. Absent = the engine's ceiling (`pollTimeoutMs`,
+   * 25 min by default) — the guard against a silent hung worker (issue:251).
    */
   timeoutMs?: number;
   label?: string;
@@ -403,7 +402,8 @@ function parseTask(def: TaskDefinition, now: Date): ParsedTask {
     priority: def.priority ?? 0,
     retry: def.retry ?? null,
     onOverlap: def.onOverlap ?? 'skip',
-    timeoutMs: def.timeoutMs ?? -1,
+    // absent = null = the engine ceiling (an explicit -1 is the opt-out)
+    timeoutMs: def.timeoutMs ?? null,
     label: def.label ?? null,
     description: def.description ?? null,
     entries,

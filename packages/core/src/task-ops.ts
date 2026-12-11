@@ -1,3 +1,4 @@
+import { skipOverdueSlots } from './reschedule.js';
 import type { Storage } from './storage.js';
 import type { RunRecord, ScheduleRecord, TaskRecord } from './types.js';
 
@@ -24,7 +25,8 @@ export interface TaskOps {
   getRun(runId: string): Promise<RunRecord | null>;
 }
 
-export function createTaskOps(storage: Storage): TaskOps {
+export function createTaskOps(storage: Storage, options: { now?: () => Date } = {}): TaskOps {
+  const clock = options.now ?? (() => new Date());
   const setFlag = async (name: string, patch: Partial<TaskRecord>): Promise<void> => {
     const task = await storage.getTask(name);
     if (!task) return; // idempotent: pausing a missing task is a no-op
@@ -32,10 +34,20 @@ export function createTaskOps(storage: Storage): TaskOps {
   };
 
   return {
+    // resume also re-plans its overdue slots (issue:251): clearing the flag
+    // alone left `nextRunAt` in the past, so the task never fired again while
+    // every surface read "active".
     pauseTask: (name) => setFlag(name, { paused: true }),
-    resumeTask: (name) => setFlag(name, { paused: false }),
+    resumeTask: async (name) => {
+      if (!(await storage.getTask(name))) return; // idempotent no-op — do not scan for a task that is gone
+      await setFlag(name, { paused: false });
+      await skipOverdueSlots(storage, clock(), (s) => s.taskName === name);
+    },
     pauseSchedule: (id) => storage.updateSchedule(id, { paused: true }),
-    resumeSchedule: (id) => storage.updateSchedule(id, { paused: false }),
+    resumeSchedule: async (id) => {
+      await storage.updateSchedule(id, { paused: false });
+      await skipOverdueSlots(storage, clock(), (s) => s.id === id);
+    },
     // marked as operator intent: sync only ever clears its own 'sync' flag
     // (task:4218) — a hand-stop must survive every re-sync
     disableTask: (name) => setFlag(name, { disabled: true, disabledBy: 'operator' }),

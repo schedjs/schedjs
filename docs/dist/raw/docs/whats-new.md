@@ -4,6 +4,27 @@ Version history for sched, newest first. Versioning is **per-package** (monorepo
 so each wave lists the version matrix it shipped. The full, commit-level history
 lives in the repository [`CHANGELOG.md`](https://github.com/schedjs/schedjs/blob/main/CHANGELOG.md).
 
+## 0.60.0 — no silent dead task (2026-12-11) (core 0.60.0 / storage-mongo 0.6.5 / storage-mysql 0.6.4 / storage-postgres 0.6.4 / admin-api 0.6.2 / mcp 0.6.5 / daemon 0.14.2)
+
+Three silent stalls on one prod tenant (7 days, Ozon postings never written) had
+one shape: **nothing failed, nothing ran, nothing said so**.
+
+- **Orphan sweep — no restart required.** The watchdog now fails any
+`running`/`queued` run left by a dead worker that this engine is not tracking
+and that is older than `orphanAfterMs` (default `lockTtlMs`), emitting an
+`orphaned-run` event. Before, a ghost run was recovered only at daemon start;
+a long-lived process kept the corpse and the task never fired again.
+`engine.runOrphanSweep()` runs one pass on demand.
+- **An unset timeoutMs is no longer «forever».** The run ceiling is now one
+rule for sync and async: `> 0` = that value, `-1` = no ceiling (explicit
+opt-out), omitted = the engine's `pollTimeoutMs` (25 min by default). A wedged
+sync worker used to hang the tick loop indefinitely.
+- **Resume re-plans overdue slots.** `POST /tasks/:name/resume` and
+`POST /schedules/:id/resume` moved the flag back but left `nextRunAt` in the
+past, so the task read «active» and never ran. A resume now skips a missed
+recurring window to the next future slot (same rule as a queue resume);
+`once` slots and pending retries still play once.
+
 ## 2026-11-19 — overlap policy, boot grace, lock truth (core 0.59.0 / storage-mongo 0.6.3 / storage-mysql 0.6.2 / storage-postgres 0.6.2 / admin-api 0.6.0 / mcp 0.6.3 / ui 0.4.2 / daemon 0.14.0 / cli 0.3.3)
 
 - **onOverlap — one task never runs twice.** Schedule-fired runs were already
