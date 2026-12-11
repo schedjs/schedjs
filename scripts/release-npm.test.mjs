@@ -6,6 +6,7 @@ import {
   parseNpmVersions,
   planWave,
   readTarEntry,
+  shippedBins,
   waitForVersion,
 } from './release-npm-lib.mjs';
 
@@ -153,6 +154,18 @@ describe('checkInstalled (инсталл-смоук)', () => {
       '@schedjs/admin-api: dependencies.@schedjs/core=workspace:*',
       '@schedjs/mcp: нерезолвленная зависимость @schedjs/core=file:../core',
     ]);
+  });
+
+  it('shippedBins: зонд только по бинарям волны (волна без cli не ждёт `sched`)', () => {
+    const bins = shippedBins([
+      { name: '@schedjs/daemon', manifest: { bin: { schedd: 'dist/entry.js' } } },
+      { name: '@schedjs/cli', manifest: { bin: { sched: 'dist/index.js' } } },
+      { name: '@schedjs/strbin', manifest: { bin: './bin/run.js' } }, // string bin → имя пакета
+      { name: '@schedjs/core', manifest: { name: '@schedjs/core' } },
+    ]);
+    expect(bins.sort()).toEqual(['sched', 'schedd', 'strbin']);
+    expect(shippedBins([{ name: '@schedjs/core', manifest: { name: '@schedjs/core' } }])).toEqual([]);
+    expect(shippedBins([{ name: '@schedjs/x', manifest: null }])).toEqual([]);
   });
 
   it('отсутствующий манифест в node_modules — проблема, а не тихий проход', () => {

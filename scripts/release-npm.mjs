@@ -21,7 +21,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { PUBLISH_ORDER, assertPackedManifest, checkInstalled, parseNpmVersions, planWave, readTarEntry, waitForVersion } from './release-npm-lib.mjs';
+import { PUBLISH_ORDER, assertPackedManifest, checkInstalled, parseNpmVersions, planWave, readTarEntry, shippedBins, waitForVersion } from './release-npm-lib.mjs';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const IS_WIN = process.platform === 'win32';
@@ -182,11 +182,12 @@ async function main() {
       const coreExports = run('node', [probe], { cwd: smoke }).trim();
       log(`  @schedjs/core экспортов: ${coreExports}`);
       if (Number(coreExports) < 1) throw new Error('install-smoke: @schedjs/core не импортируется');
-      for (const bin of ['schedd', 'sched']) {
+      for (const bin of shippedBins(installed)) {
         const out = run(join(smoke, 'node_modules', '.bin', IS_WIN ? `${bin}.cmd` : bin), ['--help'], { cwd: smoke });
         if (!/usage|Usage|--help/i.test(out)) throw new Error(`install-smoke: ${bin} --help не ответил`);
         log(`  ${bin} --help: ok`);
       }
+      if (shippedBins(installed).length === 0) log('  бинарей в волне нет — зонд пропущен');
     }
     log('\nГОТОВО');
   } finally {

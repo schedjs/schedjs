@@ -11,6 +11,10 @@ export default defineNuxtConfig({
 
   css: ['~/assets/css/main.css'],
 
+  // Docus pulls @nuxt/robots in; with an app.baseURL it refuses to emit
+  // robots.txt and fails the build (CI docs job). Sitemap still ships.
+  robots: { robotsTxt: false },
+
   content: {
     build: {
       markdown: {

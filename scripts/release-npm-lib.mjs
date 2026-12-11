@@ -204,3 +204,22 @@ export function checkInstalled(installed) {
   }
   return { ok: problems.length === 0, problems };
 }
+
+/**
+ * Binaries the installed wave actually ships — a wave without `cli` has no
+ * `sched` bin, and probing a missing bin is a harness bug, not a product one
+ * (release 0.60.0 failed its smoke that way while every package had landed).
+ *
+ * @param {Array<{name: string, manifest: object|null}>} installed
+ * @returns {string[]}
+ */
+export function shippedBins(installed) {
+  const bins = new Set();
+  for (const { name, manifest } of installed) {
+    const bin = manifest?.bin;
+    // a string bin is linked under the package's unscoped name (npm rule)
+    if (typeof bin === 'string') bins.add(name.split('/').pop());
+    else if (bin && typeof bin === 'object') for (const key of Object.keys(bin)) bins.add(key);
+  }
+  return [...bins];
+}
