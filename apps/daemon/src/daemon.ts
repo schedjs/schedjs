@@ -142,8 +142,8 @@ export interface Daemon {
   getIngressServer(): Server | undefined;
   /** Load tasks.json → validate runners → sync → recover orphan runs → start the engine loops. */
   start(): Promise<void>;
-  /** Stop the loops and close the database. */
-  stop(): void;
+  /** Stop the loops, drain ingress in-flight requests and close the database. */
+  stop(): Promise<void>;
   /**
    * One live-sync pass (idempotent): re-read tasks.json and reconcile. A
    * broken/missing file is logged and skipped — the daemon keeps running with
@@ -385,29 +385,36 @@ export function createDaemon(options: DaemonOptions): Daemon {
       } catch (err) {
         // a failed start (bad tasks.json, port in use) must not leak the admin
         // server / engine / sqlite handle it already opened
-        daemon.stop();
+        await daemon.stop();
         throw err;
       }
     },
     async runSyncOnce() {
       await syncLoop();
     },
-    stop() {
+    async stop() {
       if (syncTimer) clearInterval(syncTimer);
       syncTimer = null;
       engine.stop();
       if (adminServer) adminServer.close();
-      // external storage is owned by the caller — only close the sqlite we created.
-      // Close it AFTER the ingress server finishes in-flight hook handlers.
       const closeDb = () => {
+        // external storage is owned by the caller — only close the sqlite we created
         try {
           db?.close();
         } catch {
           // stop() is idempotent — a second call (or a failed start's cleanup) finds it closed
         }
       };
-      if (ingressServer) void ingressServer.close().then(closeDb, closeDb);
-      else closeDb();
+      // close sqlite only AFTER ingress drains in-flight hook handlers
+      if (ingressServer) {
+        try {
+          await ingressServer.close();
+        } finally {
+          closeDb();
+        }
+      } else {
+        closeDb();
+      }
     },
   };
   return daemon;

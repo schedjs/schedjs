@@ -121,6 +121,7 @@ export function createIngressServer(options: IngressServerOptions): IngressServe
     ...(options.now ? { now: options.now } : {}),
   });
   const host = options.host ?? '127.0.0.1';
+  let closing = false;
 
   const server = createServer((req, res) => {
     void handle(req, res).catch((err: unknown) => {
@@ -216,6 +217,11 @@ export function createIngressServer(options: IngressServerOptions): IngressServe
         };
         const onListening = () => {
           server.off('error', onError);
+          if (closing) {
+            server.close();
+            reject(new Error('ingress server closed during listen'));
+            return;
+          }
           resolve();
         };
         server.once('error', onError);
@@ -224,6 +230,7 @@ export function createIngressServer(options: IngressServerOptions): IngressServe
       });
     },
     close() {
+      closing = true;
       return new Promise<void>((resolve) => {
         if (!server.listening) {
           resolve();

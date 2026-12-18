@@ -350,9 +350,10 @@ async function main(): Promise<void> {
   });
 
   const shutdown = () => {
-    daemon.stop();
-    process.stdout.write('\nschedd: stopped\n');
-    process.exit(0);
+    void daemon.stop().finally(() => {
+      process.stdout.write('\nschedd: stopped\n');
+      process.exit(0);
+    });
   };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);

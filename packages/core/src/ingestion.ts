@@ -7,7 +7,7 @@
  * All status transitions are create-if-absent at ingest and CAS afterwards (K22).
  */
 
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { buildDerivedSlot, truncatePayload } from './engine.js';
 import { validateInput } from './input-schema.js';
 import { applyTemplate, matchesFilter } from './mapping.js';
@@ -82,9 +82,15 @@ async function ingestWebhookUnsafe(
   // Step 3–4: auth — unknown/disabled id and bad signature are indistinguishable:
   // same 401, same body, HMAC always computed (dummy secret for unknown ids).
   if (!webhook) {
+    const dummy = options.dummySecret ?? DUMMY_SECRET;
+    // Unconditional HMAC work regardless of headers: verifyWebhookSignature
+    // short-circuits on a missing/duplicate header, while a known id computes at
+    // least one HMAC — AC9 "близкое время" needs the unknown-id path to pay the
+    // same baseline work (K3 step 3).
+    createHmac('sha256', dummy).update(req.rawBody).digest();
     verifyWebhookSignature({
       provider: 'generic',
-      secret: options.dummySecret ?? DUMMY_SECRET,
+      secret: dummy,
       rawBody: req.rawBody,
       rawHeaders: req.rawHeaders,
       now,
