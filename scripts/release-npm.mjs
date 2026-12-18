@@ -177,11 +177,17 @@ async function main() {
       if (!verdict.ok) throw new Error(`install-smoke провален: ${verdict.problems.join('; ')}`);
 
       // Инлайн `-e` через shell на Windows ломается (`=>` читается как редирект) — пишем файл.
-      const probe = join(smoke, 'probe-core.mjs');
-      writeFileSync(probe, "const m = await import('@schedjs/core');\nconsole.log(Object.keys(m).length);\n");
-      const coreExports = run('node', [probe], { cwd: smoke }).trim();
-      log(`  @schedjs/core экспортов: ${coreExports}`);
-      if (Number(coreExports) < 1) throw new Error('install-smoke: @schedjs/core не импортируется');
+      // Зонд core — только когда core в волне: прогон `--only=ui` не ставит core,
+      // и безусловный импорт ронял смоук здоровой публикации (0.61.1).
+      if (installed.some((p) => p.name === '@schedjs/core' && p.manifest)) {
+        const probe = join(smoke, 'probe-core.mjs');
+        writeFileSync(probe, "const m = await import('@schedjs/core');\nconsole.log(Object.keys(m).length);\n");
+        const coreExports = run('node', [probe], { cwd: smoke }).trim();
+        log(`  @schedjs/core экспортов: ${coreExports}`);
+        if (Number(coreExports) < 1) throw new Error('install-smoke: @schedjs/core не импортируется');
+      } else {
+        log('  @schedjs/core не в волне — зонд core пропущен');
+      }
       for (const bin of shippedBins(installed)) {
         const out = run(join(smoke, 'node_modules', '.bin', IS_WIN ? `${bin}.cmd` : bin), ['--help'], { cwd: smoke });
         if (!/usage|Usage|--help/i.test(out)) throw new Error(`install-smoke: ${bin} --help не ответил`);
