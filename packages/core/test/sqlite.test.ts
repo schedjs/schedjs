@@ -40,6 +40,36 @@ describe('sqlite adapter', () => {
     expect(() => createSqliteStorage(db)).not.toThrow();
   });
 
+  it('adds webhook tables and idx_runs_schedule on an existing pre-v0.7 db', () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec(`
+      CREATE TABLE task_runs (
+        id TEXT PRIMARY KEY, task_name TEXT NOT NULL, runner TEXT NOT NULL DEFAULT 'http',
+        started_at INTEGER NOT NULL, finished_at INTEGER, status TEXT NOT NULL,
+        data TEXT, result TEXT, error TEXT, progress INTEGER, log TEXT, artifacts TEXT,
+        worker_ref TEXT, attempt INTEGER NOT NULL DEFAULT 1,
+        "trigger" TEXT NOT NULL DEFAULT 'schedule', triggered_by TEXT,
+        temporary INTEGER NOT NULL DEFAULT 0, retry_of TEXT
+      );
+    `);
+    createSqliteStorage(db);
+    const tables = (db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`).all() as Array<{ name: string }>).map(
+      (r) => r.name,
+    );
+    expect(tables).toEqual(expect.arrayContaining(['webhooks', 'deliveries', 'trigger_tokens']));
+    const indexes = (
+      db.prepare(`SELECT name FROM sqlite_master WHERE type = 'index'`).all() as Array<{ name: string }>
+    ).map((r) => r.name);
+    expect(indexes).toEqual(
+      expect.arrayContaining([
+        'idx_runs_schedule',
+        'idx_webhooks_task_name',
+        'idx_deliveries_webhook_received',
+        'idx_deliveries_schedule',
+      ]),
+    );
+  });
+
   it('adds idx_runs_started on an existing db with accumulated runs (no data loss)', async () => {
     const db = new DatabaseSync(':memory:');
     // Pre-R4 task_runs: every column the adapter reads, but no started_at index.

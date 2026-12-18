@@ -3,6 +3,7 @@ import { createPool } from 'mysql2/promise';
 import type {
   ArtifactRef,
   CompleteResult,
+  DeliveryRecord,
   DisabledBy,
   OverlapPolicy,
   RetryPolicy,
@@ -16,7 +17,9 @@ import type {
   Storage,
   TaskListFilter,
   TaskRecord,
+  TriggerToken,
   RunUpdate,
+  WebhookRecord,
 } from '@schedjs/core';
 
 /** DB name from a mysql URI path (`mysql://u:p@host:3306/mydb` → `mydb`). */
@@ -115,6 +118,53 @@ interface RunRow {
   retry_of: string | null;
 }
 
+interface WebhookRow {
+  id: string;
+  task_name: string;
+  provider: string;
+  provider_config: string | null;
+  secret: string;
+  previous_secret: string | null;
+  previous_secret_expires_at: number | null;
+  filter_json: string | null;
+  template_json: string | null;
+  priority: number;
+  retry_json: string | null;
+  dedup_key: string | null;
+  paused: number;
+  disabled: number;
+  disabled_by: string | null;
+  file_managed: number;
+  created_at: number;
+  updated_at: number;
+}
+
+interface DeliveryRow {
+  id: string;
+  webhook_id: string;
+  delivery_id: string;
+  received_at: number;
+  status: string;
+  reason: string | null;
+  reason_code: string | null;
+  payload_digest: string;
+  payload_size: number;
+  payload: string;
+  schedule_id: string | null;
+  data: string | null;
+}
+
+interface TriggerTokenRow {
+  id: string;
+  task_name: string;
+  label: string;
+  token_hash: string;
+  created_at: number;
+  expires_at: number | null;
+  revoked_at: number | null;
+  last_used_at: number | null;
+}
+
 const epoch = (d: Date | null): number | null => (d ? d.getTime() : null);
 const date = (n: number | null): Date | null => (n === null ? null : new Date(n));
 /** Safe JSON read: a corrupt row (foreign writer, manual edit) must never crash the tick. */
@@ -155,11 +205,20 @@ function rowToTask(row: TaskRow): TaskRecord {
   };
 }
 
+function parseSchedule(s: string | null): Schedule | null {
+  const parsed = json(s) as Schedule | null;
+  // JSON has no Date: revive a one-shot's `at` so ScheduleRecord.schedule keeps its type.
+  if (parsed && parsed.kind === 'once' && typeof parsed.at === 'string') {
+    return { kind: 'once', at: new Date(parsed.at) };
+  }
+  return parsed;
+}
+
 function rowToSchedule(row: ScheduleRow): ScheduleRecord {
   return {
     id: row.id,
     taskName: row.task_name,
-    schedule: json(row.schedule_json) as Schedule,
+    schedule: parseSchedule(row.schedule_json) as Schedule,
     tz: row.tz,
     data: json(row.data),
     externalId: row.external_id,
@@ -252,6 +311,104 @@ function scheduleValues(s: ScheduleRecord): Array<string | number | null> {
     s.disabledBy ?? null,
     s.fileManaged === false ? 0 : 1,
   ];
+}
+
+function rowToWebhook(row: WebhookRow): WebhookRecord {
+  return {
+    id: row.id,
+    taskName: row.task_name,
+    provider: row.provider as WebhookRecord['provider'],
+    providerConfig: (json(row.provider_config) as WebhookRecord['providerConfig']) ?? {},
+    secret: row.secret,
+    previousSecret: row.previous_secret,
+    previousSecretExpiresAt: date(row.previous_secret_expires_at),
+    filter: json(row.filter_json),
+    template: json(row.template_json),
+    priority: row.priority,
+    retry: row.retry_json === null ? null : (json(row.retry_json) as RetryPolicy),
+    dedupKey: row.dedup_key,
+    paused: row.paused === 1,
+    disabled: row.disabled === 1,
+    disabledBy: (row.disabled_by as DisabledBy | null) ?? null,
+    fileManaged: row.file_managed === 1,
+    createdAt: new Date(row.created_at),
+    updatedAt: new Date(row.updated_at),
+  };
+}
+
+function rowToDelivery(row: DeliveryRow): DeliveryRecord {
+  return {
+    id: row.id,
+    webhookId: row.webhook_id,
+    deliveryId: row.delivery_id,
+    receivedAt: new Date(row.received_at),
+    status: row.status as DeliveryRecord['status'],
+    reason: row.reason,
+    reasonCode: row.reason_code as DeliveryRecord['reasonCode'],
+    payloadDigest: row.payload_digest,
+    payloadSize: row.payload_size,
+    payload: row.payload,
+    scheduleId: row.schedule_id,
+    data: json(row.data),
+  };
+}
+
+function rowToTriggerToken(row: TriggerTokenRow): TriggerToken {
+  return {
+    id: row.id,
+    taskName: row.task_name,
+    label: row.label,
+    tokenHash: row.token_hash,
+    createdAt: new Date(row.created_at),
+    expiresAt: date(row.expires_at),
+    revokedAt: date(row.revoked_at),
+    lastUsedAt: date(row.last_used_at),
+  };
+}
+
+function webhookValues(w: WebhookRecord): Array<string | number | null> {
+  return [
+    w.id,
+    w.taskName,
+    w.provider,
+    JSON.stringify(w.providerConfig ?? {}),
+    w.secret,
+    w.previousSecret,
+    epoch(w.previousSecretExpiresAt),
+    jsonString(w.filter),
+    jsonString(w.template),
+    w.priority,
+    w.retry === null ? null : JSON.stringify(w.retry),
+    w.dedupKey,
+    w.paused ? 1 : 0,
+    w.disabled ? 1 : 0,
+    w.disabledBy,
+    w.fileManaged ? 1 : 0,
+    w.createdAt.getTime(),
+    w.updatedAt.getTime(),
+  ];
+}
+
+function deliveryValues(d: DeliveryRecord): Array<string | number | null> {
+  return [
+    d.webhookId,
+    d.deliveryId,
+    d.receivedAt.getTime(),
+    d.status,
+    d.reason,
+    d.reasonCode,
+    d.payloadDigest,
+    d.payloadSize,
+    d.payload,
+    d.scheduleId,
+    jsonString(d.data),
+  ];
+}
+
+/** MySQL duplicate-key error (ER_DUP_ENTRY 1062) — create-if-absent returns {created:false}. */
+function isDuplicateKey(err: unknown): boolean {
+  const e = err as { code?: string; errno?: number } | null;
+  return e?.code === 'ER_DUP_ENTRY' || e?.errno === 1062;
 }
 
 /**
@@ -471,6 +628,74 @@ const MIGRATIONS: Array<{ version: number; up: MigrationStep[] }> = [
       { sql: `ALTER TABLE schedules ADD COLUMN on_overlap VARCHAR(8)`, guard: { table: 'schedules', column: 'on_overlap' } },
     ],
   },
+  {
+    // v11 — incoming webhooks (requirements:160, tasks 5546–5548): webhooks,
+    // deliveries, trigger_tokens + task_runs.schedule_id widened to VARCHAR(255)
+    // for wh:<webhookId>:<deliveryId> derived slot ids (≤168 chars, K16/§22).
+    // payload is MEDIUMTEXT: MySQL TEXT is capped at 64 KB, pre-terminal payloads
+    // may be up to 1 MB (K5). Function step guards the index (no IF NOT EXISTS).
+    version: 11,
+    up: [
+      `CREATE TABLE IF NOT EXISTS webhooks (
+        id                        VARCHAR(255) PRIMARY KEY,
+        task_name                 VARCHAR(255) NOT NULL,
+        provider                  VARCHAR(32)  NOT NULL,
+        provider_config           TEXT,
+        secret                    TEXT         NOT NULL,
+        previous_secret           TEXT,
+        previous_secret_expires_at BIGINT,
+        filter_json               TEXT,
+        template_json             TEXT,
+        priority                  INT          NOT NULL DEFAULT 0,
+        retry_json                TEXT,
+        dedup_key                 VARCHAR(255) UNIQUE,
+        paused                    TINYINT(1)   NOT NULL DEFAULT 0,
+        disabled                  TINYINT(1)   NOT NULL DEFAULT 0,
+        disabled_by               VARCHAR(16),
+        file_managed              TINYINT(1)   NOT NULL DEFAULT 1,
+        created_at                BIGINT       NOT NULL,
+        updated_at                BIGINT       NOT NULL,
+        KEY idx_webhooks_task_name (task_name)
+      )`,
+      `CREATE TABLE IF NOT EXISTS deliveries (
+        id             VARCHAR(255) PRIMARY KEY,
+        webhook_id     VARCHAR(255) NOT NULL,
+        delivery_id    VARCHAR(255) NOT NULL,
+        received_at    BIGINT       NOT NULL,
+        status         VARCHAR(32)  NOT NULL,
+        reason         TEXT,
+        reason_code    VARCHAR(32),
+        payload_digest TEXT         NOT NULL,
+        payload_size   INT          NOT NULL,
+        payload        MEDIUMTEXT   NOT NULL,
+        schedule_id    VARCHAR(255),
+        data           TEXT,
+        UNIQUE KEY uq_deliveries_webhook_delivery (webhook_id, delivery_id),
+        KEY idx_deliveries_webhook_received (webhook_id, received_at),
+        KEY idx_deliveries_schedule (schedule_id)
+      )`,
+      `CREATE TABLE IF NOT EXISTS trigger_tokens (
+        id           VARCHAR(255) PRIMARY KEY,
+        task_name    VARCHAR(255) NOT NULL,
+        label        VARCHAR(255) NOT NULL,
+        token_hash   VARCHAR(64)  NOT NULL UNIQUE,
+        created_at   BIGINT       NOT NULL,
+        expires_at   BIGINT,
+        revoked_at   BIGINT,
+        last_used_at BIGINT
+      )`,
+      async (pool) => {
+        await pool.query(`ALTER TABLE task_runs MODIFY COLUMN schedule_id VARCHAR(255)`);
+        const rows = (await pool.query(
+          `SELECT COUNT(*) AS c FROM INFORMATION_SCHEMA.STATISTICS
+           WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'task_runs' AND INDEX_NAME = 'idx_runs_schedule'`,
+        ))[0] as RowDataPacket[];
+        if (Number((rows[0] as { c: number | string }).c) === 0) {
+          await pool.query(`CREATE INDEX idx_runs_schedule ON task_runs (schedule_id)`);
+        }
+      },
+    ],
+  },
 ];
 
 async function migrate(pool: Pool): Promise<void> {
@@ -536,6 +761,44 @@ export async function createMysqlStorage(pool: Pool): Promise<Storage> {
     const rows = (await pool.query(`SELECT * FROM schedules WHERE id = ?`, [id]))[0] as RowDataPacket[];
     const row = rows[0] as ScheduleRow | undefined;
     return row ? rowToSchedule(row) : null;
+  }
+
+  async function loadWebhook(id: string): Promise<WebhookRecord | null> {
+    const rows = (await pool.query(`SELECT * FROM webhooks WHERE id = ?`, [id]))[0] as RowDataPacket[];
+    const row = rows[0] as WebhookRow | undefined;
+    return row ? rowToWebhook(row) : null;
+  }
+
+  async function upsertWebhookRow(w: WebhookRecord): Promise<void> {
+    await pool.query(
+      `INSERT INTO webhooks
+        (id, task_name, provider, provider_config, secret, previous_secret, previous_secret_expires_at, filter_json, template_json, priority, retry_json, dedup_key, paused, disabled, disabled_by, file_managed, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE
+         task_name = VALUES(task_name),
+         provider = VALUES(provider),
+         provider_config = VALUES(provider_config),
+         secret = VALUES(secret),
+         previous_secret = VALUES(previous_secret),
+         previous_secret_expires_at = VALUES(previous_secret_expires_at),
+         filter_json = VALUES(filter_json),
+         template_json = VALUES(template_json),
+         priority = VALUES(priority),
+         retry_json = VALUES(retry_json),
+         dedup_key = VALUES(dedup_key),
+         paused = VALUES(paused),
+         disabled = VALUES(disabled),
+         disabled_by = VALUES(disabled_by),
+         file_managed = VALUES(file_managed),
+         updated_at = VALUES(updated_at)`,
+      webhookValues(w),
+    );
+  }
+
+  async function loadDelivery(id: string): Promise<DeliveryRecord | null> {
+    const rows = (await pool.query(`SELECT * FROM deliveries WHERE id = ?`, [id]))[0] as RowDataPacket[];
+    const row = rows[0] as DeliveryRow | undefined;
+    return row ? rowToDelivery(row) : null;
   }
 
   async function upsertScheduleRow(s: ScheduleRecord): Promise<void> {
@@ -870,6 +1133,10 @@ export async function createMysqlStorage(pool: Pool): Promise<Storage> {
         where.push('runner = ?');
         params.push(filter.runner);
       }
+      if (filter.scheduleId !== undefined) {
+        where.push('schedule_id = ?');
+        params.push(filter.scheduleId);
+      }
       // Start-time window, both bounds inclusive (epoch ms) — served by idx_runs_started.
       if (filter.since !== undefined) {
         where.push('started_at >= ?');
@@ -898,6 +1165,189 @@ export async function createMysqlStorage(pool: Pool): Promise<Storage> {
       if (!row) return;
       const { status, ...rest } = finish;
       await updateRunRow(runId, { ...row, ...rest, status, finishedAt: new Date() });
+    },
+
+    // --- incoming webhooks ---
+    async createWebhook(webhook) {
+      if (webhook.dedupKey !== null) {
+        const [rows] = await pool.query(`SELECT id FROM webhooks WHERE dedup_key = ?`, [webhook.dedupKey]);
+        const conflict = (rows as Array<{ id: string }>)[0];
+        if (conflict && conflict.id !== webhook.id) {
+          throw new Error(`duplicate webhook dedupKey: ${webhook.dedupKey}`);
+        }
+      }
+      await upsertWebhookRow(webhook);
+    },
+
+    async getWebhook(id) {
+      return loadWebhook(id);
+    },
+
+    async updateWebhook(id, patch) {
+      const row = await loadWebhook(id);
+      if (!row) return; // idempotent no-op
+      const { id: _id, ...rest } = patch; // id is the identity, never patchable
+      const merged = { ...row, ...rest, id };
+      if (merged.dedupKey !== null && merged.dedupKey !== row.dedupKey) {
+        const [rows] = await pool.query(`SELECT id FROM webhooks WHERE dedup_key = ?`, [merged.dedupKey]);
+        const conflict = (rows as Array<{ id: string }>)[0];
+        if (conflict && conflict.id !== id) throw new Error(`duplicate webhook dedupKey: ${merged.dedupKey}`);
+      }
+      await upsertWebhookRow(merged);
+    },
+
+    async deleteWebhook(id) {
+      await pool.query(`DELETE FROM webhooks WHERE id = ?`, [id]);
+    },
+
+    async listWebhooks(filter = {}) {
+      const limit = Math.min(filter.limit ?? 100, 1000);
+      const offset = filter.offset ?? 0;
+      const [rows] = await pool.query(`SELECT * FROM webhooks ORDER BY id LIMIT ? OFFSET ?`, [limit, offset]);
+      return (rows as unknown as WebhookRow[]).map(rowToWebhook);
+    },
+
+    // --- webhook deliveries ---
+    async recordDelivery(delivery) {
+      try {
+        await pool.query(
+          `INSERT INTO deliveries
+            (id, webhook_id, delivery_id, received_at, status, reason, reason_code, payload_digest, payload_size, payload, schedule_id, data)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [delivery.id, ...deliveryValues(delivery)],
+        );
+        return { created: true };
+      } catch (err) {
+        if (isDuplicateKey(err)) return { created: false };
+        throw err;
+      }
+    },
+
+    async getDeliveryByKey(webhookId, deliveryId) {
+      const [rows] = await pool.query(`SELECT * FROM deliveries WHERE webhook_id = ? AND delivery_id = ?`, [
+        webhookId,
+        deliveryId,
+      ]);
+      const row = (rows as DeliveryRow[])[0];
+      return row ? rowToDelivery(row) : null;
+    },
+
+    async getDelivery(id) {
+      const [rows] = await pool.query(`SELECT * FROM deliveries WHERE id = ?`, [id]);
+      const row = (rows as DeliveryRow[])[0];
+      return row ? rowToDelivery(row) : null;
+    },
+
+    async listDeliveries(filter = {}) {
+      const where: string[] = [];
+      const params: Array<string | number> = [];
+      if (filter.webhookId !== undefined) {
+        where.push('webhook_id = ?');
+        params.push(filter.webhookId);
+      }
+      if (filter.status !== undefined) {
+        where.push('status = ?');
+        params.push(filter.status);
+      }
+      const sql =
+        `SELECT * FROM deliveries ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ` +
+        `ORDER BY received_at DESC, id ASC LIMIT ? OFFSET ?`;
+      params.push(Math.min(filter.limit ?? 100, 1000), filter.offset ?? 0);
+      const [rows] = await pool.query(sql, params);
+      return (rows as unknown as DeliveryRow[]).map(rowToDelivery);
+    },
+
+    async updateDelivery(id, cas) {
+      const existing = await loadDelivery(id);
+      if (!existing) return false;
+      const { id: _id, ...rest } = cas.patch; // id is the identity, never patchable
+      const merged = { ...existing, ...rest, id };
+      const [res] = await pool.query(
+        `UPDATE deliveries SET
+           webhook_id = ?, delivery_id = ?, received_at = ?, status = ?, reason = ?, reason_code = ?,
+           payload_digest = ?, payload_size = ?, payload = ?, schedule_id = ?, data = ?
+         WHERE id = ? AND status = ?`,
+        [...deliveryValues(merged), id, cas.expect],
+      );
+      return (res as ResultSetHeader).affectedRows === 1;
+    },
+
+    async pruneDeliveries({ olderThan }) {
+      const [res] = await pool.query(
+        `DELETE FROM deliveries
+         WHERE status IN ('dispatched', 'filtered', 'rejected', 'skipped', 'failed')
+           AND received_at < ?
+           AND (schedule_id IS NULL OR NOT EXISTS (SELECT 1 FROM schedules s WHERE s.id = deliveries.schedule_id))`,
+        [olderThan.getTime()],
+      );
+      return (res as ResultSetHeader).affectedRows;
+    },
+
+    // --- derived webhook slots ---
+    async createDerivedSlot(schedule) {
+      try {
+        await pool.query(
+          `INSERT INTO schedules
+            (id, task_name, schedule_json, tz, data, external_id, dedup_key, next_run_at, last_run_at, locked_at, fail_count, priority, retry_json, on_overlap, retry_count, last_run_id, paused, disabled, disabled_by, file_managed, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [...scheduleValues(schedule), Date.now(), Date.now()],
+        );
+        return { created: true };
+      } catch (err) {
+        if (isDuplicateKey(err)) return { created: false };
+        throw err;
+      }
+    },
+
+    async pruneDerivedSlots() {
+      const [res] = await pool.query(
+        `DELETE FROM schedules
+         WHERE LEFT(id, 3) = 'wh:' AND locked_at IS NULL
+           AND NOT (
+             EXISTS (SELECT 1 FROM deliveries d WHERE d.schedule_id = schedules.id AND d.status = 'scheduled')
+             AND EXISTS (SELECT 1 FROM webhooks w WHERE w.id = SUBSTRING_INDEX(SUBSTRING(schedules.id, 4), ':', 1))
+           )`,
+      );
+      return (res as ResultSetHeader).affectedRows;
+    },
+
+    // --- trigger tokens ---
+    async createTriggerToken(token) {
+      await pool.query(
+        `INSERT INTO trigger_tokens (id, task_name, label, token_hash, created_at, expires_at, revoked_at, last_used_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          token.id,
+          token.taskName,
+          token.label,
+          token.tokenHash,
+          token.createdAt.getTime(),
+          epoch(token.expiresAt),
+          epoch(token.revokedAt),
+          epoch(token.lastUsedAt),
+        ],
+      );
+    },
+
+    async getTriggerTokenByHash(tokenHash) {
+      const [rows] = await pool.query(`SELECT * FROM trigger_tokens WHERE token_hash = ?`, [tokenHash]);
+      const row = (rows as TriggerTokenRow[])[0];
+      return row ? rowToTriggerToken(row) : null;
+    },
+
+    async listTriggerTokens(filter = {}) {
+      const limit = Math.min(filter.limit ?? 100, 1000);
+      const offset = filter.offset ?? 0;
+      const [rows] = await pool.query(`SELECT * FROM trigger_tokens ORDER BY id LIMIT ? OFFSET ?`, [limit, offset]);
+      return (rows as unknown as TriggerTokenRow[]).map(rowToTriggerToken);
+    },
+
+    async revokeTriggerToken(id, revokedAt = new Date()) {
+      await pool.query(`UPDATE trigger_tokens SET revoked_at = ? WHERE id = ?`, [revokedAt.getTime(), id]);
+    },
+
+    async touchTriggerToken(id, at) {
+      await pool.query(`UPDATE trigger_tokens SET last_used_at = ? WHERE id = ?`, [at.getTime(), id]);
     },
   };
 }

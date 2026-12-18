@@ -161,4 +161,62 @@ export class AdminApiClient {
   async deleteRun(runId: string): Promise<void> {
     await this.req('DELETE', `/runs/${encodeURIComponent(runId)}`);
   }
+
+  async listWebhooks(filter: { limit?: number; offset?: number } = {}): Promise<Array<Record<string, unknown>>> {
+    const params = new URLSearchParams();
+    if (filter.limit !== undefined) params.set('limit', String(filter.limit));
+    if (filter.offset !== undefined) params.set('offset', String(filter.offset));
+    const qs = params.toString();
+    const body = await this.req<{ webhooks: Array<Record<string, unknown>> }>('GET', `/webhooks${qs ? `?${qs}` : ''}`);
+    return body.webhooks;
+  }
+
+  async getWebhook(webhookId: string): Promise<Record<string, unknown>> {
+    const body = await this.req<{ webhook: Record<string, unknown> }>('GET', `/webhooks/${encodeURIComponent(webhookId)}`);
+    return body.webhook;
+  }
+
+  async createWebhook(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const body = await this.req<{ webhook: Record<string, unknown> }>('POST', '/webhooks', payload);
+    return body.webhook;
+  }
+
+  async updateWebhook(webhookId: string, patch: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const body = await this.req<{ webhook: Record<string, unknown> }>('PATCH', `/webhooks/${encodeURIComponent(webhookId)}`, patch);
+    return body.webhook;
+  }
+
+  async deleteWebhook(webhookId: string): Promise<void> {
+    await this.req('DELETE', `/webhooks/${encodeURIComponent(webhookId)}`);
+  }
+
+  async listTokens(filter: { limit?: number; offset?: number } = {}): Promise<Array<Record<string, unknown>>> {
+    const params = new URLSearchParams();
+    if (filter.limit !== undefined) params.set('limit', String(filter.limit));
+    if (filter.offset !== undefined) params.set('offset', String(filter.offset));
+    const qs = params.toString();
+    const body = await this.req<{ tokens: Array<Record<string, unknown>> }>('GET', `/tokens${qs ? `?${qs}` : ''}`);
+    return body.tokens;
+  }
+
+  async createToken(payload: { taskName: string; label: string; expiresAt?: string | null }): Promise<{ token: Record<string, unknown>; plaintext: string }> {
+    return this.req<{ token: Record<string, unknown>; plaintext: string }>('POST', '/tokens', payload);
+  }
+
+  async revokeToken(tokenId: string): Promise<void> {
+    await this.req('POST', `/tokens/${encodeURIComponent(tokenId)}/revoke`);
+  }
+
+  async listDeliveries(
+    filter: { webhookId?: string; status?: string; limit?: number; offset?: number } = {},
+  ): Promise<Array<Record<string, unknown>>> {
+    const params = new URLSearchParams();
+    if (filter.webhookId !== undefined) params.set('webhookId', filter.webhookId);
+    if (filter.status !== undefined) params.set('status', filter.status);
+    if (filter.limit !== undefined) params.set('limit', String(filter.limit));
+    if (filter.offset !== undefined) params.set('offset', String(filter.offset));
+    const qs = params.toString();
+    const body = await this.req<{ deliveries: Array<Record<string, unknown>> }>('GET', `/deliveries${qs ? `?${qs}` : ''}`);
+    return body.deliveries;
+  }
 }

@@ -22,6 +22,8 @@ describe('parseCliArgs', () => {
       watchdogIntervalMs: 60_000,
       adminPort: null,
       adminHost: '127.0.0.1',
+      ingressPort: null,
+      ingressHost: '127.0.0.1',
     });
   });
 
@@ -64,6 +66,17 @@ describe('parseCliArgs', () => {
     expect(opts.watchdogIntervalMs).toBe(30_000);
     expect(opts.adminPort).toBe(8080);
     expect(opts.adminHost).toBe('0.0.0.0');
+  });
+
+  it('parses --ingress-port / --ingress-host, default off', () => {
+    expect(parseCliArgs([]).ingressPort).toBeNull();
+    expect(parseCliArgs([]).ingressHost).toBe('127.0.0.1');
+    const opts = parseCliArgs(['--ingress-port', '9090', '--ingress-host', '0.0.0.0']);
+    expect(opts.ingressPort).toBe(9090);
+    expect(opts.ingressHost).toBe('0.0.0.0');
+    expect(() => parseCliArgs(['--ingress-port', '0'])).toThrow(/ingress-port/);
+    expect(helpText()).toContain('--ingress-port');
+    expect(helpText()).toContain('--ingress-host');
   });
 
   it('accepts --startup-grace 0 (off — the default) and rejects a bad value', () => {

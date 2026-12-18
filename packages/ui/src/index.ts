@@ -4,9 +4,11 @@ import { SchedSchedules } from './sched-schedules.js';
 import { SchedTaskRun } from './sched-task-run.js';
 import { SchedStatus } from './sched-status.js';
 import { SchedQueue } from './sched-queue.js';
+import { SchedWebhooks } from './sched-webhooks.js';
+import { SchedTokens } from './sched-tokens.js';
 import { refreshFromSearch } from './refresh.js';
 
-export { SchedRuns, SchedTasks, SchedSchedules, SchedTaskRun, SchedStatus, SchedQueue, refreshFromSearch };
+export { SchedRuns, SchedTasks, SchedSchedules, SchedTaskRun, SchedStatus, SchedQueue, SchedWebhooks, SchedTokens, refreshFromSearch };
 
 /**
  * Register all sched custom elements. Safe to call repeatedly (idempotent).
@@ -21,6 +23,8 @@ export function defineSchedElements(): void {
     ['sched-task-run', SchedTaskRun],
     ['sched-status', SchedStatus],
     ['sched-queue', SchedQueue],
+    ['sched-webhooks', SchedWebhooks],
+    ['sched-tokens', SchedTokens],
   ] as const) {
     if (!customElements.get(tag)) customElements.define(tag, cls);
   }

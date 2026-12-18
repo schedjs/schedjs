@@ -83,7 +83,7 @@ engine loops + optional admin server.
 schedd [--tasks tasks.json] [--db sched.db] [--lock-ttl SECONDS]
        [--lock-heartbeat SECONDS] [--retention-ttl SECONDS] [--temporary-retention-ttl SECONDS]
        [--poll-timeout SECONDS] [--startup-grace SECONDS] [--tick-interval MS] [--watchdog-interval MS]
-       [--admin-port PORT] [--admin-host HOST] [--storage SPECIFIER]
+       [--admin-port PORT] [--admin-host HOST] [--ingress-port PORT] [--ingress-host HOST] [--storage SPECIFIER]
 ```
 
 <table>
@@ -383,6 +383,52 @@ schedd [--tasks tasks.json] [--db sched.db] [--lock-ttl SECONDS]
     
     <td>
       Bind host for the admin server
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        --ingress-port
+      </code>
+    </td>
+    
+    <td>
+      — (off)
+    </td>
+    
+    <td>
+      Serve incoming webhooks on this port: <code>
+        POST /hooks/:id
+      </code>
+      
+       + <code>
+        GET /health
+      </code>
+      
+       only (separate listener from the admin API; body cap 1 MB, per-IP token bucket → 429 + <code>
+        Retry-After
+      </code>
+      
+      )
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        --ingress-host
+      </code>
+    </td>
+    
+    <td>
+      <code>
+        127.0.0.1
+      </code>
+    </td>
+    
+    <td>
+      Bind host for the ingress server
     </td>
   </tr>
 </tbody>

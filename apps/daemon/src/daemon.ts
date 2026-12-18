@@ -8,6 +8,7 @@ import {
   createEngine,
   createEventLogger,
   createHttpRunner,
+  createIngestionHandler,
   createProcessRunner,
   createSqliteStorage,
   createSshRunner,
@@ -19,6 +20,7 @@ import {
 } from '@schedjs/core';
 import { createAdminApi } from '@schedjs/admin-api';
 import { createMcpRunner } from '@schedjs/mcp';
+import { createIngressServer, type HookHandler, type IngressLimits, type IngressServer } from './ingress.js';
 import type { AdminApi } from '@schedjs/admin-api';
 import type { Engine, Runner, Storage } from '@schedjs/core';
 
@@ -58,6 +60,14 @@ export interface DaemonOptions {
   runners?: Record<string, Runner>;
   /** Admin control plane: JSON api under /api/* + morda at / (same origin). */
   admin?: DaemonAdminOptions;
+  /** Incoming-webhook ingress listener (K2/K3, task:5561): default off. */
+  ingress?: {
+    port: number;
+    host?: string;
+    limits?: IngressLimits;
+    /** Test seam: override the /hooks/:id handler (default: K3 pipeline). */
+    onHook?: HookHandler;
+  };
   /** Status alerts: webhook on terminal run states / missed slots. See createAlerts. */
   alerts?: import('@schedjs/core').AlertsConfig;  /**
    * A schedule dispatched more than this many ms after its slot fires a
@@ -128,6 +138,8 @@ export interface Daemon {
   getAdminServer(): Server | undefined;
   /** Admin api (JSON control plane). Set after start() when admin configured. */
   getAdminApi(): AdminApi | undefined;
+  /** Ingress HTTP server (POST /hooks/:id + GET /health). Set after start() when ingress configured. */
+  getIngressServer(): Server | undefined;
   /** Load tasks.json → validate runners → sync → recover orphan runs → start the engine loops. */
   start(): Promise<void>;
   /** Stop the loops and close the database. */
@@ -262,9 +274,25 @@ export function createDaemon(options: DaemonOptions): Daemon {
 
   let adminApi: AdminApi | undefined;
   let adminServer: Server | undefined;
+  let ingressServer: IngressServer | undefined;
   let syncTimer: NodeJS.Timeout | null = null;
   let syncing = false;
   let consecutiveSyncFailures = 0;
+
+  async function startIngress(): Promise<void> {
+    if (!options.ingress) return;
+    // Default handler: the K3 ingestion pipeline (task:5562); tests may inject onHook.
+    const onHook: HookHandler =
+      options.ingress.onHook ??
+      createIngestionHandler(storage, options.now ? { now: options.now } : {});
+    ingressServer = createIngressServer({
+      port: options.ingress.port,
+      ...(options.ingress.host !== undefined ? { host: options.ingress.host } : {}),
+      ...(options.ingress.limits !== undefined ? { limits: options.ingress.limits } : {}),
+      onHook,
+    });
+    await ingressServer.listen();
+  }
 
   async function startAdmin(): Promise<void> {
     if (!options.admin) return;
@@ -312,8 +340,10 @@ export function createDaemon(options: DaemonOptions): Daemon {
     engine,
     getAdminServer: () => adminServer,
     getAdminApi: () => adminApi,
+    getIngressServer: () => ingressServer?.server,
     async start() {
       await startAdmin();
+      await startIngress();
       const defs = await loadTasksJson(options.tasksPath);
       const registered = new Set(Object.keys(runners));
       for (const def of defs) {
@@ -357,6 +387,7 @@ export function createDaemon(options: DaemonOptions): Daemon {
       syncTimer = null;
       engine.stop();
       if (adminServer) adminServer.close();
+      if (ingressServer) void ingressServer.close();
       // external storage is owned by the caller — only close the sqlite we created
       if (db) db.close();
     },

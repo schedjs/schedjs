@@ -1,9 +1,10 @@
+import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createAdminApi } from '../src/admin-api.js';
 import { createSqliteStorage, InputValidationError } from '@schedjs/core';
 import type { RunRecord, ScheduleRecord, TaskRecord } from '@schedjs/core';
-import { makeSchedule } from '@schedjs/core/storage-contract';
+import { makeSchedule, makeTriggerToken, makeWebhook } from '@schedjs/core/storage-contract';
 
 function makeTask(name: string, overrides: Partial<TaskRecord> = {}): TaskRecord {
   return {
@@ -1536,5 +1537,281 @@ describe('admin api — artifact proxy', () => {
 
     expect((await fetch(`${base}/runs/r-url/artifacts/0`)).status).toBe(400);
     await close();
+  });
+});
+
+describe('admin api — trigger tokens & async auth gate (task:5549)', () => {
+  const servers: Array<{ close: () => Promise<void> }> = [];
+  afterEach(async () => {
+    await Promise.all(servers.splice(0).map((s) => s.close()));
+  });
+
+  const sha256 = (v: string) => createHash('sha256').update(v).digest('hex');
+  const NOW = new Date('2026-08-16T12:00:00Z');
+  const freshStorage = () => createSqliteStorage(new DatabaseSync(':memory:'));
+
+  async function startApi(opts: { storage: ReturnType<typeof freshStorage>; apiKey?: string; now?: () => Date }) {
+    const engine = stubEngine(async (name) => makeRun('r-run', { taskName: name }));
+    const api = createAdminApi({
+      engine: {
+        triggerTask: async (name: string, o?: unknown) => {
+          engine.triggerCalls.push({ name, opts: o });
+          return engine.triggerResult(name);
+        },
+        retryRun: async (runId: string) => engine.retryResult(runId),
+        cancelRun: async (runId: string) => engine.cancelResult(runId),
+      } as never,
+      storage: opts.storage,
+      ...(opts.apiKey ? { auth: { apiKey: opts.apiKey } } : {}),
+      now: opts.now ?? (() => NOW),
+    });
+    const port = await api.listen(0);
+    const started = { engine, base: `http://127.0.0.1:${port}`, close: () => api.close() };
+    servers.push(started);
+    return started;
+  }
+
+  const post = (base: string, path: string, body?: unknown, token?: string) =>
+    fetch(`${base}${path}`, {
+      method: 'POST',
+      headers: {
+        ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+        ...(token !== undefined ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+
+  it('dev mode without apiKey: API open (200) + warning in the log, tokens not checked', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const storage = freshStorage();
+      await storage.upsertTask(makeTask('task-a'));
+      const { base } = await startApi({ storage });
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('SCHED_ADMIN_KEY'));
+      expect((await fetch(`${base}/tasks`)).status).toBe(200);
+      // an arbitrary Bearer token is ignored in dev mode (open admin)
+      expect((await fetch(`${base}/tasks`, { headers: { Authorization: 'Bearer garbage' } })).status).toBe(200);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('POST /tokens returns plaintext once (sha256 stored), GET /tokens lists metadata without token/hash', async () => {
+    const storage = freshStorage();
+    await storage.upsertTask(makeTask('task-a'));
+    const { base } = await startApi({ storage, apiKey: 'admin-key' });
+
+    const created = await post(base, '/tokens', { taskName: 'task-a', label: 'ci' }, 'admin-key');
+    expect(created.status).toBe(201);
+    const body = (await created.json()) as { token: Record<string, unknown>; plaintext: string };
+    expect(typeof body.plaintext).toBe('string');
+    expect(body.plaintext.length).toBeGreaterThan(20);
+    expect(body.token.taskName).toBe('task-a');
+    expect(body.token.label).toBe('ci');
+    expect(body.token.tokenHash).toBeUndefined();
+
+    const stored = await storage.getTriggerTokenByHash(sha256(body.plaintext));
+    expect(stored).not.toBeNull();
+    expect(stored!.id).toBe(body.token.id);
+    expect(stored!.tokenHash).toBe(sha256(body.plaintext));
+
+    const listed = await fetch(`${base}/tokens`, { headers: { Authorization: 'Bearer admin-key' } });
+    expect(listed.status).toBe(200);
+    const { tokens } = (await listed.json()) as { tokens: Array<Record<string, unknown>> };
+    expect(tokens).toHaveLength(1);
+    expect(tokens[0]!.id).toBe(body.token.id);
+    expect(tokens[0]!.tokenHash).toBeUndefined();
+    expect(JSON.stringify(tokens)).not.toContain(body.plaintext);
+  });
+
+  it('POST /tokens validates body; a token may be minted before the task exists (run answers 404)', async () => {
+    const storage = freshStorage();
+    await storage.upsertTask(makeTask('task-a'));
+    const { base } = await startApi({ storage, apiKey: 'admin-key' });
+    expect((await post(base, '/tokens', { label: 'x' }, 'admin-key')).status).toBe(400);
+    expect((await post(base, '/tokens', { taskName: 'task-a' }, 'admin-key')).status).toBe(400);
+    expect((await post(base, '/tokens', { taskName: 'task-a', label: 'x', expiresAt: 'not-a-date' }, 'admin-key')).status).toBe(400);
+    expect((await post(base, '/tokens', { taskName: 'ghost', label: 'x' }, 'admin-key')).status).toBe(201);
+  });
+
+  it('token access matrix: own POST /tasks/<name>/run only; foreign path/task → 403; paused/disabled → 403; missing → 404', async () => {
+    const storage = freshStorage();
+    await storage.upsertTask(makeTask('task-a'));
+    await storage.upsertTask(makeTask('task-b'));
+    await storage.upsertTask(makeTask('paused-task', { paused: true }));
+    await storage.upsertTask(makeTask('disabled-task', { disabled: true }));
+    const { base, engine } = await startApi({ storage, apiKey: 'admin-key' });
+
+    const mint = async (taskName: string, label = 'ci') => {
+      const r = await post(base, '/tokens', { taskName, label }, 'admin-key');
+      expect(r.status).toBe(201);
+      return ((await r.json()) as { plaintext: string }).plaintext;
+    };
+    const tokenA = await mint('task-a', 'ci');
+
+    // own task → 200; triggeredBy forced to token:<label> even if body says otherwise
+    const ok = await post(base, '/tasks/task-a/run', { triggeredBy: 'boss', data: { x: 1 } }, tokenA);
+    expect(ok.status).toBe(200);
+    expect(engine.triggerCalls).toHaveLength(1);
+    expect(engine.triggerCalls[0]!.name).toBe('task-a');
+    expect((engine.triggerCalls[0]!.opts as { triggeredBy?: string }).triggeredBy).toBe('token:ci');
+    expect((engine.triggerCalls[0]!.opts as { data?: unknown }).data).toEqual({ x: 1 });
+
+    // foreign task / foreign path → 403
+    expect((await post(base, '/tasks/task-b/run', undefined, tokenA)).status).toBe(403);
+    expect((await fetch(`${base}/tasks`, { headers: { Authorization: `Bearer ${tokenA}` } })).status).toBe(403);
+    expect((await post(base, '/tokens', { taskName: 'task-a', label: 'x' }, tokenA)).status).toBe(403);
+    expect((await post(base, '/tasks/task-a/pause', undefined, tokenA)).status).toBe(403);
+    expect((await post(base, '/tasks/task-a/run/extra', undefined, tokenA)).status).toBe(403);
+
+    // paused / disabled own task → 403; missing task → 404
+    const pausedToken = await mint('paused-task');
+    expect((await post(base, '/tasks/paused-task/run', undefined, pausedToken)).status).toBe(403);
+    const disabledToken = await mint('disabled-task');
+    expect((await post(base, '/tasks/disabled-task/run', undefined, disabledToken)).status).toBe(403);
+    const ghostToken = await mint('ghost');
+    expect((await post(base, '/tasks/ghost/run', undefined, ghostToken)).status).toBe(404);
+
+    // admin key still passes everywhere
+    expect((await fetch(`${base}/tasks`, { headers: { Authorization: 'Bearer admin-key' } })).status).toBe(200);
+
+    // no auth / broken token → 401
+    expect((await post(base, '/tasks/task-a/run')).status).toBe(401);
+    expect((await post(base, '/tasks/task-a/run', undefined, 'garbage')).status).toBe(401);
+  });
+
+  it('decodes percent-encoded task names for token access (POST /tasks/my%20task/run)', async () => {
+    const storage = freshStorage();
+    await storage.upsertTask(makeTask('my task'));
+    const { base, engine } = await startApi({ storage, apiKey: 'admin-key' });
+    const r = await post(base, '/tokens', { taskName: 'my task', label: 'enc' }, 'admin-key');
+    const token = ((await r.json()) as { plaintext: string }).plaintext;
+    const res = await post(base, '/tasks/my%20task/run', undefined, token);
+    expect(res.status).toBe(200);
+    expect(engine.triggerCalls[0]!.name).toBe('my task');
+  });
+
+  it('expired token → 401; revoked token → 401 immediately after POST /tokens/:id/revoke', async () => {
+    const storage = freshStorage();
+    await storage.upsertTask(makeTask('task-a'));
+    const now = new Date('2026-08-16T12:00:00Z');
+    const { base } = await startApi({ storage, apiKey: 'admin-key', now: () => now });
+
+    // expired by storage state (expiresAt in the past)
+    await storage.createTriggerToken(
+      makeTriggerToken({ id: 'tok-expired', taskName: 'task-a', tokenHash: sha256('expired-plain'), expiresAt: new Date('2026-08-16T11:00:00Z') }),
+    );
+    expect((await post(base, '/tasks/task-a/run', undefined, 'expired-plain')).status).toBe(401);
+
+    const created = await post(base, '/tokens', { taskName: 'task-a', label: 'rev' }, 'admin-key');
+    const { token, plaintext } = (await created.json()) as { token: { id: string }; plaintext: string };
+    expect((await post(base, '/tasks/task-a/run', undefined, plaintext)).status).toBe(200);
+
+    const revoked = await post(base, `/tokens/${token.id}/revoke`, undefined, 'admin-key');
+    expect(revoked.status).toBe(200);
+    expect((await post(base, '/tasks/task-a/run', undefined, plaintext)).status).toBe(401);
+    const row = await storage.getTriggerTokenByHash(sha256(plaintext));
+    expect(row!.revokedAt).toEqual(now);
+    expect((await post(base, '/tokens/nope/revoke', undefined, 'admin-key')).status).toBe(404);
+  });
+
+  it('touchTriggerToken updates lastUsedAt best-effort on successful token run', async () => {
+    const storage = freshStorage();
+    await storage.upsertTask(makeTask('task-a'));
+    const now = new Date('2026-08-16T12:00:00Z');
+    const { base } = await startApi({ storage, apiKey: 'admin-key', now: () => now });
+    const r = await post(base, '/tokens', { taskName: 'task-a', label: 'ci' }, 'admin-key');
+    const token = ((await r.json()) as { plaintext: string }).plaintext;
+    expect((await post(base, '/tasks/task-a/run', undefined, token)).status).toBe(200);
+    let row = await storage.getTriggerTokenByHash(sha256(token));
+    for (let i = 0; i < 50 && row?.lastUsedAt === null; i++) {
+      await new Promise((res) => setTimeout(res, 5));
+      row = await storage.getTriggerTokenByHash(sha256(token));
+    }
+    expect(row!.lastUsedAt).toEqual(now);
+  });
+});
+
+describe('admin api — webhook secret rotation (task:5550)', () => {
+  const servers: Array<{ close: () => Promise<void> }> = [];
+  afterEach(async () => {
+    await Promise.all(servers.splice(0).map((s) => s.close()));
+  });
+  const NOW = new Date('2026-08-16T12:00:00Z');
+  const freshStorage = () => createSqliteStorage(new DatabaseSync(':memory:'));
+
+  async function startApi(storage: ReturnType<typeof freshStorage>) {
+    const api = createAdminApi({
+      engine: { triggerTask: async () => null, retryRun: async () => null, cancelRun: async () => null } as never,
+      storage,
+      now: () => NOW,
+    });
+    const port = await api.listen(0);
+    const started = { base: `http://127.0.0.1:${port}`, close: () => api.close() };
+    servers.push(started);
+    return started;
+  }
+
+  const rotate = (base: string, id: string, body?: unknown) =>
+    fetch(`${base}/webhooks/${id}/rotate`, {
+      method: 'POST',
+      headers: body !== undefined ? { 'content-type': 'application/json' } : {},
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+
+  it('rotates a runtime webhook in one write: secret←new, previousSecret←old, expiresAt=now+24h; response has no secrets', async () => {
+    const storage = freshStorage();
+    await storage.createWebhook(
+      makeWebhook({ id: 'wh-rt', secret: 'old-secret-value', fileManaged: false }),
+    );
+    const { base } = await startApi(storage);
+
+    const res = await rotate(base, 'wh-rt', { secret: 'new-secret-value' });
+    expect(res.status).toBe(200);
+    const text = await res.text();
+    expect(text).not.toContain('old-secret-value');
+    expect(text).not.toContain('new-secret-value');
+    const body = JSON.parse(text) as { webhook: Record<string, unknown> };
+    expect(body.webhook.hasSecret).toBe(true);
+    expect(body.webhook.secret).toBeUndefined();
+    expect(body.webhook.previousSecret).toBeUndefined();
+    expect(new Date(body.webhook.previousSecretExpiresAt as string)).toEqual(
+      new Date(NOW.getTime() + 24 * 60 * 60 * 1000),
+    );
+
+    const stored = (await storage.getWebhook('wh-rt'))!;
+    expect(stored.secret).toBe('new-secret-value');
+    expect(stored.previousSecret).toBe('old-secret-value');
+    expect(stored.previousSecretExpiresAt).toEqual(new Date(NOW.getTime() + 24 * 60 * 60 * 1000));
+    expect(stored.updatedAt).toEqual(NOW);
+  });
+
+  it('refuses rotation for a file-managed webhook → 400 file-managed', async () => {
+    const storage = freshStorage();
+    await storage.createWebhook(makeWebhook({ id: 'wh-file', fileManaged: true }));
+    const { base } = await startApi(storage);
+    const res = await rotate(base, 'wh-file', { secret: 'new' });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toContain('file-managed');
+    // nothing changed
+    expect((await storage.getWebhook('wh-file'))!.secret).toBe('secret-current');
+  });
+
+  it('validates: unknown webhook → 404, bad/missing secret → 400, non-POST → 405', async () => {
+    const storage = freshStorage();
+    await storage.createWebhook(makeWebhook({ id: 'wh-rt', fileManaged: false }));
+    const { base } = await startApi(storage);
+    expect((await rotate(base, 'nope', { secret: 'x' })).status).toBe(404);
+    expect((await rotate(base, 'wh-rt', {})).status).toBe(400);
+    expect((await rotate(base, 'wh-rt', { secret: '' })).status).toBe(400);
+    expect((await rotate(base, 'wh-rt', { secret: 42 })).status).toBe(400);
+    const get = await fetch(`${base}/webhooks/wh-rt/rotate`);
+    expect(get.status).toBe(405);
+    const badId = await fetch(`${base}/webhooks/%E0%A4%A/rotate`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ secret: 'x' }),
+    });
+    expect(badId.status).toBe(400);
   });
 });

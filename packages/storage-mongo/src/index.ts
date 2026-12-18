@@ -2,6 +2,7 @@ import type { Db } from 'mongodb';
 import { MongoClient } from 'mongodb';
 import type {
   CompleteResult,
+  DeliveryRecord,
   RunFilter,
   RunFinish,
   RunUpdate,
@@ -11,12 +12,37 @@ import type {
   TaskListFilter,
   RunRecord,
   TaskRecord,
+  TriggerToken,
+  WebhookRecord,
 } from '@schedjs/core';
 
 export interface MongoStorageOptions {
-  /** Collection names. Default: 'sched_tasks' / 'sched_runs' / 'sched_schedules'. */
-  collections?: { tasks?: string; runs?: string; schedules?: string };
+  /** Collection names. Default: 'sched_tasks' / 'sched_runs' / 'sched_schedules' / 'sched_webhooks' / 'sched_deliveries' / 'sched_trigger_tokens'. */
+  collections?: {
+    tasks?: string;
+    runs?: string;
+    schedules?: string;
+    webhooks?: string;
+    deliveries?: string;
+    triggerTokens?: string;
+  };
 }
+
+/** True when `err` is a mongo duplicate-key error (code 11000). */
+function isDuplicateKey(err: unknown): boolean {
+  const e = err as { code?: number } | null;
+  return e?.code === 11000;
+}
+
+/** Webhook id embedded in a derived slot id `wh:<webhookId>:<deliveryId>`; null for non-derived ids. */
+function derivedWebhookId(slotId: string): string | null {
+  if (!slotId.startsWith('wh:')) return null;
+  const rest = slotId.slice(3);
+  const sep = rest.indexOf(':');
+  return sep < 0 ? '' : rest.slice(0, sep);
+}
+
+const TERMINAL_DELIVERY: DeliveryRecord['status'][] = ['dispatched', 'filtered', 'rejected', 'skipped', 'failed'];
 
 /**
  * Connection-class errors that a fresh topology (close + reconnect) can heal.
@@ -102,6 +128,9 @@ export async function createMongoStorage(db: Db, options: MongoStorageOptions = 
   const tasks = db.collection<TaskRecord>(options.collections?.tasks ?? 'sched_tasks');
   const runs = db.collection<RunRecord>(options.collections?.runs ?? 'sched_runs');
   const schedules = db.collection<ScheduleRecord>(options.collections?.schedules ?? 'sched_schedules');
+  const webhooks = db.collection<WebhookRecord>(options.collections?.webhooks ?? 'sched_webhooks');
+  const deliveries = db.collection<DeliveryRecord>(options.collections?.deliveries ?? 'sched_deliveries');
+  const triggerTokens = db.collection<TriggerToken>(options.collections?.triggerTokens ?? 'sched_trigger_tokens');
 
   // Retention/query indexes — matches the SQLite adapter's (idx_due, idx_runs_task,
   // idx_runs_started) plus the admin-API sort indexes (prod defect 2, books
@@ -111,11 +140,36 @@ export async function createMongoStorage(db: Db, options: MongoStorageOptions = 
   // /api/tasks + /api/runs error out. {startedAt:-1} doubles as the SQL adapters'
   // idx_runs_started for the RunFilter since/until window (R4) — MongoDB walks a
   // descending index in reverse, so no second index is needed.
-  await tasks.createIndex({ nextRunAt: 1 });
-  await tasks.createIndex({ name: 1 });
-  await runs.createIndex({ taskName: 1, startedAt: 1 });
-  await runs.createIndex({ startedAt: -1 });
-  await schedules.createIndex({ taskName: 1 });
+  // One createIndexes command per collection (in parallel): a per-index await
+  // would be 14 round trips on every open — noticeable under docker-on-Windows.
+  await Promise.all([
+    tasks.createIndexes([{ key: { nextRunAt: 1 } }, { key: { name: 1 } }]),
+    runs.createIndexes([
+      { key: { taskName: 1, startedAt: 1 } },
+      { key: { startedAt: -1 } },
+      { key: { scheduleId: 1 } },
+    ]),
+    schedules.createIndexes([
+      { key: { taskName: 1 } },
+      // K16/AC4 unique indexes (created in init, before any inserts — create-if-absent
+      // and token uniqueness depend on them; a plain find-then-insert would race).
+      { key: { id: 1 }, unique: true },
+    ]),
+    webhooks.createIndexes([
+      { key: { id: 1 }, unique: true },
+      { key: { taskName: 1 } },
+      { key: { dedupKey: 1 }, unique: true, partialFilterExpression: { dedupKey: { $type: 'string' } } },
+    ]),
+    deliveries.createIndexes([
+      { key: { webhookId: 1, deliveryId: 1 }, unique: true },
+      { key: { webhookId: 1, receivedAt: -1 } },
+      { key: { scheduleId: 1 } },
+    ]),
+    triggerTokens.createIndexes([
+      { key: { id: 1 }, unique: true },
+      { key: { tokenHash: 1 }, unique: true },
+    ]),
+  ]);
 
   const NO_ID = { projection: { _id: 0 } };
 
@@ -387,6 +441,7 @@ export async function createMongoStorage(db: Db, options: MongoStorageOptions = 
       if (filter.taskName !== undefined) q.taskName = filter.taskName;
       if (filter.status !== undefined) q.status = filter.status;
       if (filter.runner !== undefined) q.runner = filter.runner;
+      if (filter.scheduleId !== undefined) q.scheduleId = filter.scheduleId;
       // Start-time window, both bounds inclusive — served by the {startedAt:-1} index.
       // Raw Dates (not epoch ms like the SQL adapters): RunRecord.startedAt is a
       // Date and documents are stored verbatim, so startedAt is a BSON Date and
@@ -403,6 +458,179 @@ export async function createMongoStorage(db: Db, options: MongoStorageOptions = 
         .skip(filter.offset ?? 0)
         .limit(Math.min(filter.limit ?? 100, 1000))
         .toArray();
+    },
+
+    // --- incoming webhooks ---
+    async createWebhook(webhook) {
+      // replaceOne upsert by id: a dedupKey held by ANOTHER id trips the partial
+      // unique index (11000) and rejects — never silently merges rows.
+      await webhooks.replaceOne({ id: webhook.id }, { ...webhook }, { upsert: true });
+    },
+
+    async getWebhook(id) {
+      return webhooks.findOne({ id }, NO_ID) as Promise<WebhookRecord | null>;
+    },
+
+    async updateWebhook(id, patch) {
+      const { id: _id, ...rest } = patch; // id is the identity, never patchable
+      await webhooks.updateOne({ id }, { $set: clean(rest) });
+    },
+
+    async deleteWebhook(id) {
+      await webhooks.deleteOne({ id });
+    },
+
+    async listWebhooks(filter = {}) {
+      return webhooks
+        .find({}, NO_ID)
+        .sort({ id: 1 })
+        .skip(filter.offset ?? 0)
+        .limit(Math.min(filter.limit ?? 100, 1000))
+        .toArray();
+    },
+
+    // --- webhook deliveries ---
+    async recordDelivery(delivery) {
+      try {
+        await deliveries.insertOne({ ...delivery });
+        return { created: true };
+      } catch (err) {
+        if (isDuplicateKey(err)) return { created: false };
+        throw err;
+      }
+    },
+
+    async getDeliveryByKey(webhookId, deliveryId) {
+      return deliveries.findOne({ webhookId, deliveryId }, NO_ID) as Promise<DeliveryRecord | null>;
+    },
+
+    async getDelivery(id) {
+      return deliveries.findOne({ id }, NO_ID) as Promise<DeliveryRecord | null>;
+    },
+
+    async listDeliveries(filter = {}) {
+      const q: Record<string, unknown> = {};
+      if (filter.webhookId !== undefined) q.webhookId = filter.webhookId;
+      if (filter.status !== undefined) q.status = filter.status;
+      return deliveries
+        .find(q, NO_ID)
+        .sort({ receivedAt: -1, id: 1 })
+        .skip(filter.offset ?? 0)
+        .limit(Math.min(filter.limit ?? 100, 1000))
+        .toArray();
+    },
+
+    async updateDelivery(id, cas) {
+      const { id: _id, ...rest } = cas.patch; // id is the identity, never patchable
+      const updated = await deliveries.findOneAndUpdate(
+        { id, status: cas.expect },
+        { $set: clean(rest as Record<string, unknown>) },
+        { includeResultMetadata: false },
+      );
+      return updated !== null;
+    },
+
+    async pruneDeliveries({ olderThan }) {
+      const candidates = await deliveries
+        .find(
+          { status: { $in: TERMINAL_DELIVERY }, receivedAt: { $lt: olderThan } },
+          { projection: { _id: 1, scheduleId: 1 } },
+        )
+        .toArray();
+      if (candidates.length === 0) return 0;
+      const scheduleIds = [
+        ...new Set(candidates.map((c) => c.scheduleId as string | null).filter((x): x is string => x !== null)),
+      ];
+      const existing = new Set<string>(
+        scheduleIds.length === 0
+          ? []
+          : (
+              await schedules
+                .find({ id: { $in: scheduleIds } }, { projection: { _id: 0, id: 1 } })
+                .toArray()
+            ).map((s) => s.id as string),
+      );
+      const toDelete = candidates
+        .filter((c) => {
+          const sid = c.scheduleId as string | null;
+          return sid === null || !existing.has(sid);
+        })
+        .map((c) => c._id);
+      if (toDelete.length === 0) return 0;
+      const res = await deliveries.deleteMany({ _id: { $in: toDelete } } as Record<string, unknown>);
+      return res.deletedCount;
+    },
+
+    // --- derived webhook slots ---
+    async createDerivedSlot(schedule) {
+      try {
+        await schedules.insertOne({ ...schedule });
+        return { created: true };
+      } catch (err) {
+        if (isDuplicateKey(err)) return { created: false };
+        throw err;
+      }
+    },
+
+    async pruneDerivedSlots() {
+      const slots = await schedules
+        .find({ id: { $regex: '^wh:' }, lockedAt: null }, { projection: { _id: 1, id: 1 } })
+        .toArray();
+      if (slots.length === 0) return 0;
+      const slotIds = slots.map((s) => s.id as string);
+      const webhookIds = [...new Set(slotIds.map((id) => derivedWebhookId(id)).filter((x): x is string => x !== null && x !== ''))];
+      const [liveDeliveries, existingWebhooks] = await Promise.all([
+        deliveries
+          .find(
+            { scheduleId: { $in: slotIds }, status: 'scheduled' },
+            { projection: { _id: 0, scheduleId: 1 } },
+          )
+          .toArray(),
+        webhookIds.length === 0
+          ? Promise.resolve([])
+          : webhooks
+              .find({ id: { $in: webhookIds } }, { projection: { _id: 0, id: 1 } })
+              .toArray(),
+      ]);
+      const liveSlots = new Set(liveDeliveries.map((d) => d.scheduleId as string));
+      const liveWebhooks = new Set(existingWebhooks.map((w) => w.id as string));
+      const toDelete = slots
+        .filter((s) => {
+          const id = s.id as string;
+          const webhookId = derivedWebhookId(id);
+          const live = webhookId !== null && webhookId !== '' && liveWebhooks.has(webhookId) && liveSlots.has(id);
+          return !live;
+        })
+        .map((s) => s._id);
+      if (toDelete.length === 0) return 0;
+      const res = await schedules.deleteMany({ _id: { $in: toDelete } } as Record<string, unknown>);
+      return res.deletedCount;
+    },
+
+    // --- trigger tokens ---
+    async createTriggerToken(token) {
+      await triggerTokens.insertOne({ ...token });
+    },
+
+    async getTriggerTokenByHash(tokenHash) {
+      return triggerTokens.findOne({ tokenHash }, NO_ID) as Promise<TriggerToken | null>;
+    },
+
+    async listTriggerTokens(filter = {}) {
+      return triggerTokens
+        .find({}, NO_ID)
+        .sort({ id: 1 })
+        .skip(filter.offset ?? 0)
+        .limit(Math.min(filter.limit ?? 100, 1000))
+        .toArray();
+    },
+
+    async revokeTriggerToken(id, revokedAt = new Date()) {
+      await triggerTokens.updateOne({ id }, { $set: { revokedAt } });
+    },
+
+    async touchTriggerToken(id, at) {
+      await triggerTokens.updateOne({ id }, { $set: { lastUsedAt: at } });
     },
     },
     client,

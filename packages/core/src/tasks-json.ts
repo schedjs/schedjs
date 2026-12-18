@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import type { AlertsConfig } from './alerts.js';
@@ -5,8 +6,22 @@ import { nextRun } from './cron.js';
 import { parseSchedule } from './human.js';
 import type { Schedule } from './human.js';
 import { assertValidInputSchema, validateInput } from './input-schema.js';
+import { MappingValidationError, validateFilter, validateTemplate } from './mapping.js';
+import { mirrorWebhookState } from './engine.js';
 import type { Storage } from './storage.js';
-import type { DisabledBy, OverlapPolicy, RetryPolicy, RunStatus, ScheduleRecord, TaskRecord } from './types.js';
+import type {
+  DisabledBy,
+  OverlapPolicy,
+  RetryPolicy,
+  RunStatus,
+  ScheduleRecord,
+  TaskRecord,
+  WebhookFilter,
+  WebhookProvider,
+  WebhookProviderConfig,
+  WebhookRecord,
+  WebhookTemplate,
+} from './types.js';
 
 /**
  * One entry of a tasks.json file — the desired-state contract.
@@ -88,6 +103,25 @@ export interface TaskDefinition {
    */
   alerts?: Partial<AlertsConfig>;
   description?: string;
+  /**
+   * Incoming webhook declarations (task:5551, requirements:162). File-managed:
+   * `id = wh_<sha256(taskName NUL dedupKey)[:24]>`, `dedupKey` required and
+   * globally unique across the file, `template`/`filter` validated eagerly.
+   */
+  webhooks?: WebhookDeclaration[];
+}
+
+/** One `webhooks[]` entry in a task definition (task:5551, requirements:162). */
+export interface WebhookDeclaration {
+  provider: WebhookProvider;
+  providerConfig?: WebhookProviderConfig;
+  filter?: WebhookFilter | null;
+  template?: WebhookTemplate | null;
+  dedupKey: string;
+  secret: string;
+  previousSecret?: string;
+  priority?: number;
+  retry?: RetryPolicy;
 }
 
 /** The legacy single-schedule shape — rejected at load (use `schedules`). */
@@ -314,6 +348,156 @@ function validateEnginePolicy(def: TaskDefinition): void {
   }
 }
 
+const WEBHOOK_PROVIDERS: readonly WebhookProvider[] = ['generic', 'github', 'stripe', 'telegram'];
+const WEBHOOK_DECL_KEYS = new Set([
+  'provider',
+  'providerConfig',
+  'filter',
+  'template',
+  'dedupKey',
+  'secret',
+  'previousSecret',
+  'priority',
+  'retry',
+]);
+
+/** Deterministic file-webhook id (K1): `wh_<sha256(taskName NUL dedupKey)[:24]>`. */
+export function webhookIdFor(taskName: string, dedupKey: string): string {
+  return 'wh_' + createHash('sha256').update(`${taskName}\0${dedupKey}`).digest('hex').slice(0, 24);
+}
+
+function validateOneWebhookDeclaration(taskName: string, raw: unknown, where: string): void {
+  if (!isPlainObject(raw)) fail(taskName, `${where} must be an object`);
+  for (const key of Object.keys(raw)) {
+    if (!WEBHOOK_DECL_KEYS.has(key)) fail(taskName, `${where}: unknown field "${key}"`);
+  }
+  const provider = raw.provider;
+  if (typeof provider !== 'string' || !WEBHOOK_PROVIDERS.includes(provider as WebhookProvider)) {
+    fail(taskName, `${where}.provider must be one of ${WEBHOOK_PROVIDERS.join('|')}`);
+  }
+  if (raw.providerConfig !== undefined) {
+    if (!isPlainObject(raw.providerConfig)) fail(taskName, `${where}.providerConfig must be an object`);
+    const tol = raw.providerConfig.toleranceSeconds;
+    if (tol !== undefined && (typeof tol !== 'number' || !Number.isFinite(tol) || tol <= 0)) {
+      fail(taskName, `${where}.providerConfig.toleranceSeconds must be a positive number`);
+    }
+  }
+  if (!isNonEmptyString(raw.dedupKey)) fail(taskName, `${where}.dedupKey is required (non-empty string)`);
+  if (typeof raw.secret !== 'string' || raw.secret.length === 0) {
+    fail(taskName, `${where}.secret must be a non-empty string`);
+  }
+  if (raw.previousSecret !== undefined && raw.previousSecret !== null && typeof raw.previousSecret !== 'string') {
+    fail(taskName, `${where}.previousSecret must be a string`);
+  }
+  if (raw.priority !== undefined && raw.priority !== 0 && !isPositiveInt(raw.priority)) {
+    fail(taskName, `${where}.priority must be a non-negative integer`);
+  }
+  validateRetry(taskName, `${where}.retry`, raw.retry);
+  try {
+    validateTemplate(raw.template as WebhookTemplate | null | undefined);
+  } catch (e) {
+    if (e instanceof MappingValidationError) fail(taskName, `${where}.template: ${e.message}`);
+    throw e;
+  }
+  try {
+    validateFilter(raw.filter as WebhookFilter | null | undefined);
+  } catch (e) {
+    if (e instanceof MappingValidationError) fail(taskName, `${where}.filter: ${e.message}`);
+    throw e;
+  }
+}
+
+function validateWebhookDeclarations(taskName: string, raw: unknown): void {
+  if (raw === undefined) return;
+  if (!Array.isArray(raw)) fail(taskName, 'webhooks must be an array');
+  raw.forEach((entry, i) => validateOneWebhookDeclaration(taskName, entry, `webhooks[${i}]`));
+}
+
+const ENV_PLACEHOLDER_RE = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
+
+/**
+ * Resolve `${ENV_VAR}` placeholders in a webhook secret (task:5552). File load
+ * path only: an unset variable fails fast naming the VARIABLE (never a value).
+ */
+function resolveSecretEnv(taskName: string, where: string, value: string, env: NodeJS.ProcessEnv): string {
+  if (!value.includes('${')) return value;
+  let leftover = value;
+  const resolved = value.replace(ENV_PLACEHOLDER_RE, (_m, name: string) => {
+    leftover = leftover.replace(`\${${name}}`, '');
+    const v = env[name];
+    if (v === undefined) {
+      fail(taskName, `${where} references unset environment variable "${name}"`);
+    }
+    return v;
+  });
+  if (leftover.includes('${')) {
+    fail(taskName, `${where} has a malformed environment placeholder (expected \${ENV_VAR})`);
+  }
+  return resolved;
+}
+
+/**
+ * Validate every `webhooks[]` declaration and check file-wide `dedupKey`
+ * uniqueness WITHOUT resolving env (task:5553: sync retires removed webhooks
+ * before it touches the secrets of the present ones).
+ */
+function collectWebhookDecls(defs: TaskDefinition[]): { taskName: string; where: string; decl: WebhookDeclaration }[] {
+  const out: { taskName: string; where: string; decl: WebhookDeclaration }[] = [];
+  const dedupOwners = new Map<string, string>();
+  for (const def of defs) {
+    const taskName = typeof def.name === 'string' ? def.name : '<unnamed>';
+    validateWebhookDeclarations(taskName, def.webhooks);
+    for (const [i, decl] of (def.webhooks ?? []).entries()) {
+      const where = `webhooks[${i}]`;
+      const owner = dedupOwners.get(decl.dedupKey);
+      if (owner !== undefined) {
+        fail(taskName, `duplicate webhooks.dedupKey "${decl.dedupKey}" in ${where} (also used by task "${owner}")`);
+      }
+      dedupOwners.set(decl.dedupKey, taskName);
+      out.push({ taskName, where, decl });
+    }
+  }
+  return out;
+}
+
+/**
+ * Build the file-managed {@link WebhookRecord}s a tasks.json document declares
+ * (task:5551): `dedupKey` required and globally unique across the file, id
+ * deterministic (`wh_<hash>`), template/filter validated eagerly.
+ * `secret`/`previousSecret` resolve `${ENV_VAR}` from `env` (task:5552).
+ */
+export function toWebhooks(defs: TaskDefinition[], now: Date, env: NodeJS.ProcessEnv = process.env): WebhookRecord[] {
+  const out: WebhookRecord[] = [];
+  for (const { taskName, where, decl } of collectWebhookDecls(defs)) {
+    const secret = resolveSecretEnv(taskName, `${where}.secret`, decl.secret, env);
+    const previousSecret =
+      decl.previousSecret === undefined || decl.previousSecret === null
+        ? null
+        : resolveSecretEnv(taskName, `${where}.previousSecret`, decl.previousSecret, env);
+    out.push({
+      id: webhookIdFor(taskName, decl.dedupKey),
+      taskName,
+      provider: decl.provider,
+      providerConfig: decl.providerConfig ?? {},
+      secret,
+      previousSecret,
+      previousSecretExpiresAt: null,
+      filter: decl.filter ?? null,
+      template: decl.template ?? null,
+      priority: decl.priority ?? 0,
+      retry: decl.retry ?? null,
+      dedupKey: decl.dedupKey,
+      paused: false,
+      disabled: false,
+      disabledBy: null,
+      fileManaged: true,
+      createdAt: now,
+      updatedAt: now,
+    });
+  }
+  return out;
+}
+
 export function initialNextRun(schedule: Schedule, tz: string, now: Date): Date | null {
   switch (schedule.kind) {
     case 'cron':
@@ -364,6 +548,10 @@ function parseTask(def: TaskDefinition, now: Date): ParsedTask {
   // decision 2026-08-18: the legacy `schedule` key is CUT — consumers were only
   // test stands; migration of existing rows happens in the DB (v0.7), not here.
   if (def.schedule !== undefined) fail(def.name, 'schedule key is removed — use "schedules": [...]');
+
+  // webhooks[] are validated eagerly so a malformed declaration fails the file
+  // (toTasks is the eager whole-file validation seam).
+  validateWebhookDeclarations(def.name, def.webhooks);
 
   const rawEntries = def.schedules ?? [];
   if (!Array.isArray(rawEntries)) fail(def.name, 'schedules must be an array');
@@ -788,9 +976,11 @@ export async function upsertTaskDefinition(storage: Storage, def: TaskDefinition
  * its reason (`disabledBy`): sync flips its own flag back when a removed rule
  * RETURNS to the file (task:4218), while an operator stop is never cleared.
  */
-export async function syncTasks(storage: Storage, defs: TaskDefinition[], now: Date): Promise<void> {
+export async function syncTasks(storage: Storage, defs: TaskDefinition[], now: Date, env: NodeJS.ProcessEnv = process.env): Promise<void> {
   const tasks = toTasks(defs, now); // eager validation of the whole file (fail-fast)
   const schedules = toSchedules(defs, now);
+  const decls = collectWebhookDecls(defs); // validate + dedupKey uniqueness; NO env resolution yet
+  const desiredWebhookIds = new Set(decls.map(({ taskName, decl }) => webhookIdFor(taskName, decl.dedupKey)));
   const desired = new Set(tasks.map((t) => t.name));
   for (const task of tasks) {
     await applyTask(storage, task);
@@ -817,5 +1007,66 @@ export async function syncTasks(storage: Storage, defs: TaskDefinition[], now: D
     if (!desiredSchedIds.has(s.id) && s.fileManaged !== false && !s.disabled) {
       await storage.updateSchedule(s.id, { disabled: true, disabledBy: 'sync' });
     }
+  }
+  // webhooks — ORDER (task:5553 AC4): mark removed first (no env lookup), then
+  // resolve env only for the present declarations. A removed webhook whose env
+  // var is gone therefore never breaks sync; an env error on a present webhook
+  // throws before any present row is touched.
+  for (let offset = 0; ; offset += 100) {
+    const page = await storage.listWebhooks({ limit: 100, offset });
+    for (const w of page) {
+      if (w.fileManaged === false) continue; // runtime webhook — sync never touches it
+      if (!desiredWebhookIds.has(w.id) && !w.disabled) {
+        await storage.updateWebhook(w.id, { disabled: true, disabledBy: 'sync', updatedAt: now });
+        await mirrorWebhookState(storage, { ...w, disabled: true, disabledBy: 'sync', updatedAt: now }, 'webhook-disabled');
+      }
+    }
+    if (page.length < 100) break;
+  }
+  const desiredWebhooks = toWebhooks(defs, now, env);
+  for (const wh of desiredWebhooks) {
+    const existingWh = await storage.getWebhook(wh.id);
+    if (!existingWh) {
+      await storage.createWebhook(wh);
+      await mirrorWebhookState(storage, wh, 'webhook-disabled');
+      continue;
+    }
+    const disabled = disabledPatch(existingWh);
+    const merged: WebhookRecord = {
+      ...existingWh,
+      taskName: wh.taskName,
+      provider: wh.provider,
+      providerConfig: wh.providerConfig,
+      secret: wh.secret,
+      previousSecret: wh.previousSecret,
+      previousSecretExpiresAt:
+        existingWh.previousSecret === wh.previousSecret ? existingWh.previousSecretExpiresAt : null,
+      filter: wh.filter,
+      template: wh.template,
+      priority: wh.priority,
+      retry: wh.retry,
+      dedupKey: wh.dedupKey,
+      fileManaged: true,
+      ...disabled,
+      updatedAt: now,
+    };
+    await storage.updateWebhook(wh.id, {
+      taskName: merged.taskName,
+      provider: merged.provider,
+      providerConfig: merged.providerConfig,
+      secret: merged.secret,
+      previousSecret: merged.previousSecret,
+      previousSecretExpiresAt: merged.previousSecretExpiresAt,
+      filter: merged.filter,
+      template: merged.template,
+      priority: merged.priority,
+      retry: merged.retry,
+      dedupKey: merged.dedupKey,
+      fileManaged: true,
+      disabled: merged.disabled,
+      disabledBy: merged.disabledBy,
+      updatedAt: now,
+    });
+    await mirrorWebhookState(storage, merged, 'webhook-disabled');
   }
 }

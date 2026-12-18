@@ -4,7 +4,7 @@ import { InputValidationError, validateInput } from './input-schema.js';
 import { resolveSchedulePolicy } from './policy.js';
 import { skipOverdueSlots } from './reschedule.js';
 import type { Storage } from './storage.js';
-import type { ArtifactRef, RetryPolicy, RunRecord, ScheduleRecord, TaskRecord } from './types.js';
+import type { ArtifactRef, DeliveryRecord, RetryPolicy, RunRecord, ScheduleRecord, TaskRecord, WebhookRecord } from './types.js';
 
 export type RunOutcome =
   | {
@@ -338,6 +338,11 @@ export interface EngineConfig {
   retentionMs?: number;
   /** Retention TTL for `temporary: true` runs. Default: 24 hours. */
   temporaryRetentionMs?: number;
+  /**
+   * Retention TTL for terminal webhook deliveries without a derived slot
+   * (task:5558, K10). Default: 7 days. 0 = keep deliveries forever.
+   */
+  deliveryRetentionMs?: number;
   /** Tick cadence. Default: 1s. */
   tickIntervalMs?: number;
   /** Watchdog cadence. Default: 60s. */
@@ -492,6 +497,10 @@ export function createEngine(config: EngineConfig): Engine {
   const lockHeartbeatMs = config.lockHeartbeatMs ?? Math.floor(lockTtlMs / 3);
   const retentionMs = config.retentionMs ?? 30 * 24 * 60 * 60 * 1000; // 30 days
   const temporaryRetentionMs = config.temporaryRetentionMs ?? 24 * 60 * 60 * 1000; // 24 hours
+  const deliveryRetentionMs = config.deliveryRetentionMs ?? 7 * 24 * 60 * 60 * 1000; // 7 days
+  /** A scheduled delivery without its derived slot is recovered after this delay (K19). */
+  const DERIVED_SLOT_RECOVERY_DELAY_MS = 60_000;
+  let webhookRecovering = false;
   const maxConcurrent = config.maxConcurrent ?? 1;
   const tickIntervalMs = config.tickIntervalMs ?? 1_000;
   const watchdogIntervalMs = config.watchdogIntervalMs ?? 60_000;
@@ -841,6 +850,15 @@ export function createEngine(config: EngineConfig): Engine {
       retryCount: 0,
       lastRunId: runId,
     });
+    // Webhook derived slot (K7/K10, task:5556): retire on terminal completion;
+    // a manual cancel keeps the slot (at-least-once, K8), only trims payload.
+    if (schedule.id.startsWith('wh:')) {
+      await finalizeDerivedSlot(schedule, {
+        failed: isFailed,
+        error: outcome.status === 'failed' ? outcome.error : undefined,
+        retire: outcome.status !== 'cancelled',
+      });
+    }
   }
 
   /**
@@ -1107,6 +1125,74 @@ export function createEngine(config: EngineConfig): Engine {
     }
   }
 
+  /**
+   * Webhook derived-slot dispatch transition (K7, task:5554): CAS
+   * `scheduled → dispatched` + payload trim to ≤64 KB in the same patch. No-op
+   * for missing deliveries or non-`wh:` slots.
+   */
+  async function markDerivedSlotDispatched(scheduleId: string): Promise<void> {
+    const parsed = parseDerivedSlotId(scheduleId);
+    if (!parsed) return;
+    const d = await storage.getDeliveryByKey(parsed.webhookId, parsed.deliveryId);
+    if (!d || d.status !== 'scheduled') return;
+    await storage.updateDelivery(d.id, {
+      expect: 'scheduled',
+      patch: { status: 'dispatched', payload: truncatePayload(d.payload) },
+    });
+  }
+
+  /**
+   * Webhook derived-slot skip branch (K7, task:5555): CAS `scheduled → failed`
+   * with the reason code, trim payload, then delete the slot.
+   */
+  async function failDerivedSlot(schedule: ScheduleRecord, code: 'task-missing' | 'task-disabled'): Promise<void> {
+    const parsed = parseDerivedSlotId(schedule.id);
+    if (parsed) {
+      const d = await storage.getDeliveryByKey(parsed.webhookId, parsed.deliveryId);
+      if (d && d.status === 'scheduled') {
+        await storage.updateDelivery(d.id, {
+          expect: 'scheduled',
+          patch: {
+            status: 'failed',
+            reason: code === 'task-missing' ? 'task not found' : 'task disabled',
+            reasonCode: code,
+            payload: truncatePayload(d.payload),
+          },
+        });
+      }
+    }
+    await storage.deleteSchedule(schedule.id);
+  }
+
+  /**
+   * Webhook derived-slot finalization (K10, task:5556): trim payload to ≤64 KB
+   * on terminal transition (`failed` when the final outcome failed), then
+   * retire the slot when `retire` is set (completeScheduleRun with retryPlan
+   * null and a non-cancelled outcome).
+   */
+  async function finalizeDerivedSlot(
+    schedule: ScheduleRecord,
+    opts: { failed: boolean; error?: string | undefined; retire: boolean },
+  ): Promise<void> {
+    const parsed = parseDerivedSlotId(schedule.id);
+    if (parsed) {
+      const d = await storage.getDeliveryByKey(parsed.webhookId, parsed.deliveryId);
+      if (d) {
+        const patch: Partial<DeliveryRecord> = {};
+        const trimmed = truncatePayload(d.payload);
+        if (trimmed !== d.payload) patch.payload = trimmed;
+        if (opts.failed && d.status === 'dispatched') {
+          patch.status = 'failed';
+          if (opts.error) patch.reason = opts.error;
+        }
+        if (Object.keys(patch).length > 0) {
+          await storage.updateDelivery(d.id, { expect: d.status, patch });
+        }
+      }
+    }
+    if (opts.retire) await storage.deleteSchedule(schedule.id);
+  }
+
   async function runSchedule(schedule: ScheduleRecord, task: TaskRecord, now: Date): Promise<void> {
     // Queue freeze (R2): while paused the engine claims nothing new — checked
     // here as well as in tick(), so a direct dispatch stays frozen too.
@@ -1176,6 +1262,12 @@ export function createEngine(config: EngineConfig): Engine {
       return;
     }
     overlapSkipped.delete(schedule.id); // a run is starting — the series is over
+
+    // Webhook derived-slot dispatch transition (K7, task:5554): CAS
+    // scheduled→dispatched before the run is created; no-op without a delivery.
+    if (schedule.id.startsWith('wh:')) {
+      await markDerivedSlotDispatched(schedule.id);
+    }
 
     // missed-slot: a schedule with history dispatching way past its slot means
     // the slot was lost (engine down / wedged lock) — the catch-up run is not
@@ -1312,6 +1404,7 @@ export function createEngine(config: EngineConfig): Engine {
         return;
       }
       startupDeferred.clear(); // window closed — a later window starts clean
+      await recoverDerivedSlots(now); // webhook reaper (K19, task:5558): restore missing wh: slots
       const generation = pauseGeneration;
       const due = await storage.listDueSchedules(now);
       if (due.length > 0) fire({ type: 'tick', at: now, dueCount: due.length });
@@ -1326,6 +1419,20 @@ export function createEngine(config: EngineConfig): Engine {
             // invalidates the snapshot — its slots were skipped on purpose.
             if (generation !== pauseGeneration) return;
             const task = await storage.getTask(schedule.taskName);
+            if (schedule.id.startsWith('wh:')) {
+              // Webhook derived slot checks BEFORE claimSchedule (K7, task:5555)
+              if (!task) {
+                await failDerivedSlot(schedule, 'task-missing');
+                return;
+              }
+              if (task.disabled) {
+                await failDerivedSlot(schedule, 'task-disabled');
+                return;
+              }
+              if (task.paused) return; // waits; fires after resume
+              await runSchedule(schedule, task, now);
+              return;
+            }
             if (!task) return; // schedule survived but its task is gone — nothing to dispatch
             await runSchedule(schedule, task, now);
           }),
@@ -1417,28 +1524,69 @@ export function createEngine(config: EngineConfig): Engine {
     }
   }
 
+  /**
+   * Webhook reaper (K19, task:5558): a `scheduled` delivery older than 60 s
+   * whose derived slot is gone/never created gets its slot back via
+   * createDerivedSlot (idempotent by construction). Runs on start + every tick.
+   */
+  async function recoverDerivedSlots(now: Date): Promise<void> {
+    if (webhookRecovering) return; // non-reentrant
+    webhookRecovering = true;
+    try {
+      const cutoff = now.getTime() - DERIVED_SLOT_RECOVERY_DELAY_MS;
+      const stale: DeliveryRecord[] = [];
+      for (let offset = 0; ; offset += 100) {
+        const page = await storage.listDeliveries({ status: 'scheduled', limit: 100, offset });
+        for (const d of page) {
+          if (d.receivedAt.getTime() <= cutoff && d.scheduleId !== null) stale.push(d);
+        }
+        if (page.length < 100) break;
+      }
+      for (const d of stale) {
+        if (await storage.getSchedule(d.scheduleId!)) continue;
+        const webhook = await storage.getWebhook(d.webhookId);
+        if (!webhook) continue; // orphan delivery (webhook gone) — pruneDerivedSlots will handle leftovers
+        await storage.createDerivedSlot(buildDerivedSlot(webhook, d.deliveryId, d.data, now));
+      }
+    } catch (err) {
+      fire({ type: 'error', message: err instanceof Error ? err.message : String(err) });
+    } finally {
+      webhookRecovering = false;
+    }
+  }
+
   /** Retention pass — prune terminal runs past their class TTL (see runRetentionOnce). */
   async function retentionOnce(now: Date): Promise<void> {
     // Prod defect 6 (books post-cutover 2026-08-22): 0 = retention disabled —
     // the operator must be able to keep run history as an archive. Defaults
     // remain 30d / 24h when the config value is omitted.
-    if (retentionMs <= 0 && temporaryRetentionMs <= 0) return;
     try {
-      const removed =
-        (temporaryRetentionMs > 0
-          ? await storage.pruneRuns({ olderThan: new Date(now.getTime() - temporaryRetentionMs), temporary: true })
-          : 0) +
-        (retentionMs > 0
-          ? await storage.pruneRuns({ olderThan: new Date(now.getTime() - retentionMs), temporary: false })
-          : 0);
-      if (removed > 0) {
-        fire({
-          type: 'retention-pruned',
-          olderThanTemporary: new Date(now.getTime() - temporaryRetentionMs),
-          olderThanRegular: new Date(now.getTime() - retentionMs),
-          removed,
-        });
+      if (retentionMs > 0 || temporaryRetentionMs > 0) {
+        const removed =
+          (temporaryRetentionMs > 0
+            ? await storage.pruneRuns({ olderThan: new Date(now.getTime() - temporaryRetentionMs), temporary: true })
+            : 0) +
+          (retentionMs > 0
+            ? await storage.pruneRuns({ olderThan: new Date(now.getTime() - retentionMs), temporary: false })
+            : 0);
+        if (removed > 0) {
+          fire({
+            type: 'retention-pruned',
+            olderThanTemporary: new Date(now.getTime() - temporaryRetentionMs),
+            olderThanRegular: new Date(now.getTime() - retentionMs),
+            removed,
+          });
+        }
       }
+      // Webhook retention/reaper (K10/K13/K19, task:5558): expired rotation
+      // secrets, terminal slots, terminal deliveries past TTL, stale scheduled
+      // deliveries without a slot. Independent of run-history retention.
+      await expirePreviousSecrets(storage, now);
+      await storage.pruneDerivedSlots();
+      if (deliveryRetentionMs > 0) {
+        await storage.pruneDeliveries({ olderThan: new Date(now.getTime() - deliveryRetentionMs) });
+      }
+      await recoverDerivedSlots(now);
     } catch (err) {
       // Prod defect 1: a transient storage failure must not crash the daemon.
       fire({
@@ -1773,6 +1921,7 @@ export function createEngine(config: EngineConfig): Engine {
       tickTimer = setInterval(() => {
         void tick(clock());
       }, tickIntervalMs);
+      void recoverDerivedSlots(clock()); // startup reaper pass (K19, task:5558)
       watchdogTimer = setInterval(() => {
         void reap(new Date(clock().getTime() - lockTtlMs));
         void sweepOrphans(clock());
@@ -1796,4 +1945,149 @@ export function createEngine(config: EngineConfig): Engine {
       retentionTimer = null;
     },
   };
+}
+
+/**
+ * Secret-rotation retention sweep (K13, requirements:161 AC4): clear
+ * `previousSecret` + `previousSecretExpiresAt` on every webhook whose old
+ * secret has expired. Called from the daemon retention/reaper pass (task:5558).
+ * Pages through listWebhooks so >100 webhooks are covered. Returns the count
+ * of webhooks cleared.
+ */
+export async function expirePreviousSecrets(storage: Storage, now: Date): Promise<number> {
+  // Two passes: collect first, then clear — so a page never shifts under us
+  // regardless of how an adapter orders listWebhooks.
+  const expiredIds: string[] = [];
+  for (let offset = 0; ; offset += 100) {
+    const page = await storage.listWebhooks({ limit: 100, offset });
+    for (const wh of page) {
+      if (wh.previousSecretExpiresAt !== null && wh.previousSecretExpiresAt <= now) expiredIds.push(wh.id);
+    }
+    if (page.length < 100) break;
+  }
+  for (const id of expiredIds) {
+    await storage.updateWebhook(id, {
+      previousSecret: null,
+      previousSecretExpiresAt: null,
+      updatedAt: now,
+    });
+  }
+  return expiredIds.length;
+}
+
+/**
+ * Build a derived slot record `wh:<webhookId>:<deliveryId>` with the full K6
+ * field set (task:5558). Used by the ingestion pipeline (task:5562) and the
+ * engine reaper; createDerivedSlot is create-if-absent, so repeat calls are safe.
+ */
+export function buildDerivedSlot(
+  webhook: WebhookRecord,
+  deliveryId: string,
+  data: unknown,
+  at: Date = new Date(),
+): ScheduleRecord {
+  return {
+    id: `wh:${webhook.id}:${deliveryId}`,
+    taskName: webhook.taskName,
+    schedule: { kind: 'once', at },
+    tz: 'UTC',
+    data: data ?? null,
+    externalId: null,
+    dedupKey: null,
+    nextRunAt: at,
+    lastRunAt: null,
+    lockedAt: null,
+    failCount: 0,
+    priority: webhook.priority,
+    retry: webhook.retry,
+    onOverlap: null,
+    retryCount: 0,
+    lastRunId: null,
+    paused: webhook.paused,
+    disabled: webhook.disabled,
+    disabledBy: webhook.disabledBy,
+    fileManaged: false,
+  };
+}
+
+/** Terminal payload cap (K5): deliveries keep at most 64 KB once terminal. */
+const PAYLOAD_TERMINAL_MAX_BYTES = 64 * 1024;
+
+/** Truncate a payload string to at most `maxBytes` UTF-8 bytes without splitting a code point. */
+export function truncatePayload(payload: string, maxBytes: number = PAYLOAD_TERMINAL_MAX_BYTES): string {
+  const buf = Buffer.from(payload, 'utf8');
+  if (buf.length <= maxBytes) return payload;
+  let end = maxBytes;
+  // walk back to a code-point boundary
+  let lead = end - 1;
+  while (lead >= 0 && (buf[lead]! & 0xc0) === 0x80) lead--;
+  if (lead >= 0) {
+    const b = buf[lead]!;
+    const need = b < 0x80 ? 1 : (b & 0xe0) === 0xc0 ? 2 : (b & 0xf0) === 0xe0 ? 3 : (b & 0xf8) === 0xf0 ? 4 : 1;
+    if (lead + need > maxBytes) end = lead;
+  }
+  return buf.subarray(0, end).toString('utf8');
+}
+
+/** Parse a derived slot id `wh:<webhookId>:<deliveryId>` (deliveryId may contain colons). */
+export function parseDerivedSlotId(scheduleId: string): { webhookId: string; deliveryId: string } | null {
+  if (!scheduleId.startsWith('wh:')) return null;
+  const rest = scheduleId.slice(3);
+  const idx = rest.indexOf(':');
+  if (idx <= 0 || idx === rest.length - 1) return null;
+  return { webhookId: rest.slice(0, idx), deliveryId: rest.slice(idx + 1) };
+}
+
+/**
+ * Mirror webhook state into its derived slots (K7, task:5557). One core
+ * function shared by `syncTasks` and the admin API:
+ * - paused → every slot of a `scheduled` delivery gets `paused = true`; resumed → false;
+ * - disabled (or `slot-deleted` mode) → CAS `scheduled → skipped(reasonCode)` (payload
+ *   trimmed to ≤64 KB in the same patch) and delete every slot of the webhook;
+ * - enable never resurrects a slot (deleted slots stay gone, skipped stays skipped).
+ * Deliveries are paged through `listDeliveries(webhookId)` (>100 safe).
+ */
+export async function mirrorWebhookState(
+  storage: Storage,
+  webhook: WebhookRecord,
+  reasonCode: 'webhook-disabled' | 'slot-deleted' = 'webhook-disabled',
+): Promise<void> {
+  const deliveries: DeliveryRecord[] = [];
+  for (let offset = 0; ; offset += 100) {
+    const page = await storage.listDeliveries({ webhookId: webhook.id, limit: 100, offset });
+    deliveries.push(...page);
+    if (page.length < 100) break;
+  }
+
+  const retire = reasonCode === 'slot-deleted' || webhook.disabled;
+  if (retire) {
+    const code = reasonCode === 'slot-deleted' ? 'slot-deleted' : 'webhook-disabled';
+    const reason = code === 'slot-deleted' ? 'webhook deleted' : 'webhook disabled';
+    for (const d of deliveries) {
+      if (d.scheduleId === null) continue;
+      if (d.status === 'scheduled') {
+        await storage.updateDelivery(d.id, {
+          expect: 'scheduled',
+          patch: {
+            status: 'skipped',
+            reason,
+            reasonCode: code,
+            payload: truncatePayload(d.payload),
+          },
+        });
+      }
+      await storage.deleteSchedule(d.scheduleId);
+    }
+    return;
+  }
+
+  // pause / resume mirroring — only slots of still-scheduled deliveries.
+  for (const d of deliveries) {
+    if (d.scheduleId === null || d.status !== 'scheduled') continue;
+    const slot = await storage.getSchedule(d.scheduleId);
+    if (!slot) continue;
+    if (slot.paused !== webhook.paused) {
+      await storage.updateSchedule(slot.id, { paused: webhook.paused });
+    }
+  }
 }

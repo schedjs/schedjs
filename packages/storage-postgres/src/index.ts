@@ -3,6 +3,7 @@ import type { Pool } from 'pg';
 import type {
   ArtifactRef,
   CompleteResult,
+  DeliveryRecord,
   DisabledBy,
   OverlapPolicy,
   RetryPolicy,
@@ -16,7 +17,9 @@ import type {
   Storage,
   TaskListFilter,
   TaskRecord,
+  TriggerToken,
   RunUpdate,
+  WebhookRecord,
 } from '@schedjs/core';
 
 /** DB name from a postgres URI path (`postgres://u:p@host:5432/mydb` → `mydb`). */
@@ -115,6 +118,53 @@ interface RunRow {
   retry_of: string | null;
 }
 
+interface WebhookRow {
+  id: string;
+  task_name: string;
+  provider: string;
+  provider_config: string | null;
+  secret: string;
+  previous_secret: string | null;
+  previous_secret_expires_at: string | null;
+  filter_json: string | null;
+  template_json: string | null;
+  priority: number;
+  retry_json: string | null;
+  dedup_key: string | null;
+  paused: boolean;
+  disabled: boolean;
+  disabled_by: string | null;
+  file_managed: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+interface DeliveryRow {
+  id: string;
+  webhook_id: string;
+  delivery_id: string;
+  received_at: string;
+  status: string;
+  reason: string | null;
+  reason_code: string | null;
+  payload_digest: string;
+  payload_size: number;
+  payload: string;
+  schedule_id: string | null;
+  data: string | null;
+}
+
+interface TriggerTokenRow {
+  id: string;
+  task_name: string;
+  label: string;
+  token_hash: string;
+  created_at: string;
+  expires_at: string | null;
+  revoked_at: string | null;
+  last_used_at: string | null;
+}
+
 const epoch = (d: Date | null): number | null => (d ? d.getTime() : null);
 /**
  * Postgres returns BIGINT (int8) columns as strings — convert explicitly
@@ -160,11 +210,20 @@ function rowToTask(row: TaskRow): TaskRecord {
   };
 }
 
+function parseSchedule(s: string | null): Schedule | null {
+  const parsed = json(s) as Schedule | null;
+  // JSON has no Date: revive a one-shot's `at` so ScheduleRecord.schedule keeps its type.
+  if (parsed && parsed.kind === 'once' && typeof parsed.at === 'string') {
+    return { kind: 'once', at: new Date(parsed.at) };
+  }
+  return parsed;
+}
+
 function rowToSchedule(row: ScheduleRow): ScheduleRecord {
   return {
     id: row.id,
     taskName: row.task_name,
-    schedule: json(row.schedule_json) as Schedule,
+    schedule: parseSchedule(row.schedule_json) as Schedule,
     tz: row.tz,
     data: json(row.data),
     externalId: row.external_id,
@@ -256,6 +315,98 @@ function scheduleValues(s: ScheduleRecord): Array<string | number | null | boole
     s.disabled,
     s.disabledBy ?? null,
     s.fileManaged === false ? false : true,
+  ];
+}
+
+function rowToWebhook(row: WebhookRow): WebhookRecord {
+  return {
+    id: row.id,
+    taskName: row.task_name,
+    provider: row.provider as WebhookRecord['provider'],
+    providerConfig: (json(row.provider_config) as WebhookRecord['providerConfig']) ?? {},
+    secret: row.secret,
+    previousSecret: row.previous_secret,
+    previousSecretExpiresAt: date(num(row.previous_secret_expires_at)),
+    filter: json(row.filter_json),
+    template: json(row.template_json),
+    priority: row.priority,
+    retry: row.retry_json === null ? null : (json(row.retry_json) as RetryPolicy),
+    dedupKey: row.dedup_key,
+    paused: row.paused,
+    disabled: row.disabled,
+    disabledBy: (row.disabled_by as DisabledBy | null) ?? null,
+    fileManaged: row.file_managed,
+    createdAt: new Date(Number(row.created_at)),
+    updatedAt: new Date(Number(row.updated_at)),
+  };
+}
+
+function rowToDelivery(row: DeliveryRow): DeliveryRecord {
+  return {
+    id: row.id,
+    webhookId: row.webhook_id,
+    deliveryId: row.delivery_id,
+    receivedAt: new Date(Number(row.received_at)),
+    status: row.status as DeliveryRecord['status'],
+    reason: row.reason,
+    reasonCode: row.reason_code as DeliveryRecord['reasonCode'],
+    payloadDigest: row.payload_digest,
+    payloadSize: row.payload_size,
+    payload: row.payload,
+    scheduleId: row.schedule_id,
+    data: json(row.data),
+  };
+}
+
+function rowToTriggerToken(row: TriggerTokenRow): TriggerToken {
+  return {
+    id: row.id,
+    taskName: row.task_name,
+    label: row.label,
+    tokenHash: row.token_hash,
+    createdAt: new Date(Number(row.created_at)),
+    expiresAt: date(num(row.expires_at)),
+    revokedAt: date(num(row.revoked_at)),
+    lastUsedAt: date(num(row.last_used_at)),
+  };
+}
+
+function webhookValues(w: WebhookRecord): Array<string | number | null | boolean> {
+  return [
+    w.id,
+    w.taskName,
+    w.provider,
+    JSON.stringify(w.providerConfig ?? {}),
+    w.secret,
+    w.previousSecret,
+    epoch(w.previousSecretExpiresAt),
+    jsonString(w.filter),
+    jsonString(w.template),
+    w.priority,
+    w.retry === null ? null : JSON.stringify(w.retry),
+    w.dedupKey,
+    w.paused,
+    w.disabled,
+    w.disabledBy,
+    w.fileManaged,
+    w.createdAt.getTime(),
+    w.updatedAt.getTime(),
+  ];
+}
+
+function deliveryValues(d: DeliveryRecord): Array<string | number | null> {
+  return [
+    d.webhookId,
+    d.deliveryId,
+    d.receivedAt.getTime(),
+    d.status,
+    d.reason,
+    d.reasonCode,
+    d.payloadDigest,
+    d.payloadSize,
+    d.payload,
+    d.scheduleId,
+    jsonString(d.data),
   ];
 }
 
@@ -456,6 +607,64 @@ const MIGRATIONS: Array<{ version: number; up: Array<string | ((pool: Pool) => P
       `ALTER TABLE schedules ADD COLUMN IF NOT EXISTS on_overlap VARCHAR(8)`,
     ],
   },
+  {
+    // v11 — incoming webhooks (requirements:160, tasks 5546–5548): webhooks,
+    // deliveries, trigger_tokens + task_runs.schedule_id widened to VARCHAR(255)
+    // for wh:<webhookId>:<deliveryId> derived slot ids (≤168 chars, K16/§22).
+    version: 11,
+    up: [
+      `CREATE TABLE IF NOT EXISTS webhooks (
+        id                        VARCHAR(255) PRIMARY KEY,
+        task_name                 VARCHAR(255) NOT NULL,
+        provider                  VARCHAR(32)  NOT NULL,
+        provider_config           TEXT,
+        secret                    TEXT         NOT NULL,
+        previous_secret           TEXT,
+        previous_secret_expires_at BIGINT,
+        filter_json               TEXT,
+        template_json             TEXT,
+        priority                  INT          NOT NULL DEFAULT 0,
+        retry_json                TEXT,
+        dedup_key                 VARCHAR(255) UNIQUE,
+        paused                    BOOLEAN      NOT NULL DEFAULT false,
+        disabled                  BOOLEAN      NOT NULL DEFAULT false,
+        disabled_by               VARCHAR(16),
+        file_managed              BOOLEAN      NOT NULL DEFAULT true,
+        created_at                BIGINT       NOT NULL,
+        updated_at                BIGINT       NOT NULL
+      )`,
+      `CREATE TABLE IF NOT EXISTS deliveries (
+        id             VARCHAR(255) PRIMARY KEY,
+        webhook_id     VARCHAR(255) NOT NULL,
+        delivery_id    VARCHAR(255) NOT NULL,
+        received_at    BIGINT       NOT NULL,
+        status         VARCHAR(32)  NOT NULL,
+        reason         TEXT,
+        reason_code    VARCHAR(32),
+        payload_digest TEXT         NOT NULL,
+        payload_size   INT          NOT NULL,
+        payload        TEXT         NOT NULL,
+        schedule_id    VARCHAR(255),
+        data           TEXT,
+        UNIQUE (webhook_id, delivery_id)
+      )`,
+      `CREATE TABLE IF NOT EXISTS trigger_tokens (
+        id           VARCHAR(255) PRIMARY KEY,
+        task_name    VARCHAR(255) NOT NULL,
+        label        VARCHAR(255) NOT NULL,
+        token_hash   VARCHAR(64)  NOT NULL UNIQUE,
+        created_at   BIGINT       NOT NULL,
+        expires_at   BIGINT,
+        revoked_at   BIGINT,
+        last_used_at BIGINT
+      )`,
+      `ALTER TABLE task_runs ALTER COLUMN schedule_id TYPE VARCHAR(255)`,
+      `CREATE INDEX IF NOT EXISTS idx_runs_schedule ON task_runs (schedule_id)`,
+      `CREATE INDEX IF NOT EXISTS idx_webhooks_task_name ON webhooks (task_name)`,
+      `CREATE INDEX IF NOT EXISTS idx_deliveries_webhook_received ON deliveries (webhook_id, received_at)`,
+      `CREATE INDEX IF NOT EXISTS idx_deliveries_schedule ON deliveries (schedule_id)`,
+    ],
+  },
 ];
 
 async function migrate(pool: Pool): Promise<void> {
@@ -509,6 +718,44 @@ export async function createPostgresStorage(pool: Pool): Promise<Storage> {
     const res = await pool.query(`SELECT * FROM schedules WHERE id = $1`, [id]);
     const row = res.rows[0] as ScheduleRow | undefined;
     return row ? rowToSchedule(row) : null;
+  }
+
+  async function loadWebhook(id: string): Promise<WebhookRecord | null> {
+    const res = await pool.query(`SELECT * FROM webhooks WHERE id = $1`, [id]);
+    const row = res.rows[0] as WebhookRow | undefined;
+    return row ? rowToWebhook(row) : null;
+  }
+
+  async function upsertWebhookRow(w: WebhookRecord): Promise<void> {
+    await pool.query(
+      `INSERT INTO webhooks
+        (id, task_name, provider, provider_config, secret, previous_secret, previous_secret_expires_at, filter_json, template_json, priority, retry_json, dedup_key, paused, disabled, disabled_by, file_managed, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+       ON CONFLICT (id) DO UPDATE SET
+         task_name = EXCLUDED.task_name,
+         provider = EXCLUDED.provider,
+         provider_config = EXCLUDED.provider_config,
+         secret = EXCLUDED.secret,
+         previous_secret = EXCLUDED.previous_secret,
+         previous_secret_expires_at = EXCLUDED.previous_secret_expires_at,
+         filter_json = EXCLUDED.filter_json,
+         template_json = EXCLUDED.template_json,
+         priority = EXCLUDED.priority,
+         retry_json = EXCLUDED.retry_json,
+         dedup_key = EXCLUDED.dedup_key,
+         paused = EXCLUDED.paused,
+         disabled = EXCLUDED.disabled,
+         disabled_by = EXCLUDED.disabled_by,
+         file_managed = EXCLUDED.file_managed,
+         updated_at = EXCLUDED.updated_at`,
+      webhookValues(w),
+    );
+  }
+
+  async function loadDelivery(id: string): Promise<DeliveryRecord | null> {
+    const res = await pool.query(`SELECT * FROM deliveries WHERE id = $1`, [id]);
+    const row = res.rows[0] as DeliveryRow | undefined;
+    return row ? rowToDelivery(row) : null;
   }
 
   async function upsertScheduleRow(s: ScheduleRecord): Promise<void> {
@@ -842,6 +1089,10 @@ export async function createPostgresStorage(pool: Pool): Promise<Storage> {
         where.push('runner = $' + (params.length + 1));
         params.push(filter.runner);
       }
+      if (filter.scheduleId !== undefined) {
+        where.push('schedule_id = $' + (params.length + 1));
+        params.push(filter.scheduleId);
+      }
       // Start-time window, both bounds inclusive (epoch ms) — served by idx_runs_started.
       if (filter.since !== undefined) {
         where.push('started_at >= $' + (params.length + 1));
@@ -872,6 +1123,185 @@ export async function createPostgresStorage(pool: Pool): Promise<Storage> {
       if (!row) return;
       const { status, ...rest } = finish;
       await updateRunRow(runId, { ...row, ...rest, status, finishedAt: new Date() });
+    },
+
+    // --- incoming webhooks ---
+    async createWebhook(webhook) {
+      if (webhook.dedupKey !== null) {
+        const res = await pool.query(`SELECT id FROM webhooks WHERE dedup_key = $1`, [webhook.dedupKey]);
+        const conflict = res.rows[0] as { id: string } | undefined;
+        if (conflict && conflict.id !== webhook.id) {
+          throw new Error(`duplicate webhook dedupKey: ${webhook.dedupKey}`);
+        }
+      }
+      await upsertWebhookRow(webhook);
+    },
+
+    async getWebhook(id) {
+      return loadWebhook(id);
+    },
+
+    async updateWebhook(id, patch) {
+      const row = await loadWebhook(id);
+      if (!row) return; // idempotent no-op
+      const { id: _id, ...rest } = patch; // id is the identity, never patchable
+      const merged = { ...row, ...rest, id };
+      if (merged.dedupKey !== null && merged.dedupKey !== row.dedupKey) {
+        const res = await pool.query(`SELECT id FROM webhooks WHERE dedup_key = $1`, [merged.dedupKey]);
+        const conflict = res.rows[0] as { id: string } | undefined;
+        if (conflict && conflict.id !== id) {
+          throw new Error(`duplicate webhook dedupKey: ${merged.dedupKey}`);
+        }
+      }
+      await upsertWebhookRow(merged);
+    },
+
+    async deleteWebhook(id) {
+      await pool.query(`DELETE FROM webhooks WHERE id = $1`, [id]);
+    },
+
+    async listWebhooks(filter = {}) {
+      const res = await pool.query(`SELECT * FROM webhooks ORDER BY id LIMIT $1 OFFSET $2`, [
+        Math.min(filter.limit ?? 100, 1000),
+        filter.offset ?? 0,
+      ]);
+      return (res.rows as unknown as WebhookRow[]).map(rowToWebhook);
+    },
+
+    // --- webhook deliveries ---
+    async recordDelivery(delivery) {
+      const res = await pool.query(
+        `INSERT INTO deliveries
+          (id, webhook_id, delivery_id, received_at, status, reason, reason_code, payload_digest, payload_size, payload, schedule_id, data)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+         ON CONFLICT (webhook_id, delivery_id) DO NOTHING`,
+        [delivery.id, ...deliveryValues(delivery)],
+      );
+      return { created: res.rowCount === 1 };
+    },
+
+    async getDeliveryByKey(webhookId, deliveryId) {
+      const res = await pool.query(`SELECT * FROM deliveries WHERE webhook_id = $1 AND delivery_id = $2`, [
+        webhookId,
+        deliveryId,
+      ]);
+      const row = res.rows[0] as DeliveryRow | undefined;
+      return row ? rowToDelivery(row) : null;
+    },
+
+    async getDelivery(id) {
+      return loadDelivery(id);
+    },
+
+    async listDeliveries(filter = {}) {
+      const where: string[] = [];
+      const params: Array<string | number> = [];
+      if (filter.webhookId !== undefined) {
+        where.push('webhook_id = $' + (params.length + 1));
+        params.push(filter.webhookId);
+      }
+      if (filter.status !== undefined) {
+        where.push('status = $' + (params.length + 1));
+        params.push(filter.status);
+      }
+      const limitIdx = params.length + 1;
+      const offsetIdx = params.length + 2;
+      const sql =
+        `SELECT * FROM deliveries ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ` +
+        `ORDER BY received_at DESC, id ASC LIMIT $${limitIdx} OFFSET $${offsetIdx}`;
+      params.push(Math.min(filter.limit ?? 100, 1000), filter.offset ?? 0);
+      const res = await pool.query(sql, params);
+      return (res.rows as unknown as DeliveryRow[]).map(rowToDelivery);
+    },
+
+    async updateDelivery(id, cas) {
+      const existing = await loadDelivery(id);
+      if (!existing) return false;
+      const { id: _id, ...rest } = cas.patch; // id is the identity, never patchable
+      const merged = { ...existing, ...rest, id };
+      const res = await pool.query(
+        `UPDATE deliveries SET
+           webhook_id = $1, delivery_id = $2, received_at = $3, status = $4, reason = $5, reason_code = $6,
+           payload_digest = $7, payload_size = $8, payload = $9, schedule_id = $10, data = $11
+         WHERE id = $12 AND status = $13`,
+        [...deliveryValues(merged), id, cas.expect],
+      );
+      return res.rowCount === 1;
+    },
+
+    async pruneDeliveries({ olderThan }) {
+      const res = await pool.query(
+        `DELETE FROM deliveries
+         WHERE status IN ('dispatched', 'filtered', 'rejected', 'skipped', 'failed')
+           AND received_at < $1
+           AND (schedule_id IS NULL OR NOT EXISTS (SELECT 1 FROM schedules s WHERE s.id = deliveries.schedule_id))`,
+        [olderThan.getTime()],
+      );
+      return res.rowCount ?? 0;
+    },
+
+    // --- derived webhook slots ---
+    async createDerivedSlot(schedule) {
+      const res = await pool.query(
+        `INSERT INTO schedules
+          (id, task_name, schedule_json, tz, data, external_id, dedup_key, next_run_at, last_run_at, locked_at, fail_count, priority, retry_json, on_overlap, retry_count, last_run_id, paused, disabled, disabled_by, file_managed, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
+         ON CONFLICT (id) DO NOTHING`,
+        [...scheduleValues(schedule), Date.now(), Date.now()],
+      );
+      return { created: res.rowCount === 1 };
+    },
+
+    async pruneDerivedSlots() {
+      const res = await pool.query(
+        `DELETE FROM schedules
+         WHERE id LIKE 'wh:%' AND locked_at IS NULL
+           AND NOT (
+             EXISTS (SELECT 1 FROM deliveries d WHERE d.schedule_id = schedules.id AND d.status = 'scheduled')
+             AND EXISTS (SELECT 1 FROM webhooks w WHERE w.id = split_part(schedules.id, ':', 2))
+           )`,
+      );
+      return res.rowCount ?? 0;
+    },
+
+    // --- trigger tokens ---
+    async createTriggerToken(token) {
+      await pool.query(
+        `INSERT INTO trigger_tokens (id, task_name, label, token_hash, created_at, expires_at, revoked_at, last_used_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+        [
+          token.id,
+          token.taskName,
+          token.label,
+          token.tokenHash,
+          token.createdAt.getTime(),
+          epoch(token.expiresAt),
+          epoch(token.revokedAt),
+          epoch(token.lastUsedAt),
+        ],
+      );
+    },
+
+    async getTriggerTokenByHash(tokenHash) {
+      const res = await pool.query(`SELECT * FROM trigger_tokens WHERE token_hash = $1`, [tokenHash]);
+      const row = res.rows[0] as TriggerTokenRow | undefined;
+      return row ? rowToTriggerToken(row) : null;
+    },
+
+    async listTriggerTokens(filter = {}) {
+      const res = await pool.query(`SELECT * FROM trigger_tokens ORDER BY id LIMIT $1 OFFSET $2`, [
+        Math.min(filter.limit ?? 100, 1000),
+        filter.offset ?? 0,
+      ]);
+      return (res.rows as unknown as TriggerTokenRow[]).map(rowToTriggerToken);
+    },
+
+    async revokeTriggerToken(id, revokedAt = new Date()) {
+      await pool.query(`UPDATE trigger_tokens SET revoked_at = $1 WHERE id = $2`, [revokedAt.getTime(), id]);
+    },
+
+    async touchTriggerToken(id, at) {
+      await pool.query(`UPDATE trigger_tokens SET last_used_at = $1 WHERE id = $2`, [at.getTime(), id]);
     },
   };
 }

@@ -227,3 +227,94 @@ export interface RunRecord {
   startedAt: Date;
   finishedAt: Date | null;
 }
+
+// --- incoming webhooks (webhooks cluster — brainstorm:279 §17 K1–K22) ---
+
+/** Provider registry key — verifier + deliveryId extraction differ per provider (K14). */
+export type WebhookProvider = 'generic' | 'github' | 'stripe' | 'telegram';
+
+/** Provider-specific knobs (K1, K14). */
+export interface WebhookProviderConfig {
+  /** Stripe replay tolerance in seconds. Default 300 (K14). */
+  toleranceSeconds?: number;
+}
+
+/**
+ * Declarative filter/template grammar lives in mapping.ts (K18, task:5559);
+ * storage round-trips them as opaque JSON.
+ */
+export type WebhookFilter = unknown;
+export type WebhookTemplate = unknown;
+
+/**
+ * A webhook endpoint declaration (K1). Runtime-created webhooks use an
+ * unguessable UUID id and `dedupKey: null`; file webhooks use
+ * `wh_<sha256(taskName NUL dedupKey)[:24]>` with a required unique dedupKey.
+ */
+export interface WebhookRecord {
+  /** URL-safe id, ≤255 (K1: no '#' — pathname would cut it). */
+  id: string;
+  taskName: string;
+  provider: WebhookProvider;
+  providerConfig: WebhookProviderConfig;
+  secret: string;
+  previousSecret: string | null;
+  previousSecretExpiresAt: Date | null;
+  filter: WebhookFilter | null;
+  template: WebhookTemplate | null;
+  priority: number;
+  retry: RetryPolicy | null;
+  /** Unique among webhooks; NULL is allowed for runtime webhooks (SQL UNIQUE permits multiple NULLs). */
+  dedupKey: string | null;
+  paused: boolean;
+  disabled: boolean;
+  disabledBy: DisabledBy | null;
+  fileManaged: boolean;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+/** Delivery lifecycle statuses (K4): `duplicate` is HTTP 200, never a status. */
+export type DeliveryStatus = 'scheduled' | 'dispatched' | 'filtered' | 'rejected' | 'skipped' | 'failed';
+
+/** Closed reason-code union (K5) — never a free string. */
+export type DeliveryReasonCode =
+  | 'bad-schema'
+  | 'task-missing'
+  | 'task-disabled'
+  | 'webhook-disabled'
+  | 'slot-deleted'
+  | 'storage-error';
+
+/**
+ * One accepted webhook delivery (K5). `runIds` is NOT stored — it is the
+ * projection `listRuns({scheduleId: delivery.scheduleId})` (K21).
+ */
+export interface DeliveryRecord {
+  id: string;
+  webhookId: string;
+  deliveryId: string;
+  receivedAt: Date;
+  status: DeliveryStatus;
+  reason: string | null;
+  reasonCode: DeliveryReasonCode | null;
+  payloadDigest: string;
+  payloadSize: number;
+  /** Raw body — ≤1 MB before a terminal status, truncated to ≤64 KB on terminal (K5). */
+  payload: string;
+  scheduleId: string | null;
+  data: unknown | null;
+}
+
+/** Trigger token (K12) — plaintext is shown once at create, storage keeps sha256 only. */
+export interface TriggerToken {
+  id: string;
+  taskName: string;
+  label: string;
+  /** sha256 hex of the plaintext token. */
+  tokenHash: string;
+  createdAt: Date;
+  expiresAt: Date | null;
+  revokedAt: Date | null;
+  lastUsedAt: Date | null;
+}

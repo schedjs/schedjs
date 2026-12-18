@@ -1,11 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { timingSafeEqual } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import type { Engine } from '@schedjs/core';
-import type { RunFilter, ScheduleListFilter, Storage, TaskListFilter } from '@schedjs/core';
-import { createTaskOps, type TaskOps } from '@schedjs/core';
+import type { RunFilter, ScheduleListFilter, Storage, TaskListFilter, TriggerToken } from '@schedjs/core';
+import { createTaskOps, mirrorWebhookState, sanitizeWebhook, validateFilter, validateTemplate, MappingValidationError, type TaskOps } from '@schedjs/core';
 import { InputValidationError, validateInput } from '@schedjs/core';
 import {
   initialNextRun,
@@ -15,7 +14,8 @@ import {
   type TaskDefinition,
   type ParsedEntry,
 } from '@schedjs/core';
-import type { PauseInfo, RunRecord, RunStatus, ScheduleRecord, TaskRecord } from '@schedjs/core';
+import type { PauseInfo, RunRecord, RunStatus, ScheduleRecord, TaskRecord, WebhookRecord, WebhookProvider } from '@schedjs/core';
+import { newTokenPlaintext, resolveAuth, sha256Hex } from './auth.js';
 
 /** Run statuses accepted on the wire (`GET /runs?status=`). */
 const RUN_STATUSES: readonly RunStatus[] = ['queued', 'running', 'succeeded', 'failed', 'cancelled'];
@@ -29,6 +29,73 @@ const BULK_MAX_IDS = 100;
 
 /** Why one id of a bulk batch was not applied (partial result — never atomic). */
 type BulkFailureReason = 'not-found' | 'already-terminal' | 'not-cancellable';
+
+/** Delivery statuses accepted by `GET /deliveries?status=` (K4). */
+const DELIVERY_STATUSES: readonly string[] = ['scheduled', 'dispatched', 'filtered', 'rejected', 'skipped', 'failed'];
+const WEBHOOK_PROVIDERS: readonly WebhookProvider[] = ['generic', 'github', 'stripe', 'telegram'];
+
+function parseWebhookProvider(v: unknown): WebhookProvider {
+  if (typeof v !== 'string' || !WEBHOOK_PROVIDERS.includes(v as WebhookProvider)) {
+    throw new HttpError(400, `provider must be one of ${WEBHOOK_PROVIDERS.join('|')}`);
+  }
+  return v as WebhookProvider;
+}
+
+function parseProviderConfig(v: unknown): Record<string, unknown> {
+  if (v === undefined || v === null) return {};
+  if (typeof v !== 'object' || Array.isArray(v)) throw new HttpError(400, 'providerConfig must be an object');
+  const tol = (v as Record<string, unknown>).toleranceSeconds;
+  if (tol !== undefined && (typeof tol !== 'number' || !Number.isFinite(tol) || tol <= 0)) {
+    throw new HttpError(400, 'providerConfig.toleranceSeconds must be a positive number');
+  }
+  return v as Record<string, unknown>;
+}
+
+function parseWebhookFilterField(v: unknown): unknown {
+  if (v === undefined || v === null) return null;
+  try {
+    validateFilter(v);
+  } catch (e) {
+    if (e instanceof MappingValidationError) throw new HttpError(400, e.message);
+    throw e;
+  }
+  return v;
+}
+
+function parseWebhookTemplateField(v: unknown): unknown {
+  if (v === undefined || v === null) return null;
+  try {
+    validateTemplate(v);
+  } catch (e) {
+    if (e instanceof MappingValidationError) throw new HttpError(400, e.message);
+    throw e;
+  }
+  return v;
+}
+
+function parsePriority(v: unknown): number {
+  if (v === undefined) return 0;
+  if (typeof v !== 'number' || !Number.isInteger(v) || v < 0) {
+    throw new HttpError(400, 'priority must be a non-negative integer');
+  }
+  return v;
+}
+
+function parseWebhookRetry(v: unknown): null | { maxAttempts: number; backoffMs: number; multiplier?: number } {
+  if (v === undefined || v === null) return null;
+  if (typeof v !== 'object' || Array.isArray(v)) throw new HttpError(400, 'retry must be an object or null');
+  const o = v as Record<string, unknown>;
+  if (typeof o.maxAttempts !== 'number' || !Number.isInteger(o.maxAttempts) || o.maxAttempts <= 0) {
+    throw new HttpError(400, 'retry.maxAttempts must be a positive integer');
+  }
+  if (typeof o.backoffMs !== 'number' || !Number.isFinite(o.backoffMs) || o.backoffMs < 0) {
+    throw new HttpError(400, 'retry.backoffMs must be a non-negative number');
+  }
+  if (o.multiplier !== undefined && (typeof o.multiplier !== 'number' || !Number.isFinite(o.multiplier) || o.multiplier < 1)) {
+    throw new HttpError(400, 'retry.multiplier must be >= 1');
+  }
+  return v as { maxAttempts: number; backoffMs: number; multiplier?: number };
+}
 
 /** Wire shape of the queue pause state: `pausedAt` is an ISO string (null when active). */
 const pausePayload = (info: PauseInfo): { paused: boolean; pausedAt: string | null; startPaused: boolean } => ({
@@ -112,6 +179,11 @@ export interface AdminApiOptions {
    * POST /tasks/:name/schedule). Default: `() => new Date()`.
    */
   now?: () => Date;
+  /**
+   * How long the previous webhook secret stays accepted after a rotation (K13).
+   * Default: 24 hours.
+   */
+  webhookSecretRotationTtlMs?: number;
 }
 
 /** Reads one object by `s3://bucket/key` ref. Returns null when missing. */
@@ -249,16 +321,43 @@ export function createAdminApi(options: AdminApiOptions): AdminApi {
   const taskOps = options.taskOps ?? createTaskOps(storage);
   const apiKey = options.auth?.apiKey;
   const clock = options.now ?? (() => new Date());
+  const rotationTtlMs = options.webhookSecretRotationTtlMs ?? 24 * 60 * 60 * 1000;
+  if (!apiKey) {
+    console.warn(
+      '[sched] SCHED_ADMIN_KEY is not set — admin API is OPEN (dev mode); trigger tokens are not checked',
+    );
+  }
 
-  const authorized = (req: import('node:http').IncomingMessage): boolean => {
-    if (!apiKey) return true;
-    const header = req.headers.authorization;
-    if (typeof header !== 'string') return false;
-    // constant-time compare — the key is a secret even on a loopback bind
-    const a = Buffer.from(header);
-    const b = Buffer.from(`Bearer ${apiKey}`);
-    return a.length === b.length && timingSafeEqual(a, b);
-  };
+  /** Wire view of a trigger token — never the hash or the plaintext (K13). */
+  const tokenView = (t: TriggerToken) => ({
+    id: t.id,
+    taskName: t.taskName,
+    label: t.label,
+    createdAt: t.createdAt,
+    expiresAt: t.expiresAt,
+    revokedAt: t.revokedAt,
+    lastUsedAt: t.lastUsedAt,
+  });
+
+  /** Find a trigger token by id — Storage exposes lookup by hash only, so page through the list. */
+  async function findTriggerToken(id: string): Promise<TriggerToken | null> {
+    for (let offset = 0; ; offset += 1000) {
+      const page = await storage.listTriggerTokens({ limit: 1000, offset });
+      const hit = page.find((t) => t.id === id);
+      if (hit) return hit;
+      if (page.length < 1000) return null;
+    }
+  }
+
+  /** Find a webhook by dedupKey — storage exposes lookup by id only, so page through. */
+  async function findWebhookByDedupKey(dedupKey: string): Promise<WebhookRecord | null> {
+    for (let offset = 0; ; offset += 100) {
+      const page = await storage.listWebhooks({ limit: 100, offset });
+      const hit = page.find((w) => w.dedupKey === dedupKey);
+      if (hit) return hit;
+      if (page.length < 100) return null;
+    }
+  }
 
   /** [method, pathname] → handler; ':id'/'name' segments captured via regex. */
   async function dispatch(req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse): Promise<void> {
@@ -276,11 +375,384 @@ export function createAdminApi(options: AdminApiOptions): AdminApi {
         return;
       }
 
-      if (!authorized(req)) {
+      const auth = await resolveAuth(req, {
+        ...(apiKey !== undefined ? { apiKey } : {}),
+        storage,
+        now: clock,
+      });
+      if (auth.kind === 'anon') {
         json(res, 401, { error: 'unauthorized' });
         return;
       }
+      // Trigger token (K12): only POST /tasks/<name>/run of its OWN task, and
+      // the task must exist (404) and be active (403). Every other path → 403.
+      let tokenAuth: TriggerToken | null = null;
+      if (auth.kind === 'token') {
+        const runMatch = method === 'POST' ? path.match(/^\/tasks\/([^/]+)\/run$/) : null;
+        if (!runMatch) return json(res, 403, { error: 'forbidden' });
+        let tokenTask: string;
+        try {
+          tokenTask = decodeURIComponent(runMatch[1]!);
+        } catch {
+          return json(res, 400, { error: 'invalid task name encoding' });
+        }
+        if (tokenTask !== auth.token.taskName) return json(res, 403, { error: 'forbidden' });
+        const task = await storage.getTask(tokenTask);
+        if (!task) return json(res, 404, { error: `task ${tokenTask} not found` });
+        if (task.paused || task.disabled) return json(res, 403, { error: 'forbidden' });
+        tokenAuth = auth.token;
+      }
 
+      // --- trigger tokens (K12: admin-only; a token never reaches these) ---
+      if (path === '/tokens') {
+        if (method === 'GET') {
+          const filter: { limit?: number; offset?: number } = {};
+          const limit = num(url.searchParams.get('limit'));
+          if (limit !== undefined) filter.limit = limit;
+          const offset = num(url.searchParams.get('offset'));
+          if (offset !== undefined) filter.offset = offset;
+          const tokens = await storage.listTriggerTokens(filter);
+          json(res, 200, { tokens: tokens.map(tokenView) });
+          return;
+        }
+        if (method === 'POST') {
+          const body = await readJsonObject(req);
+          const taskName = body.taskName;
+          const label = body.label;
+          if (typeof taskName !== 'string' || taskName.length === 0) {
+            throw new HttpError(400, 'taskName must be a non-empty string');
+          }
+          if (typeof label !== 'string' || label.length === 0) {
+            throw new HttpError(400, 'label must be a non-empty string');
+          }
+          let expiresAt: Date | null = null;
+          if (body.expiresAt !== undefined && body.expiresAt !== null) {
+            if (typeof body.expiresAt !== 'string') {
+              throw new HttpError(400, 'expiresAt must be an ISO-8601 string or null');
+            }
+            const parsed = new Date(body.expiresAt);
+            if (Number.isNaN(parsed.getTime())) {
+              throw new HttpError(400, `invalid expiresAt '${body.expiresAt}' (expected ISO-8601)`);
+            }
+            expiresAt = parsed;
+          }
+          // plaintext leaves the server exactly once here; storage keeps sha256 only (K13)
+          const plaintext = newTokenPlaintext();
+          const token: TriggerToken = {
+            id: randomUUID(),
+            taskName,
+            label,
+            tokenHash: sha256Hex(plaintext),
+            createdAt: clock(),
+            expiresAt,
+            revokedAt: null,
+            lastUsedAt: null,
+          };
+          await storage.createTriggerToken(token);
+          json(res, 201, { token: tokenView(token), plaintext });
+          return;
+        }
+        return json(res, 405, { error: 'method not allowed' });
+      }
+      const tokenRevokeMatch = path.match(/^\/tokens\/([^/]+)\/revoke$/);
+      if (tokenRevokeMatch) {
+        if (method !== 'POST') return json(res, 405, { error: 'method not allowed' });
+        let id: string;
+        try {
+          id = decodeURIComponent(tokenRevokeMatch[1]!);
+        } catch {
+          return json(res, 400, { error: 'invalid token id encoding' });
+        }
+        const existing = await findTriggerToken(id);
+        if (!existing) return json(res, 404, { error: `token ${id} not found` });
+        const at = clock();
+        await storage.revokeTriggerToken(id, at);
+        json(res, 200, { ok: true, id, revokedAt: at });
+        return;
+      }
+
+      // --- webhooks CRUD (K17, task:5563) ---
+      if (path === '/webhooks') {
+        if (method === 'GET') {
+          const filter: { limit?: number; offset?: number } = {};
+          const limit = num(url.searchParams.get('limit'));
+          if (limit !== undefined) filter.limit = limit;
+          const offset = num(url.searchParams.get('offset'));
+          if (offset !== undefined) filter.offset = offset;
+          const webhooks = await storage.listWebhooks(filter);
+          json(res, 200, { webhooks: webhooks.map(sanitizeWebhook) });
+          return;
+        }
+        if (method === 'POST') {
+          const body = await readJsonObject(req);
+          const allowed = new Set([
+            'taskName',
+            'provider',
+            'providerConfig',
+            'filter',
+            'template',
+            'secret',
+            'previousSecret',
+            'priority',
+            'retry',
+            'dedupKey',
+          ]);
+          for (const key of Object.keys(body)) {
+            if (!allowed.has(key)) throw new HttpError(400, `unknown field "${key}"`);
+          }
+          if (typeof body.taskName !== 'string' || body.taskName.length === 0) {
+            throw new HttpError(400, 'taskName must be a non-empty string');
+          }
+          const provider = parseWebhookProvider(body.provider);
+          const providerConfig = parseProviderConfig(body.providerConfig);
+          const filter = parseWebhookFilterField(body.filter);
+          const template = parseWebhookTemplateField(body.template);
+          if (typeof body.secret !== 'string' || body.secret.length === 0) {
+            throw new HttpError(400, 'secret must be a non-empty string');
+          }
+          if (
+            body.previousSecret !== undefined &&
+            body.previousSecret !== null &&
+            typeof body.previousSecret !== 'string'
+          ) {
+            throw new HttpError(400, 'previousSecret must be a string or null');
+          }
+          const priority = parsePriority(body.priority);
+          const retry = parseWebhookRetry(body.retry);
+          let dedupKey: string | null = null;
+          if (body.dedupKey !== undefined && body.dedupKey !== null) {
+            if (typeof body.dedupKey !== 'string' || body.dedupKey.length === 0) {
+              throw new HttpError(400, 'dedupKey must be a non-empty string or null');
+            }
+            if (await findWebhookByDedupKey(body.dedupKey)) {
+              throw new HttpError(400, `dedupKey '${body.dedupKey}' is already in use`);
+            }
+            dedupKey = body.dedupKey;
+          }
+          const now = clock();
+          const record: WebhookRecord = {
+            id: randomUUID(),
+            taskName: body.taskName,
+            provider,
+            providerConfig,
+            secret: body.secret,
+            previousSecret: typeof body.previousSecret === 'string' ? body.previousSecret : null,
+            previousSecretExpiresAt: null,
+            filter,
+            template,
+            priority,
+            retry,
+            dedupKey,
+            paused: false,
+            disabled: false,
+            disabledBy: null,
+            fileManaged: false,
+            createdAt: now,
+            updatedAt: now,
+          };
+          await storage.createWebhook(record);
+          json(res, 201, { webhook: sanitizeWebhook(record) });
+          return;
+        }
+        return json(res, 405, { error: 'method not allowed' });
+      }
+
+      // --- webhook transitions (K7, task:5563): pause|resume|disable|enable via mirror ---
+      const webhookActionMatch = path.match(/^\/webhooks\/([^/]+)\/(pause|resume|disable|enable)$/);
+      if (webhookActionMatch) {
+        if (method !== 'POST') return json(res, 405, { error: 'method not allowed' });
+        let id: string;
+        try {
+          id = decodeURIComponent(webhookActionMatch[1]!);
+        } catch {
+          return json(res, 400, { error: 'invalid webhook id encoding' });
+        }
+        const action = webhookActionMatch[2]!;
+        const webhook = await storage.getWebhook(id);
+        if (!webhook) return json(res, 404, { error: `webhook ${id} not found` });
+        const now = clock();
+        const patch: Partial<WebhookRecord> =
+          action === 'pause'
+            ? { paused: true, updatedAt: now }
+            : action === 'resume'
+              ? { paused: false, updatedAt: now }
+              : action === 'disable'
+                ? { disabled: true, disabledBy: 'operator', updatedAt: now }
+                : { disabled: false, disabledBy: null, updatedAt: now };
+        await storage.updateWebhook(id, patch);
+        const merged: WebhookRecord = { ...webhook, ...patch };
+        await mirrorWebhookState(storage, merged, 'webhook-disabled');
+        json(res, 200, { ok: true, webhook: sanitizeWebhook(merged) });
+        return;
+      }
+
+      // --- webhooks item (K17, task:5563): get / patch / delete ---
+      const webhookItemMatch = path.match(/^\/webhooks\/([^/]+)$/);
+      if (webhookItemMatch) {
+        let id: string;
+        try {
+          id = decodeURIComponent(webhookItemMatch[1]!);
+        } catch {
+          return json(res, 400, { error: 'invalid webhook id encoding' });
+        }
+        if (method === 'GET') {
+          const webhook = await storage.getWebhook(id);
+          if (!webhook) return json(res, 404, { error: `webhook ${id} not found` });
+          json(res, 200, { webhook: sanitizeWebhook(webhook) });
+          return;
+        }
+        if (method === 'PATCH') {
+          const webhook = await storage.getWebhook(id);
+          if (!webhook) return json(res, 404, { error: `webhook ${id} not found` });
+          const body = await readJsonObject(req);
+          const allowed = new Set([
+            'taskName',
+            'provider',
+            'providerConfig',
+            'filter',
+            'template',
+            'secret',
+            'previousSecret',
+            'previousSecretExpiresAt',
+            'priority',
+            'retry',
+            'dedupKey',
+          ]);
+          for (const key of Object.keys(body)) {
+            if (!allowed.has(key)) throw new HttpError(400, `unknown field "${key}"`);
+          }
+          const patch: Partial<WebhookRecord> = {};
+          if ('taskName' in body) {
+            if (typeof body.taskName !== 'string' || body.taskName.length === 0) {
+              throw new HttpError(400, 'taskName must be a non-empty string');
+            }
+            patch.taskName = body.taskName;
+          }
+          if ('provider' in body) patch.provider = parseWebhookProvider(body.provider);
+          if ('providerConfig' in body) patch.providerConfig = parseProviderConfig(body.providerConfig);
+          if ('filter' in body) patch.filter = parseWebhookFilterField(body.filter);
+          if ('template' in body) patch.template = parseWebhookTemplateField(body.template);
+          if ('secret' in body) {
+            if (typeof body.secret !== 'string' || body.secret.length === 0) {
+              throw new HttpError(400, 'secret must be a non-empty string');
+            }
+            patch.secret = body.secret;
+          }
+          if ('previousSecret' in body) {
+            if (body.previousSecret !== null && typeof body.previousSecret !== 'string') {
+              throw new HttpError(400, 'previousSecret must be a string or null');
+            }
+            patch.previousSecret = body.previousSecret;
+          }
+          if ('previousSecretExpiresAt' in body) {
+            if (body.previousSecretExpiresAt === null) patch.previousSecretExpiresAt = null;
+            else if (typeof body.previousSecretExpiresAt === 'string') {
+              const parsed = new Date(body.previousSecretExpiresAt);
+              if (Number.isNaN(parsed.getTime())) {
+                throw new HttpError(400, 'previousSecretExpiresAt must be an ISO-8601 string or null');
+              }
+              patch.previousSecretExpiresAt = parsed;
+            } else {
+              throw new HttpError(400, 'previousSecretExpiresAt must be an ISO-8601 string or null');
+            }
+          }
+          if ('priority' in body) patch.priority = parsePriority(body.priority);
+          if ('retry' in body) patch.retry = parseWebhookRetry(body.retry);
+          if ('dedupKey' in body) {
+            if (body.dedupKey === null) patch.dedupKey = null;
+            else {
+              if (typeof body.dedupKey !== 'string' || body.dedupKey.length === 0) {
+                throw new HttpError(400, 'dedupKey must be a non-empty string or null');
+              }
+              const holder = await findWebhookByDedupKey(body.dedupKey);
+              if (holder && holder.id !== id) {
+                throw new HttpError(400, `dedupKey '${body.dedupKey}' is already in use`);
+              }
+              patch.dedupKey = body.dedupKey;
+            }
+          }
+          patch.updatedAt = clock();
+          await storage.updateWebhook(id, patch);
+          const updated = await storage.getWebhook(id);
+          json(res, 200, { webhook: updated ? sanitizeWebhook(updated) : null });
+          return;
+        }
+        if (method === 'DELETE') {
+          const webhook = await storage.getWebhook(id);
+          if (!webhook) return json(res, 404, { error: `webhook ${id} not found` });
+          await storage.deleteWebhook(id);
+          await mirrorWebhookState(storage, webhook, 'slot-deleted');
+          noContent(res);
+          return;
+        }
+        return json(res, 405, { error: 'method not allowed' });
+      }
+
+      // --- deliveries (K5/K21, task:5563): read-only + runIds projection ---
+      if (path === '/deliveries') {
+        if (method !== 'GET') return json(res, 405, { error: 'method not allowed' });
+        const filter: { webhookId?: string; status?: import('@schedjs/core').DeliveryStatus; limit?: number; offset?: number } = {};
+        const webhookId = url.searchParams.get('webhookId');
+        if (webhookId !== null) filter.webhookId = webhookId;
+        const status = url.searchParams.get('status');
+        if (status !== null) {
+          if (!DELIVERY_STATUSES.includes(status)) {
+            throw new HttpError(400, `invalid status '${status}' (expected ${DELIVERY_STATUSES.join('|')})`);
+          }
+          filter.status = status as import('@schedjs/core').DeliveryStatus;
+        }
+        const limit = num(url.searchParams.get('limit'));
+        if (limit !== undefined) filter.limit = limit;
+        const offset = num(url.searchParams.get('offset'));
+        if (offset !== undefined) filter.offset = offset;
+        const deliveries = await storage.listDeliveries(filter);
+        const out = [];
+        for (const d of deliveries) {
+          const runIds: string[] = [];
+          if (d.scheduleId !== null) {
+            for (let off = 0; ; off += 500) {
+              const page = await storage.listRuns({ scheduleId: d.scheduleId, limit: 500, offset: off });
+              for (const run of page) runIds.push(run.id);
+              if (page.length < 500) break;
+            }
+          }
+          out.push({ ...d, runIds });
+        }
+        json(res, 200, { deliveries: out });
+        return;
+      }
+
+      // --- webhook secret rotation (K13; the rest of /webhooks CRUD is task:5563) ---
+      const webhookRotateMatch = path.match(/^\/webhooks\/([^/]+)\/rotate$/);
+      if (webhookRotateMatch) {
+        if (method !== 'POST') return json(res, 405, { error: 'method not allowed' });
+        let id: string;
+        try {
+          id = decodeURIComponent(webhookRotateMatch[1]!);
+        } catch {
+          return json(res, 400, { error: 'invalid webhook id encoding' });
+        }
+        const webhook = await storage.getWebhook(id);
+        if (!webhook) return json(res, 404, { error: `webhook ${id} not found` });
+        if (webhook.fileManaged) return json(res, 400, { error: 'file-managed' });
+        const body = await readJsonObject(req);
+        const secret = body.secret;
+        if (typeof secret !== 'string' || secret.length === 0) {
+          throw new HttpError(400, 'secret must be a non-empty string');
+        }
+        // one write: new secret + old as previousSecret + its expiry (K13)
+        const now = clock();
+        const expiresAt = new Date(now.getTime() + rotationTtlMs);
+        await storage.updateWebhook(id, {
+          secret,
+          previousSecret: webhook.secret,
+          previousSecretExpiresAt: expiresAt,
+          updatedAt: now,
+        });
+        const updated = await storage.getWebhook(id);
+        json(res, 200, { webhook: updated ? sanitizeWebhook(updated) : null });
+        return;
+      }
         // --- queue pause (R2) ---
         // State lives in the engine (runtime kill-switch, not Storage); the
         // daemon hands us the engine through `options.queue`. Idempotent by
@@ -599,7 +1071,7 @@ export function createAdminApi(options: AdminApiOptions): AdminApi {
                 ...(triggeredBy !== undefined ? { triggeredBy } : {}),
               };
             }
-            const run = await options.engine.triggerTask(name, opts).catch((err: unknown) => {
+            const run = await options.engine.triggerTask(name, tokenAuth ? { ...(opts ?? {}), triggeredBy: `token:${tokenAuth.label}` } : opts).catch((err: unknown) => {
               // task:1658 — run_once data must match the task's inputSchema
               // (engine throws InputValidationError; anything else propagates)
               if (err instanceof InputValidationError) {
@@ -609,6 +1081,11 @@ export function createAdminApi(options: AdminApiOptions): AdminApi {
               throw err;
             });
             if (!run) return json(res, 404, { error: `task ${name} not found` });
+            if (tokenAuth) {
+              // best-effort: lastUsedAt must never block the trigger response
+              const tokenId = tokenAuth.id;
+              void storage.touchTriggerToken(tokenId, clock()).catch(() => {});
+            }
             json(res, 200, { run });
             return;
           }

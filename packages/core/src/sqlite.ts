@@ -11,6 +11,7 @@ import type {
 } from './storage.js';
 import type {
   ArtifactRef,
+  DeliveryRecord,
   DisabledBy,
   OverlapPolicy,
   RetryPolicy,
@@ -18,6 +19,8 @@ import type {
   RunStatus,
   ScheduleRecord,
   TaskRecord,
+  TriggerToken,
+  WebhookRecord,
 } from './types.js';
 
 interface TaskRow {
@@ -94,6 +97,53 @@ interface RunRow {
   retry_of: string | null;
 }
 
+interface WebhookRow {
+  id: string;
+  task_name: string;
+  provider: string;
+  provider_config: string | null;
+  secret: string;
+  previous_secret: string | null;
+  previous_secret_expires_at: number | null;
+  filter_json: string | null;
+  template_json: string | null;
+  priority: number;
+  retry_json: string | null;
+  dedup_key: string | null;
+  paused: number;
+  disabled: number;
+  disabled_by: string | null;
+  file_managed: number;
+  created_at: number;
+  updated_at: number;
+}
+
+interface DeliveryRow {
+  id: string;
+  webhook_id: string;
+  delivery_id: string;
+  received_at: number;
+  status: string;
+  reason: string | null;
+  reason_code: string | null;
+  payload_digest: string;
+  payload_size: number;
+  payload: string;
+  schedule_id: string | null;
+  data: string | null;
+}
+
+interface TriggerTokenRow {
+  id: string;
+  task_name: string;
+  label: string;
+  token_hash: string;
+  created_at: number;
+  expires_at: number | null;
+  revoked_at: number | null;
+  last_used_at: number | null;
+}
+
 const epoch = (d: Date | null): number | null => (d ? d.getTime() : null);
 const date = (n: number | null): Date | null => (n === null ? null : new Date(n));
 /** Safe JSON read: a corrupt row (foreign writer, manual edit) must never crash the tick. */
@@ -158,11 +208,20 @@ function rowToRun(row: RunRow): RunRecord {
   };
 }
 
+function parseSchedule(s: string | null): Schedule | null {
+  const parsed = json(s) as Schedule | null;
+  // JSON has no Date: revive a one-shot's `at` so ScheduleRecord.schedule keeps its type.
+  if (parsed && parsed.kind === 'once' && typeof parsed.at === 'string') {
+    return { kind: 'once', at: new Date(parsed.at) };
+  }
+  return parsed;
+}
+
 function rowToSchedule(row: ScheduleRow): ScheduleRecord {
   return {
     id: row.id,
     taskName: row.task_name,
-    schedule: json(row.schedule_json) as Schedule,
+    schedule: parseSchedule(row.schedule_json) as Schedule,
     tz: row.tz,
     data: json(row.data),
     externalId: row.external_id,
@@ -207,7 +266,60 @@ function runValues(r: RunRecord): Array<string | number | null> {
   ];
 }
 
-/** Non-id schedule column values in upsert binding order (19). */
+function rowToWebhook(row: WebhookRow): WebhookRecord {
+  return {
+    id: row.id,
+    taskName: row.task_name,
+    provider: row.provider as WebhookRecord['provider'],
+    providerConfig: (json(row.provider_config) as WebhookRecord['providerConfig']) ?? {},
+    secret: row.secret,
+    previousSecret: row.previous_secret,
+    previousSecretExpiresAt: date(row.previous_secret_expires_at),
+    filter: json(row.filter_json),
+    template: json(row.template_json),
+    priority: row.priority,
+    retry: row.retry_json === null ? null : (json(row.retry_json) as RetryPolicy),
+    dedupKey: row.dedup_key,
+    paused: row.paused === 1,
+    disabled: row.disabled === 1,
+    disabledBy: (row.disabled_by as DisabledBy | null) ?? null,
+    fileManaged: row.file_managed === 1,
+    createdAt: new Date(row.created_at),
+    updatedAt: new Date(row.updated_at),
+  };
+}
+
+function rowToDelivery(row: DeliveryRow): DeliveryRecord {
+  return {
+    id: row.id,
+    webhookId: row.webhook_id,
+    deliveryId: row.delivery_id,
+    receivedAt: new Date(row.received_at),
+    status: row.status as DeliveryRecord['status'],
+    reason: row.reason,
+    reasonCode: row.reason_code as DeliveryRecord['reasonCode'],
+    payloadDigest: row.payload_digest,
+    payloadSize: row.payload_size,
+    payload: row.payload,
+    scheduleId: row.schedule_id,
+    data: json(row.data),
+  };
+}
+
+function rowToTriggerToken(row: TriggerTokenRow): TriggerToken {
+  return {
+    id: row.id,
+    taskName: row.task_name,
+    label: row.label,
+    tokenHash: row.token_hash,
+    createdAt: new Date(row.created_at),
+    expiresAt: date(row.expires_at),
+    revokedAt: date(row.revoked_at),
+    lastUsedAt: date(row.last_used_at),
+  };
+}
+
+/** Non-id schedule column values in upsert binding order (20 — id included first). */
 function scheduleValues(s: ScheduleRecord): Array<string | number | null> {
   return [
     s.id,
@@ -328,6 +440,54 @@ export function createSqliteStorage(db: DatabaseSync): Storage {
     -- v0.1→v0.2 ALTERs, so an index on an ALTER-added column would not exist yet
     CREATE INDEX IF NOT EXISTS idx_runs_started ON task_runs (started_at);
     CREATE INDEX IF NOT EXISTS idx_schedules_task ON schedules (task_name);
+    CREATE TABLE IF NOT EXISTS webhooks (
+      id                        TEXT PRIMARY KEY,
+      task_name                 TEXT NOT NULL,
+      provider                  TEXT NOT NULL,
+      provider_config           TEXT,
+      secret                    TEXT NOT NULL,
+      previous_secret           TEXT,
+      previous_secret_expires_at INTEGER,
+      filter_json               TEXT,
+      template_json             TEXT,
+      priority                  INTEGER NOT NULL DEFAULT 0,
+      retry_json                TEXT,
+      dedup_key                 TEXT UNIQUE,
+      paused                    INTEGER NOT NULL DEFAULT 0,
+      disabled                  INTEGER NOT NULL DEFAULT 0,
+      disabled_by               TEXT,
+      file_managed              INTEGER NOT NULL DEFAULT 1,
+      created_at                INTEGER NOT NULL,
+      updated_at                INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS deliveries (
+      id             TEXT PRIMARY KEY,
+      webhook_id     TEXT NOT NULL,
+      delivery_id    TEXT NOT NULL,
+      received_at    INTEGER NOT NULL,
+      status         TEXT NOT NULL,
+      reason         TEXT,
+      reason_code    TEXT,
+      payload_digest TEXT NOT NULL,
+      payload_size   INTEGER NOT NULL,
+      payload        TEXT NOT NULL,
+      schedule_id    TEXT,
+      data           TEXT,
+      UNIQUE (webhook_id, delivery_id)
+    );
+    CREATE TABLE IF NOT EXISTS trigger_tokens (
+      id           TEXT PRIMARY KEY,
+      task_name    TEXT NOT NULL,
+      label        TEXT NOT NULL,
+      token_hash   TEXT NOT NULL UNIQUE,
+      created_at   INTEGER NOT NULL,
+      expires_at   INTEGER,
+      revoked_at   INTEGER,
+      last_used_at INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_webhooks_task_name ON webhooks (task_name);
+    CREATE INDEX IF NOT EXISTS idx_deliveries_webhook_received ON deliveries (webhook_id, received_at);
+    CREATE INDEX IF NOT EXISTS idx_deliveries_schedule ON deliveries (schedule_id);
   `);
 
   // v0.1 → v0.2 (format parity): add runner/label/description to existing DBs.
@@ -369,6 +529,9 @@ export function createSqliteStorage(db: DatabaseSync): Storage {
 
   // v0.6 → v0.7 (schedule-as-entity, slice 1): schedule_id on runs.
   if (!haveRun.has('schedule_id')) db.exec(`ALTER TABLE task_runs ADD COLUMN schedule_id TEXT`);
+  // runs.schedule_id index — after the ALTER (an index in the base CREATE block
+  // would fail on a pre-v0.7 task_runs table that lacks the column).
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_runs_schedule ON task_runs (schedule_id)`);
 
   // v0.7 → v0.8 (run-deadline contract, 2026-08-20): timeout_ms on tasks —
   // NULL = absent (legacy behavior), -1 = never auto-terminate, >0 = force-fail
@@ -606,6 +769,10 @@ export function createSqliteStorage(db: DatabaseSync): Storage {
       where.push('runner = ?');
       params.push(filter.runner);
     }
+    if (filter.scheduleId !== undefined) {
+      where.push('schedule_id = ?');
+      params.push(filter.scheduleId);
+    }
     // Start-time window, both bounds inclusive (epoch ms column) — served by idx_runs_started.
     if (filter.since !== undefined) {
       where.push('started_at >= ?');
@@ -627,6 +794,116 @@ export function createSqliteStorage(db: DatabaseSync): Storage {
       progress = ?, log = ?, artifacts = ?, worker_ref = ?, attempt = ?, trigger = ?, triggered_by = ?, schedule_id = ?, temporary = ?, retry_of = ?
     WHERE id = ?
   `);
+
+  // --- incoming webhooks ---
+  const upsertWebhook = db.prepare(`
+    INSERT INTO webhooks
+      (id, task_name, provider, provider_config, secret, previous_secret, previous_secret_expires_at, filter_json, template_json, priority, retry_json, dedup_key, paused, disabled, disabled_by, file_managed, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      task_name = excluded.task_name,
+      provider = excluded.provider,
+      provider_config = excluded.provider_config,
+      secret = excluded.secret,
+      previous_secret = excluded.previous_secret,
+      previous_secret_expires_at = excluded.previous_secret_expires_at,
+      filter_json = excluded.filter_json,
+      template_json = excluded.template_json,
+      priority = excluded.priority,
+      retry_json = excluded.retry_json,
+      dedup_key = excluded.dedup_key,
+      paused = excluded.paused,
+      disabled = excluded.disabled,
+      disabled_by = excluded.disabled_by,
+      file_managed = excluded.file_managed,
+      updated_at = excluded.updated_at
+  `);
+  const getWebhookStmt = db.prepare('SELECT * FROM webhooks WHERE id = ?');
+  const deleteWebhookStmt = db.prepare('DELETE FROM webhooks WHERE id = ?');
+  const webhookValues = (w: WebhookRecord): Array<string | number | null> => [
+    w.id,
+    w.taskName,
+    w.provider,
+    JSON.stringify(w.providerConfig ?? {}),
+    w.secret,
+    w.previousSecret,
+    epoch(w.previousSecretExpiresAt),
+    jsonString(w.filter),
+    jsonString(w.template),
+    w.priority,
+    w.retry === null ? null : JSON.stringify(w.retry),
+    w.dedupKey,
+    w.paused ? 1 : 0,
+    w.disabled ? 1 : 0,
+    w.disabledBy,
+    w.fileManaged ? 1 : 0,
+    w.createdAt.getTime(),
+    w.updatedAt.getTime(),
+  ];
+
+  const recordDeliveryStmt = db.prepare(`
+    INSERT INTO deliveries
+      (id, webhook_id, delivery_id, received_at, status, reason, reason_code, payload_digest, payload_size, payload, schedule_id, data)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(webhook_id, delivery_id) DO NOTHING
+  `);
+  const getDeliveryStmt = db.prepare('SELECT * FROM deliveries WHERE id = ?');
+  const getDeliveryByKeyStmt = db.prepare('SELECT * FROM deliveries WHERE webhook_id = ? AND delivery_id = ?');
+  const updateDeliveryStmt = db.prepare(`
+    UPDATE deliveries SET
+      webhook_id = ?, delivery_id = ?, received_at = ?, status = ?, reason = ?, reason_code = ?,
+      payload_digest = ?, payload_size = ?, payload = ?, schedule_id = ?, data = ?
+    WHERE id = ? AND status = ?
+  `);
+  const deliveryValues = (d: DeliveryRecord): Array<string | number | null> => [
+    d.webhookId,
+    d.deliveryId,
+    d.receivedAt.getTime(),
+    d.status,
+    d.reason,
+    d.reasonCode,
+    d.payloadDigest,
+    d.payloadSize,
+    d.payload,
+    d.scheduleId,
+    jsonString(d.data),
+  ];
+  const pruneDeliveriesStmt = db.prepare(`
+    DELETE FROM deliveries
+    WHERE status IN ('dispatched', 'filtered', 'rejected', 'skipped', 'failed')
+      AND received_at < ?
+      AND (schedule_id IS NULL OR NOT EXISTS (SELECT 1 FROM schedules s WHERE s.id = deliveries.schedule_id))
+  `);
+
+  const createDerivedSlotStmt = db.prepare(`
+    INSERT INTO schedules
+      (id, task_name, schedule_json, tz, data, external_id, dedup_key, next_run_at, last_run_at, locked_at, fail_count, priority, retry_json, on_overlap, retry_count, last_run_id, paused, disabled, disabled_by, file_managed, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO NOTHING
+  `);
+  const pruneDerivedSlotsStmt = db.prepare(`
+    DELETE FROM schedules
+    WHERE substr(id, 1, 3) = 'wh:' AND locked_at IS NULL
+      AND NOT (
+        EXISTS (SELECT 1 FROM deliveries d WHERE d.schedule_id = schedules.id AND d.status = 'scheduled')
+        AND EXISTS (
+          SELECT 1 FROM webhooks w
+          WHERE w.id = CASE
+            WHEN instr(substr(schedules.id, 4), ':') > 0
+              THEN substr(schedules.id, 4, instr(substr(schedules.id, 4), ':') - 1)
+            ELSE ''
+          END
+        )
+      )
+  `);
+
+  const createTriggerTokenStmt = db.prepare(`
+    INSERT INTO trigger_tokens (id, task_name, label, token_hash, created_at, expires_at, revoked_at, last_used_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const getTriggerTokenByHashStmt = db.prepare('SELECT * FROM trigger_tokens WHERE token_hash = ?');
+  const revokeTriggerTokenStmt = db.prepare('UPDATE trigger_tokens SET revoked_at = ? WHERE id = ?');
+  const touchTriggerTokenStmt = db.prepare('UPDATE trigger_tokens SET last_used_at = ? WHERE id = ?');
 
   const now = () => Date.now();
 
@@ -808,6 +1085,126 @@ export function createSqliteStorage(db: DatabaseSync): Storage {
       if (!row) return;
       const { status, ...rest } = finish;
       updateRun.run(...runValues({ ...rowToRun(row), ...rest, status, finishedAt: new Date() }), runId);
+    },
+
+    // --- incoming webhooks ---
+    async createWebhook(webhook) {
+      upsertWebhook.run(...webhookValues(webhook));
+    },
+
+    async getWebhook(id) {
+      const row = getWebhookStmt.get(id) as WebhookRow | undefined;
+      return row ? rowToWebhook(row) : null;
+    },
+
+    async updateWebhook(id, patch) {
+      const row = getWebhookStmt.get(id) as WebhookRow | undefined;
+      if (!row) return; // idempotent no-op
+      const { id: _id, ...rest } = patch; // id is the identity, never patchable
+      upsertWebhook.run(...webhookValues({ ...rowToWebhook(row), ...rest, id }));
+    },
+
+    async deleteWebhook(id) {
+      deleteWebhookStmt.run(id);
+    },
+
+    async listWebhooks(filter = {}) {
+      const limit = Math.min(filter.limit ?? 100, 1000);
+      const offset = filter.offset ?? 0;
+      const rows = db.prepare('SELECT * FROM webhooks ORDER BY id LIMIT ? OFFSET ?').all(limit, offset) as unknown as WebhookRow[];
+      return rows.map(rowToWebhook);
+    },
+
+    // --- webhook deliveries ---
+    async recordDelivery(delivery) {
+      const res = recordDeliveryStmt.run(delivery.id, ...deliveryValues(delivery));
+      return { created: Number(res.changes) === 1 };
+    },
+
+    async getDeliveryByKey(webhookId, deliveryId) {
+      const row = getDeliveryByKeyStmt.get(webhookId, deliveryId) as DeliveryRow | undefined;
+      return row ? rowToDelivery(row) : null;
+    },
+
+    async getDelivery(id) {
+      const row = getDeliveryStmt.get(id) as DeliveryRow | undefined;
+      return row ? rowToDelivery(row) : null;
+    },
+
+    async listDeliveries(filter = {}) {
+      const where: string[] = [];
+      const params: Array<string | number> = [];
+      if (filter.webhookId !== undefined) {
+        where.push('webhook_id = ?');
+        params.push(filter.webhookId);
+      }
+      if (filter.status !== undefined) {
+        where.push('status = ?');
+        params.push(filter.status);
+      }
+      const sql =
+        `SELECT * FROM deliveries ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ` +
+        `ORDER BY received_at DESC, id ASC LIMIT ? OFFSET ?`;
+      params.push(Math.min(filter.limit ?? 100, 1000), filter.offset ?? 0);
+      const rows = db.prepare(sql).all(...params) as unknown as DeliveryRow[];
+      return rows.map(rowToDelivery);
+    },
+
+    async updateDelivery(id, cas) {
+      const row = getDeliveryStmt.get(id) as DeliveryRow | undefined;
+      if (!row) return false;
+      const { id: _id, ...rest } = cas.patch; // id is the identity, never patchable
+      const merged = { ...rowToDelivery(row), ...rest, id };
+      const res = updateDeliveryStmt.run(...deliveryValues(merged), id, cas.expect);
+      return Number(res.changes) === 1;
+    },
+
+    async pruneDeliveries({ olderThan }) {
+      return Number(pruneDeliveriesStmt.run(olderThan.getTime()).changes);
+    },
+
+    // --- derived webhook slots ---
+    async createDerivedSlot(schedule) {
+      const res = createDerivedSlotStmt.run(...scheduleValues(schedule));
+      return { created: Number(res.changes) === 1 };
+    },
+
+    async pruneDerivedSlots() {
+      return Number(pruneDerivedSlotsStmt.run().changes);
+    },
+
+    // --- trigger tokens ---
+    async createTriggerToken(token) {
+      createTriggerTokenStmt.run(
+        token.id,
+        token.taskName,
+        token.label,
+        token.tokenHash,
+        token.createdAt.getTime(),
+        epoch(token.expiresAt),
+        epoch(token.revokedAt),
+        epoch(token.lastUsedAt),
+      );
+    },
+
+    async getTriggerTokenByHash(tokenHash) {
+      const row = getTriggerTokenByHashStmt.get(tokenHash) as TriggerTokenRow | undefined;
+      return row ? rowToTriggerToken(row) : null;
+    },
+
+    async listTriggerTokens(filter = {}) {
+      const limit = Math.min(filter.limit ?? 100, 1000);
+      const offset = filter.offset ?? 0;
+      const rows = db.prepare('SELECT * FROM trigger_tokens ORDER BY id LIMIT ? OFFSET ?').all(limit, offset) as unknown as TriggerTokenRow[];
+      return rows.map(rowToTriggerToken);
+    },
+
+    async revokeTriggerToken(id, revokedAt = new Date()) {
+      revokeTriggerTokenStmt.run(revokedAt.getTime(), id);
+    },
+
+    async touchTriggerToken(id, at) {
+      touchTriggerTokenStmt.run(at.getTime(), id);
     },
   };
 }

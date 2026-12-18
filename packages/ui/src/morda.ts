@@ -121,6 +121,8 @@ export function mordaHtml(options: MordaOptions = {}): string {
     ['sched-runs', { limit: '50' }],
     ['sched-tasks', {}],
     ['sched-schedules', {}],
+    ['sched-webhooks', {}],
+    ['sched-tokens', {}],
   ];
   const created = specs.map(([tag, attrs]) => {
     const el = document.createElement(tag);

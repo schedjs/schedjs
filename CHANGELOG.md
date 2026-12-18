@@ -3,6 +3,57 @@
 All notable changes to sched. The format follows [Keep a Changelog](https://keepachangelog.com/);
 versioning is per-package (monorepo), so every release lists the versions it shipped.
 
+## [0.61.0] — 2026-12-18
+
+core 0.61.0 · storage-mongo 0.7.0 · storage-mysql 0.7.0 · storage-postgres 0.7.0 ·
+admin-api 0.7.0 · mcp 0.7.0 · ui 0.5.0 · daemon 0.15.0 · cli 0.3.4
+
+Inbound webhooks. External events (provider webhooks) now enter the scheduler
+through a verified ingress listener, land in a delivery journal, and become
+one-shot `wh:` slots that run the target task with the mapped payload.
+
+### Added
+
+- **Ingress listener** (`--ingress-port` / `--ingress-host`, off by default):
+  a separate HTTP server, only `POST /hooks/:id` + `GET /health`. Per-IP
+  token-bucket rate limit (429 + Retry-After before the body is read) and a
+  1 MB body cap (413). The admin API has no `/hooks/:id` route.
+- **Signature verifiers** — generic (`X-Sched-Signature-256`), GitHub
+  (`X-Hub-Signature-256`), Stripe (`Stripe-Signature`, timestamp tolerance
+  300 s), Telegram secret token. HMAC over the raw body, constant-time compare;
+  `previousSecret` is accepted until it expires.
+- **Delivery journal + pipeline**: unknown webhook and bad signature share the
+  same 401; duplicate `deliveryId` → 200 `duplicate` (unique
+  `(webhook_id, delivery_id)`); filter miss → 202 `filtered`; schema mismatch
+  → 422 `rejected`; accepted → delivery `scheduled` + derived
+  `wh:<webhookId>:<deliveryId>` slot, payload trimmed to 64 KB on terminal
+  writes. Retention: deliveries 7 days by default (`deliveryRetentionMs`,
+  `0` = off).
+- **Webhook declarations in `tasks.json`** — `webhooks[]`: provider ∈
+  generic|github|stripe|telegram, required globally unique `dedupKey`, id =
+  `wh_<sha256>`, `fileManaged: true`; `${ENV}` in secret fields resolves on the
+  file path only (unset → fail-fast naming the variable). `syncTasks` upserts
+  declarative fields preserving runtime state, marks removed rules
+  `disabledBy: 'sync'`, and mirrors pause/resume/disable/delete to scheduled
+  deliveries.
+- **Mapping**: `applyTemplate` (`$.` paths over the event body, JSON values,
+  null = pass-through), `matchesFilter` (`equals|in|exists|prefix` over
+  body/headers), template/filter validators.
+- **Trigger tokens + auth gate** — async auth `{admin|token|anon}`; a token may
+  only `POST /tasks/:name/run` its own task (`triggeredBy: 'token:<label>'`),
+  CRUD at `/tokens`. Webhook secrets are write-only (`hasSecret`); rotation
+  (`/webhooks/:id/rotate`, runtime only) keeps the previous secret for 24 h.
+- **Surfaces**: admin API `/webhooks` CRUD + pause/resume/disable/enable/rotate
+  + `/deliveries`; MCP 9 tools; UI webhooks + tokens pages; OpenAPI 30 paths
+  with 3-level `securitySchemes`; docs for CLI, admin API, UI and tasks.
+
+### Changed
+
+- **Storage contract** (sqlite + mysql/pg migration v11 + mongo): webhook,
+  delivery and trigger-token collections, `schedule_id` widened to 255, partial
+  unique index for runtime webhooks (null `dedupKey`).
+- **`@schedjs/daemon` depends on `@schedjs/mcp ^0.7.0`.**
+
 ## [0.60.0] — 2026-12-11
 
 core 0.60.0 · storage-mongo 0.6.5 · storage-mysql 0.6.4 · storage-postgres 0.6.4 ·

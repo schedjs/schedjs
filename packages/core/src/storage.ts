@@ -1,4 +1,15 @@
-import type { ArtifactRef, RetryPolicy, RunRecord, RunStatus, ScheduleRecord, TaskRecord } from './types.js';
+import type {
+  ArtifactRef,
+  DeliveryRecord,
+  DeliveryStatus,
+  RetryPolicy,
+  RunRecord,
+  RunStatus,
+  ScheduleRecord,
+  TaskRecord,
+  TriggerToken,
+  WebhookRecord,
+} from './types.js';
 
 export interface CompleteResult {
   /** Next planned run after this one (null = schedule exhausted, e.g. one-shot). */
@@ -41,6 +52,8 @@ export interface RunFilter {
   since?: Date;
   /** Upper bound of the start-time window, inclusive. See {@link since}. */
   until?: Date;
+  /** Exact schedule id match — projects a delivery's runs (K21; webhook derived slots). */
+  scheduleId?: string;
   /** Exact runner match — 'docker', 'http', 'process'… (polyglot worker triage). */
   runner?: string;
   limit?: number;
@@ -59,6 +72,37 @@ export interface PruneRunsFilter {
 export interface TaskListFilter {
   limit?: number;
   offset?: number;
+}
+
+/** Pagination for webhook lists (ordered by id ASC). */
+export interface WebhookListFilter {
+  limit?: number;
+  offset?: number;
+}
+
+/** Pagination/filter for delivery lists (ordered by receivedAt DESC, id ASC). */
+export interface DeliveryListFilter {
+  webhookId?: string;
+  status?: DeliveryStatus;
+  limit?: number;
+  offset?: number;
+}
+
+/** Retention sweep filter for deliveries (K10): delete terminal rows older than this without a derived slot. */
+export interface PruneDeliveriesFilter {
+  olderThan: Date;
+}
+
+/** Pagination for trigger-token lists (ordered by id ASC). */
+export interface TriggerTokenListFilter {
+  limit?: number;
+  offset?: number;
+}
+
+/** CAS transition request for a delivery (K22). */
+export interface DeliveryCas {
+  expect: DeliveryStatus;
+  patch: Partial<DeliveryRecord>;
 }
 
 /** Pagination/filter for schedule lists (ordered by id ASC). */
@@ -180,4 +224,42 @@ export interface Storage {
    * Non-terminal runs are the watchdog's job, not the sweeper's. Returns count.
    */
   pruneRuns(filter: PruneRunsFilter): Promise<number>;
+
+  // --- incoming webhooks (K1, K16) ---
+  /** Upsert by id. Rejects when another webhook already holds the same non-null dedupKey. */
+  createWebhook(webhook: WebhookRecord): Promise<void>;
+  getWebhook(id: string): Promise<WebhookRecord | null>;
+  /** Partial update; id is never patchable. Idempotent no-op for an unknown id. */
+  updateWebhook(id: string, patch: Partial<WebhookRecord>): Promise<void>;
+  deleteWebhook(id: string): Promise<void>;
+  /** Ordered by id ASC; paginated (default limit 100, capped at 1000). */
+  listWebhooks(filter?: WebhookListFilter): Promise<WebhookRecord[]>;
+
+  // --- webhook deliveries (K5, K16, K22) ---
+  /** Create-if-absent by UNIQUE (webhookId, deliveryId): an existing row is untouched → {created:false}. */
+  recordDelivery(delivery: DeliveryRecord): Promise<{ created: boolean }>;
+  getDeliveryByKey(webhookId: string, deliveryId: string): Promise<DeliveryRecord | null>;
+  getDelivery(id: string): Promise<DeliveryRecord | null>;
+  /** Ordered by receivedAt DESC, id ASC; filters by webhookId/status, paginated. */
+  listDeliveries(filter?: DeliveryListFilter): Promise<DeliveryRecord[]>;
+  /** CAS transition: patch applies only when the current status equals `expect`. false = no match. */
+  updateDelivery(id: string, cas: DeliveryCas): Promise<boolean>;
+  /** Delete terminal deliveries received before olderThan that have no derived slot (K10). Returns count. */
+  pruneDeliveries(filter: PruneDeliveriesFilter): Promise<number>;
+
+  // --- derived webhook slots (K6, K10, K16) ---
+  /** create-if-absent by id: an existing slot is untouched (lockedAt/nextRunAt survive) → {created:false}. */
+  createDerivedSlot(schedule: ScheduleRecord): Promise<{ created: boolean }>;
+  /** Delete unlocked derived (`wh:`) slots that are orphans or whose delivery is terminal (K10). Returns count. */
+  pruneDerivedSlots(): Promise<number>;
+
+  // --- trigger tokens (K12, K16) ---
+  createTriggerToken(token: TriggerToken): Promise<void>;
+  getTriggerTokenByHash(tokenHash: string): Promise<TriggerToken | null>;
+  /** Ordered by id ASC; paginated (default limit 100, capped at 1000). */
+  listTriggerTokens(filter?: TriggerTokenListFilter): Promise<TriggerToken[]>;
+  /** Set revokedAt (default now); idempotent no-op for an unknown id. */
+  revokeTriggerToken(id: string, revokedAt?: Date): Promise<void>;
+  /** Best-effort atomic lastUsedAt touch; no-op for an unknown id. */
+  touchTriggerToken(id: string, at: Date): Promise<void>;
 }

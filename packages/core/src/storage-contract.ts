@@ -1,6 +1,15 @@
 import type { beforeEach, describe, expect, it } from 'vitest';
 import type { CompleteResult, Storage } from './storage.js';
-import type { ArtifactRef, RunRecord, ScheduleRecord, TaskRecord } from './types.js';
+import type {
+  ArtifactRef,
+  DeliveryReasonCode,
+  DeliveryRecord,
+  RunRecord,
+  ScheduleRecord,
+  TaskRecord,
+  TriggerToken,
+  WebhookRecord,
+} from './types.js';
 
 /**
  * The vitest surface the contract suite needs. Injected by the caller (their
@@ -82,6 +91,92 @@ const completed: CompleteResult = {
   lastRunAt: new Date('2026-08-16T09:05:00Z'),
   failed: false,
 };
+
+/** Contract default: a runtime webhook (unguessable id, no dedupKey). */
+export function makeWebhook(overrides: Partial<WebhookRecord> = {}): WebhookRecord {
+  return {
+    id: 'wh-1',
+    taskName: 'task-a',
+    provider: 'generic',
+    providerConfig: {},
+    secret: 'secret-current',
+    previousSecret: null,
+    previousSecretExpiresAt: null,
+    filter: null,
+    template: null,
+    priority: 0,
+    retry: null,
+    dedupKey: null,
+    paused: false,
+    disabled: false,
+    disabledBy: null,
+    fileManaged: false,
+    createdAt: new Date('2026-08-16T09:00:00Z'),
+    updatedAt: new Date('2026-08-16T09:00:00Z'),
+    ...overrides,
+  };
+}
+
+/** Contract default: an accepted \`scheduled\` delivery with a derived-slot id. */
+export function makeDelivery(overrides: Partial<DeliveryRecord> = {}): DeliveryRecord {
+  return {
+    id: 'del-1',
+    webhookId: 'wh-1',
+    deliveryId: 'delivery-1',
+    receivedAt: new Date('2026-08-16T09:00:00Z'),
+    status: 'scheduled',
+    reason: null,
+    reasonCode: null,
+    payloadDigest: 'sha256:abc',
+    payloadSize: 12,
+    payload: '{"hello":1}',
+    scheduleId: null,
+    data: null,
+    ...overrides,
+  };
+}
+
+export function makeTriggerToken(overrides: Partial<TriggerToken> = {}): TriggerToken {
+  return {
+    id: 'tok-1',
+    taskName: 'task-a',
+    label: 'ci',
+    tokenHash: 'a'.repeat(64),
+    createdAt: new Date('2026-08-16T09:00:00Z'),
+    expiresAt: null,
+    revokedAt: null,
+    lastUsedAt: null,
+    ...overrides,
+  };
+}
+
+/** Contract default: a full K6 derived slot (id = wh:<webhookId>:<deliveryId>). */
+export function makeDerivedSlot(overrides: Partial<ScheduleRecord> = {}): ScheduleRecord {
+  const at = new Date('2026-08-16T09:00:00Z');
+  return {
+    id: 'wh:wh-1:delivery-1',
+    taskName: 'task-a',
+    schedule: { kind: 'once', at },
+    tz: 'UTC',
+    data: { idSeller: 2 },
+    externalId: null,
+    dedupKey: null,
+    nextRunAt: at,
+    lastRunAt: null,
+    lockedAt: null,
+    failCount: 0,
+    priority: 0,
+    retry: null,
+    onOverlap: null,
+    retryCount: 0,
+    lastRunId: null,
+    paused: false,
+    disabled: false,
+    disabledBy: null,
+    fileManaged: false,
+    ...overrides,
+  };
+}
 
 /**
  * Shared contract for every Storage adapter. New adapters (MariaDB, Postgres,
@@ -718,6 +813,370 @@ export function storageContractTests(api: ContractTestApi, name: string, make: (
         await s.createRun({ ...baseRun, id: 'temp-fresh', temporary: true, status: 'succeeded', finishedAt: fresh });
         expect(await s.pruneRuns({ olderThan, temporary: true })).toBe(0);
         expect((await s.listRuns()).map((r) => r.id)).toEqual(['temp-fresh']);
+      });
+
+      it('listRuns filters by scheduleId (delivery run projection, K21)', async () => {
+        const t = (h: number) => new Date(`2026-08-16T${String(h).padStart(2, '0')}:00:00Z`);
+        await s.createRun({ ...baseRun, id: 'a1', scheduleId: 'wh:wh-1:delivery-1', startedAt: t(9) });
+        await s.createRun({ ...baseRun, id: 'a2', scheduleId: 'wh:wh-1:delivery-1', startedAt: t(10) });
+        await s.createRun({ ...baseRun, id: 'other', scheduleId: 'sched-7', startedAt: t(11) });
+        await s.createRun({ ...baseRun, id: 'manual', scheduleId: null, startedAt: t(12) });
+        expect((await s.listRuns({ scheduleId: 'wh:wh-1:delivery-1' })).map((r) => r.id)).toEqual(['a2', 'a1']);
+        expect((await s.listRuns({ scheduleId: 'wh:none:x' })).length).toBe(0);
+        const combined = await s.listRuns({ scheduleId: 'wh:wh-1:delivery-1', status: 'running' });
+        expect(combined.map((r) => r.id)).toEqual(['a2', 'a1']);
+      });
+    });
+
+    describe('webhooks CRUD (K1, K16)', () => {
+      it('round-trips every field through createWebhook → getWebhook', async () => {
+        const wh = makeWebhook({
+          id: 'wh-1',
+          provider: 'stripe',
+          providerConfig: { toleranceSeconds: 120 },
+          secret: 's2',
+          previousSecret: 's1',
+          previousSecretExpiresAt: new Date('2026-08-17T09:00:00Z'),
+          filter: { conditions: [{ source: 'body', path: '$.action', operator: 'equals', value: 'opened' }] },
+          template: { orderId: '$.object.id' },
+          priority: 5,
+          retry: { maxAttempts: 3, backoffMs: 60_000 },
+          dedupKey: 'stripe-opened',
+          paused: true,
+          disabled: true,
+          disabledBy: 'operator',
+          fileManaged: true,
+          updatedAt: new Date('2026-08-16T10:00:00Z'),
+        });
+        await s.createWebhook(wh);
+        expect(await s.getWebhook('wh-1')).toEqual(wh);
+      });
+
+      it('returns null for a missing webhook', async () => {
+        expect(await s.getWebhook('nope')).toBeNull();
+      });
+
+      it('createWebhook upserts by id (no duplicate)', async () => {
+        await s.createWebhook(makeWebhook());
+        await s.createWebhook(makeWebhook({ priority: 9, paused: true }));
+        const all = await s.listWebhooks();
+        expect(all).toHaveLength(1);
+        expect(all[0]!.priority).toBe(9);
+        expect(all[0]!.paused).toBe(true);
+      });
+
+      it('two runtime webhooks with dedupKey null both insert (SQL UNIQUE allows multiple NULLs)', async () => {
+        await s.createWebhook(makeWebhook({ id: 'wh-a', dedupKey: null }));
+        await s.createWebhook(makeWebhook({ id: 'wh-b', dedupKey: null }));
+        expect((await s.listWebhooks()).map((w) => w.id)).toEqual(['wh-a', 'wh-b']);
+      });
+
+      it('rejects a duplicate non-null dedupKey on another webhook', async () => {
+        await s.createWebhook(makeWebhook({ id: 'wh-a', dedupKey: 'shared' }));
+        await expect(s.createWebhook(makeWebhook({ id: 'wh-b', dedupKey: 'shared' }))).rejects.toThrow();
+        expect((await s.listWebhooks()).map((w) => w.id)).toEqual(['wh-a']);
+      });
+
+      it('updateWebhook patches only the given fields; id is not patchable; unknown id is a no-op', async () => {
+        await s.createWebhook(makeWebhook({ paused: false }));
+        await s.updateWebhook('wh-1', { paused: true, priority: 3, updatedAt: new Date('2026-08-16T11:00:00Z') });
+        const mid = (await s.getWebhook('wh-1'))!;
+        expect(mid.paused).toBe(true);
+        expect(mid.priority).toBe(3);
+        expect(mid.updatedAt).toEqual(new Date('2026-08-16T11:00:00Z'));
+        expect(mid.secret).toBe('secret-current');
+        expect(mid.taskName).toBe('task-a');
+        await expect(s.updateWebhook('nope', { paused: true })).resolves.toBeUndefined();
+      });
+
+      it('deleteWebhook removes the webhook; unknown id is a no-op', async () => {
+        await s.createWebhook(makeWebhook());
+        await s.deleteWebhook('wh-1');
+        expect(await s.getWebhook('wh-1')).toBeNull();
+        await expect(s.deleteWebhook('nope')).resolves.toBeUndefined();
+      });
+
+      it('listWebhooks orders by id ASC and paginates', async () => {
+        await s.createWebhook(makeWebhook({ id: 'wh-c' }));
+        await s.createWebhook(makeWebhook({ id: 'wh-a' }));
+        await s.createWebhook(makeWebhook({ id: 'wh-b' }));
+        expect((await s.listWebhooks()).map((w) => w.id)).toEqual(['wh-a', 'wh-b', 'wh-c']);
+        expect((await s.listWebhooks({ limit: 1, offset: 1 })).map((w) => w.id)).toEqual(['wh-b']);
+      });
+    });
+
+    describe('webhook deliveries (K5, K16, K22)', () => {
+      it('recordDelivery is create-if-absent by (webhookId, deliveryId): second call does not overwrite', async () => {
+        const first = await s.recordDelivery(makeDelivery({ data: { v: 1 } }));
+        expect(first).toEqual({ created: true });
+        const second = await s.recordDelivery(
+          makeDelivery({ id: 'del-2', status: 'failed', reason: 'second', data: { v: 2 } }),
+        );
+        expect(second).toEqual({ created: false });
+        const all = await s.listDeliveries();
+        expect(all).toHaveLength(1);
+        expect(all[0]!.id).toBe('del-1');
+        expect(all[0]!.status).toBe('scheduled');
+        expect(all[0]!.data).toEqual({ v: 1 });
+        expect(await s.getDeliveryByKey('wh-1', 'delivery-1')).toEqual(all[0]);
+      });
+
+      it('round-trips every delivery field incl. reasonCode union (getDelivery / getDeliveryByKey)', async () => {
+        const del = makeDelivery({
+          status: 'rejected',
+          reason: 'schema mismatch',
+          reasonCode: 'bad-schema',
+          scheduleId: 'wh:wh-1:delivery-1',
+          data: { idSeller: 2, nested: [1, 2] },
+          payload: 'raw-body',
+          payloadDigest: 'digest',
+          payloadSize: 8,
+        });
+        await s.recordDelivery(del);
+        expect(await s.getDelivery('del-1')).toEqual(del);
+        expect(await s.getDeliveryByKey('wh-1', 'delivery-1')).toEqual(del);
+        expect(await s.getDelivery('missing')).toBeNull();
+        expect(await s.getDeliveryByKey('wh-1', 'missing')).toBeNull();
+      });
+
+      it('reasonCode is a closed union (type-level, K5)', () => {
+        const ok: DeliveryReasonCode[] = [
+          'bad-schema',
+          'task-missing',
+          'task-disabled',
+          'webhook-disabled',
+          'slot-deleted',
+          'storage-error',
+        ];
+        // @ts-expect-error not part of the union
+        const bad: DeliveryReasonCode = 'nope';
+        expect(ok).toHaveLength(6);
+        expect(bad).toBe('nope');
+      });
+
+      it('updateDelivery CAS: patches on matching status, false on mismatch/missing without changes', async () => {
+        await s.recordDelivery(makeDelivery({ status: 'scheduled' }));
+        await expect(
+          s.updateDelivery('del-1', { expect: 'dispatched', patch: { status: 'failed', reason: 'boom' } }),
+        ).resolves.toBe(false);
+        expect((await s.getDelivery('del-1'))!.status).toBe('scheduled');
+        await expect(
+          s.updateDelivery('del-1', { expect: 'scheduled', patch: { status: 'dispatched' } }),
+        ).resolves.toBe(true);
+        expect((await s.getDelivery('del-1'))!.status).toBe('dispatched');
+        // the old expect no longer matches — CAS is one-way
+        await expect(
+          s.updateDelivery('del-1', { expect: 'scheduled', patch: { status: 'failed' } }),
+        ).resolves.toBe(false);
+        await expect(
+          s.updateDelivery('missing', { expect: 'scheduled', patch: { status: 'failed' } }),
+        ).resolves.toBe(false);
+      });
+
+      it('updateDelivery CAS applies non-status patch fields (reason/reasonCode/data)', async () => {
+        await s.recordDelivery(makeDelivery({ status: 'scheduled', scheduleId: 'wh:wh-1:delivery-1' }));
+        await expect(
+          s.updateDelivery('del-1', {
+            expect: 'scheduled',
+            patch: { reason: 'storage down', reasonCode: 'storage-error' },
+          }),
+        ).resolves.toBe(true);
+        const row = (await s.getDelivery('del-1'))!;
+        expect(row.status).toBe('scheduled');
+        expect(row.reason).toBe('storage down');
+        expect(row.reasonCode).toBe('storage-error');
+        expect(row.scheduleId).toBe('wh:wh-1:delivery-1');
+      });
+
+      it('listDeliveries filters by webhookId/status, orders receivedAt DESC then id ASC, paginates', async () => {
+        const r = (h: number) => new Date(`2026-08-16T${String(h).padStart(2, '0')}:00:00Z`);
+        await s.recordDelivery(makeDelivery({ id: 'd1', deliveryId: 'k1', receivedAt: r(8) }));
+        await s.recordDelivery(makeDelivery({ id: 'd2', deliveryId: 'k2', receivedAt: r(9) }));
+        await s.recordDelivery(makeDelivery({ id: 'd3', deliveryId: 'k3', receivedAt: r(9) }));
+        await s.recordDelivery(
+          makeDelivery({ id: 'd4', deliveryId: 'k4', receivedAt: r(10), webhookId: 'wh-2', status: 'failed' }),
+        );
+        expect((await s.listDeliveries()).map((d) => d.id)).toEqual(['d4', 'd2', 'd3', 'd1']);
+        expect((await s.listDeliveries({ webhookId: 'wh-1' })).map((d) => d.id)).toEqual(['d2', 'd3', 'd1']);
+        expect((await s.listDeliveries({ status: 'failed' })).map((d) => d.id)).toEqual(['d4']);
+        expect((await s.listDeliveries({ webhookId: 'wh-1', limit: 1, offset: 1 })).map((d) => d.id)).toEqual([
+          'd3',
+        ]);
+      });
+
+      it('pruneDeliveries deletes only old terminal deliveries without a derived slot (K10)', async () => {
+        const olderThan = new Date('2026-08-17T00:00:00Z');
+        const old = new Date('2026-08-16T00:00:00Z');
+        const fresh = new Date('2026-08-18T00:00:00Z');
+
+        // old terminal, no slot → delete
+        for (const [id, status] of [
+          ['old-dispatched', 'dispatched'],
+          ['old-filtered', 'filtered'],
+          ['old-rejected', 'rejected'],
+          ['old-skipped', 'skipped'],
+          ['old-failed', 'failed'],
+        ] as const) {
+          await s.recordDelivery(makeDelivery({ id, deliveryId: id, receivedAt: old, status }));
+        }
+        // old scheduled → never pruned
+        await s.recordDelivery(makeDelivery({ id: 'old-scheduled', deliveryId: 'old-scheduled', receivedAt: old, status: 'scheduled' }));
+        // fresh terminal → kept
+        await s.recordDelivery(makeDelivery({ id: 'fresh', deliveryId: 'fresh', receivedAt: fresh, status: 'dispatched' }));
+        // old terminal WITH a derived slot → kept
+        await s.recordDelivery(
+          makeDelivery({
+            id: 'with-slot',
+            deliveryId: 'with-slot',
+            receivedAt: old,
+            status: 'dispatched',
+            scheduleId: 'wh:wh-1:with-slot',
+          }),
+        );
+        await s.createDerivedSlot(makeDerivedSlot({ id: 'wh:wh-1:with-slot' }));
+
+        expect(await s.pruneDeliveries({ olderThan })).toBe(5);
+        expect((await s.listDeliveries()).map((d) => d.id).sort()).toEqual([
+          'fresh',
+          'old-scheduled',
+          'with-slot',
+        ]);
+        expect((await s.listDeliveries()).some((d) => d.scheduleId === 'wh:wh-1:with-slot')).toBe(true);
+      });
+    });
+
+    describe('derived webhook slots (K6, K10, K16)', () => {
+      it('createDerivedSlot round-trips a full K6 slot', async () => {
+        const slot = makeDerivedSlot({
+          paused: true,
+          disabled: true,
+          disabledBy: 'sync',
+          priority: 4,
+          retry: { maxAttempts: 2, backoffMs: 1000 },
+          data: { idSeller: 7 },
+        });
+        expect(await s.createDerivedSlot(slot)).toEqual({ created: true });
+        expect(await s.getSchedule(slot.id)).toEqual(slot);
+      });
+
+      it('createDerivedSlot is create-if-absent: repeat returns {created:false} and keeps lockedAt/nextRunAt', async () => {
+        const lockedAt = new Date('2026-08-16T09:00:05Z');
+        const nextRunAt = new Date('2026-08-16T09:00:00Z');
+        await s.createDerivedSlot(makeDerivedSlot({ lockedAt, nextRunAt }));
+        const again = await s.createDerivedSlot(
+          makeDerivedSlot({ lockedAt: null, nextRunAt: new Date('2030-01-01T00:00:00Z'), data: { overwritten: true } }),
+        );
+        expect(again).toEqual({ created: false });
+        const stored = (await s.getSchedule('wh:wh-1:delivery-1'))!;
+        expect(stored.lockedAt).toEqual(lockedAt);
+        expect(stored.nextRunAt).toEqual(nextRunAt);
+        expect(stored.data).toEqual({ idSeller: 2 });
+      });
+
+      it('createDerivedSlot never overwrites a slot already created by createSchedule (create-if-absent by id)', async () => {
+        await s.createSchedule(makeSchedule({ id: 'wh:wh-1:delivery-1', data: { from: 'createSchedule' } }));
+        expect(await s.createDerivedSlot(makeDerivedSlot())).toEqual({ created: false });
+        expect((await s.getSchedule('wh:wh-1:delivery-1'))!.data).toEqual({ from: 'createSchedule' });
+      });
+
+      it('inserts a derived slot with the max 168-char id (wh:<uuid36>:<deliveryId128>, K16/§22)', async () => {
+        const webhookId = '11111111-2222-3333-4444-555555555555';
+        const deliveryId = 'd'.repeat(128);
+        const id = `wh:${webhookId}:${deliveryId}`;
+        expect(id).toHaveLength(168);
+        const slot = makeDerivedSlot({ id });
+        expect(await s.createDerivedSlot(slot)).toEqual({ created: true });
+        expect(await s.getSchedule(id)).toEqual(slot);
+      });
+
+      it('pruneDerivedSlots deletes unlocked orphan/terminal slots, keeps live or locked; normal schedules untouched', async () => {
+        const webhookId = 'wh-1';
+        await s.createWebhook(makeWebhook({ id: webhookId }));
+        const terminal = new Date('2026-08-16T09:10:00Z');
+
+        // orphan: no delivery row → delete
+        await s.createDerivedSlot(makeDerivedSlot({ id: 'wh:wh-1:orphan' }));
+        // orphan: webhook missing (but delivery exists) → delete
+        await s.recordDelivery(
+          makeDelivery({ id: 'd-nowh', deliveryId: 'nowh', webhookId: 'wh-gone', status: 'scheduled', scheduleId: 'wh:wh-gone:nowh' }),
+        );
+        await s.createDerivedSlot(makeDerivedSlot({ id: 'wh:wh-gone:nowh' }));
+        // live: webhook + scheduled delivery → keep
+        await s.recordDelivery(
+          makeDelivery({ id: 'd-live', deliveryId: 'live', webhookId, status: 'scheduled', scheduleId: 'wh:wh-1:live' }),
+        );
+        await s.createDerivedSlot(makeDerivedSlot({ id: 'wh:wh-1:live' }));
+        // terminal delivery, unlocked → delete
+        await s.recordDelivery(
+          makeDelivery({ id: 'd-done', deliveryId: 'done', webhookId, status: 'dispatched', scheduleId: 'wh:wh-1:done' }),
+        );
+        await s.createDerivedSlot(makeDerivedSlot({ id: 'wh:wh-1:done' }));
+        // terminal delivery, LOCKED → keep (a run is in flight)
+        await s.recordDelivery(
+          makeDelivery({ id: 'd-locked', deliveryId: 'locked', webhookId, status: 'dispatched', scheduleId: 'wh:wh-1:locked' }),
+        );
+        await s.createDerivedSlot(makeDerivedSlot({ id: 'wh:wh-1:locked', lockedAt: terminal }));
+        // orphan but LOCKED → keep
+        await s.createDerivedSlot(makeDerivedSlot({ id: 'wh:wh-1:orphan-locked', lockedAt: terminal }));
+        // non-derived schedule (no wh: prefix) → never touched
+        await s.createSchedule(makeSchedule({ id: 'regular-sched' }));
+
+        expect(await s.pruneDerivedSlots()).toBe(3);
+        const remaining = (await s.listSchedules()).map((x) => x.id).sort();
+        expect(remaining).toEqual([
+          'regular-sched',
+          'wh:wh-1:live',
+          'wh:wh-1:locked',
+          'wh:wh-1:orphan-locked',
+        ]);
+      });
+    });
+
+    describe('trigger tokens (K12, K16)', () => {
+      it('createTriggerToken → getTriggerTokenByHash round-trip', async () => {
+        const tok = makeTriggerToken({
+          id: 'tok-1',
+          label: 'ci',
+          expiresAt: new Date('2027-01-01T00:00:00Z'),
+        });
+        await s.createTriggerToken(tok);
+        expect(await s.getTriggerTokenByHash(tok.tokenHash)).toEqual(tok);
+        expect(await s.getTriggerTokenByHash('b'.repeat(64))).toBeNull();
+      });
+
+      it('rejects a duplicate tokenHash (UNIQUE)', async () => {
+        await s.createTriggerToken(makeTriggerToken({ id: 'tok-1', tokenHash: 'c'.repeat(64) }));
+        await expect(s.createTriggerToken(makeTriggerToken({ id: 'tok-2', tokenHash: 'c'.repeat(64) }))).rejects.toThrow();
+        expect((await s.listTriggerTokens()).map((t) => t.id)).toEqual(['tok-1']);
+      });
+
+      it('listTriggerTokens orders by id ASC and paginates', async () => {
+        await s.createTriggerToken(makeTriggerToken({ id: 'tok-c', tokenHash: 'c'.repeat(64) }));
+        await s.createTriggerToken(makeTriggerToken({ id: 'tok-a', tokenHash: 'a'.repeat(64) }));
+        await s.createTriggerToken(makeTriggerToken({ id: 'tok-b', tokenHash: 'b'.repeat(64) }));
+        expect((await s.listTriggerTokens()).map((t) => t.id)).toEqual(['tok-a', 'tok-b', 'tok-c']);
+        expect((await s.listTriggerTokens({ limit: 1, offset: 2 })).map((t) => t.id)).toEqual(['tok-c']);
+      });
+
+      it('revokeTriggerToken sets revokedAt; unknown id is a no-op', async () => {
+        await s.createTriggerToken(makeTriggerToken());
+        const at = new Date('2026-08-16T12:00:00Z');
+        await s.revokeTriggerToken('tok-1', at);
+        const row = (await s.getTriggerTokenByHash('a'.repeat(64)))!;
+        expect(row.revokedAt).toEqual(at);
+        expect(row.lastUsedAt).toBeNull();
+        await expect(s.revokeTriggerToken('nope', at)).resolves.toBeUndefined();
+      });
+
+      it('touchTriggerToken updates lastUsedAt only; unknown id is a no-op', async () => {
+        await s.createTriggerToken(makeTriggerToken());
+        const at = new Date('2026-08-16T12:30:00Z');
+        await s.touchTriggerToken('tok-1', at);
+        const row = (await s.getTriggerTokenByHash('a'.repeat(64)))!;
+        expect(row.lastUsedAt).toEqual(at);
+        expect(row.revokedAt).toBeNull();
+        expect(row.label).toBe('ci');
+        await expect(s.touchTriggerToken('nope', at)).resolves.toBeUndefined();
       });
     });
   });

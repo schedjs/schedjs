@@ -1473,6 +1473,44 @@ there.
       
     </td>
   </tr>
+  
+  <tr>
+    <td>
+      Incoming webhooks (HMAC verifiers, filter/template mapping)
+    </td>
+    
+    <td>
+      ✓
+    </td>
+    
+    <td>
+      
+    </td>
+    
+    <td>
+      
+    </td>
+    
+    <td>
+      
+    </td>
+    
+    <td>
+      
+    </td>
+    
+    <td>
+      
+    </td>
+    
+    <td>
+      
+    </td>
+    
+    <td>
+      
+    </td>
+  </tr>
 </tbody>
 </table>
 

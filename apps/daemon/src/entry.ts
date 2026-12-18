@@ -29,6 +29,9 @@ export interface CliOptions {
   /** Admin control plane port; null → disabled. */
   adminPort: number | null;
   adminHost: string;
+  /** Incoming-webhook ingress port; null → disabled (K2, task:5561). */
+  ingressPort: number | null;
+  ingressHost: string;
 }
 
 const DEFAULTS: CliOptions = {
@@ -45,6 +48,8 @@ const DEFAULTS: CliOptions = {
   watchdogIntervalMs: 60_000,
   adminPort: null,
   adminHost: '127.0.0.1',
+  ingressPort: null,
+  ingressHost: '127.0.0.1',
 };
 
 function positiveNumber(raw: string, flag: string, scale: number): number {
@@ -75,7 +80,7 @@ export function helpText(): string {
     'Usage: schedd [--tasks tasks.json] [--db sched.db] [--lock-ttl SECONDS]',
     '        [--lock-heartbeat SECONDS] [--retention-ttl SECONDS] [--temporary-retention-ttl SECONDS]',
     '        [--poll-timeout SECONDS] [--tick-interval MS] [--watchdog-interval MS]',
-    '        [--admin-port PORT] [--admin-host HOST] [--storage SPECIFIER]',
+    '        [--admin-port PORT] [--admin-host HOST] [--ingress-port PORT] [--ingress-host HOST] [--storage SPECIFIER]',
     '',
     '  --tasks                     tasks.json path (default: tasks.json)',
     '  --db                        SQLite database path, only with --storage sqlite (default: sched.db)',
@@ -93,6 +98,8 @@ export function helpText(): string {
     '  --watchdog-interval         watchdog cadence, ms (default: 60000)',
     '  --admin-port PORT           serve the admin api (/api/*) on PORT (SCHED_ADMIN_KEY for auth)',
     '  --admin-host HOST           bind host for the admin server (default: 127.0.0.1)',
+    '  --ingress-port PORT         serve incoming webhooks (POST /hooks/:id, GET /health) on PORT; default: off',
+    '  --ingress-host HOST         bind host for the ingress server (default: 127.0.0.1)',
     '  (operator CLI ships separately: npx @schedjs/cli — sched status)',
     '  (admin UI ships separately: npx @schedjs/ui — sched-ui serve --proxy http://127.0.0.1:PORT)',
   ].join('\n');
@@ -115,6 +122,8 @@ export function parseCliArgs(argv: string[]): CliOptions {
       'watchdog-interval': { type: 'string' },
       'admin-port': { type: 'string' },
       'admin-host': { type: 'string' },
+      'ingress-port': { type: 'string' },
+      'ingress-host': { type: 'string' },
       storage: { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
@@ -134,6 +143,7 @@ export function parseCliArgs(argv: string[]): CliOptions {
     throw new Error(`--storage ${storage}: --db is only valid with the sqlite storage (got --db ${explicitDb})`);
   }
   const adminPort = str(values['admin-port']);
+  const ingressPort = str(values['ingress-port']);
   const lockTtlMs = str(values['lock-ttl'])
     ? positiveNumber(str(values['lock-ttl'])!, 'lock-ttl', 1000)
     : DEFAULTS.lockTtlMs;
@@ -179,6 +189,8 @@ export function parseCliArgs(argv: string[]): CliOptions {
       : DEFAULTS.watchdogIntervalMs,
     adminPort: adminPort !== undefined ? positiveNumber(adminPort, 'admin-port', 1) : DEFAULTS.adminPort,
     adminHost: str(values['admin-host']) ?? DEFAULTS.adminHost,
+    ingressPort: ingressPort !== undefined ? positiveNumber(ingressPort, 'ingress-port', 1) : DEFAULTS.ingressPort,
+    ingressHost: str(values['ingress-host']) ?? DEFAULTS.ingressHost,
   };
 }
 
@@ -332,6 +344,9 @@ async function main(): Promise<void> {
           },
         }
       : {}),
+    ...(opts.ingressPort !== null
+      ? { ingress: { port: opts.ingressPort, host: opts.ingressHost } }
+      : {}),
   });
 
   const shutdown = () => {
@@ -354,8 +369,10 @@ async function main(): Promise<void> {
   const storageBanner = loaded ? loaded.banner : `storage=sqlite db=${opts.db}`;
   // A silent freeze would read as a hang — the startup line must say it.
   const pausedNote = daemon.engine.isPaused() ? ', queue=paused (start-paused)' : '';
+  const ingressNote =
+    opts.ingressPort !== null ? `, ingress=http://${opts.ingressHost}:${opts.ingressPort}` : '';
   process.stdout.write(
-    `schedd: daemon started (tasks=${opts.tasks}, ${storageBanner}, lockTtl=${opts.lockTtlMs}ms, lockHeartbeat=${lockHeartbeatMs}ms${adminNote}${pausedNote})\n`,
+    `schedd: daemon started (tasks=${opts.tasks}, ${storageBanner}, lockTtl=${opts.lockTtlMs}ms, lockHeartbeat=${lockHeartbeatMs}ms${adminNote}${ingressNote}${pausedNote})\n`,
   );
 }
 

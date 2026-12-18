@@ -33,6 +33,9 @@ export function runMysqlContractSuite(name: string, url: string): void {
     }, 120_000);
 
     beforeEach(async () => {
+      await pool.query('DELETE FROM deliveries');
+      await pool.query('DELETE FROM webhooks');
+      await pool.query('DELETE FROM trigger_tokens');
       await pool.query('DELETE FROM task_runs');
       await pool.query('DELETE FROM scheduled_tasks');
       await pool.query('DELETE FROM schedules');
@@ -43,6 +46,9 @@ export function runMysqlContractSuite(name: string, url: string): void {
 
     describe('migrations', () => {
       it('first open creates both tables, indexes and the version row', async () => {
+        await pool.query('DROP TABLE IF EXISTS deliveries');
+        await pool.query('DROP TABLE IF EXISTS webhooks');
+        await pool.query('DROP TABLE IF EXISTS trigger_tokens');
         await pool.query('DROP TABLE IF EXISTS task_runs');
         await pool.query('DROP TABLE IF EXISTS scheduled_tasks');
         await pool.query('DROP TABLE IF EXISTS schedules');
@@ -53,7 +59,15 @@ export function runMysqlContractSuite(name: string, url: string): void {
           `SELECT TABLE_NAME AS name FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = DATABASE()`,
         );
         const names = (tables as Array<{ name: string }>).map((t) => t.name).sort();
-        expect(names).toEqual(['sched_schema_version', 'scheduled_tasks', 'schedules', 'task_runs']);
+        expect(names).toEqual([
+          'deliveries',
+          'sched_schema_version',
+          'scheduled_tasks',
+          'schedules',
+          'task_runs',
+          'trigger_tokens',
+          'webhooks',
+        ]);
 
         const [idx] = await pool.query(
           `SELECT INDEX_NAME AS name FROM INFORMATION_SCHEMA.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'scheduled_tasks'`,
@@ -79,6 +93,36 @@ export function runMysqlContractSuite(name: string, url: string): void {
         // bump/rewrite the version row", and the next migration must not break it.
         const versionOf = (r: unknown) => Number((r as Array<{ version: number }>)[0]!.version);
         expect(versionOf(rows)).toBe(versionOf(beforeRows));
+      });
+
+      it('v11 widens task_runs.schedule_id to VARCHAR(255), adds idx_runs_schedule and the webhook indexes', async () => {
+        const [cols] = await pool.query(
+          `SELECT CHARACTER_MAXIMUM_LENGTH AS len FROM INFORMATION_SCHEMA.COLUMNS
+           WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'task_runs' AND COLUMN_NAME = 'schedule_id'`,
+        );
+        expect(Number((cols as Array<{ len: string | number }>)[0]!.len)).toBe(255);
+        const [idx] = await pool.query(
+          `SELECT TABLE_NAME AS tbl, INDEX_NAME AS name FROM INFORMATION_SCHEMA.STATISTICS WHERE TABLE_SCHEMA = DATABASE()`,
+        );
+        const keys = (idx as Array<{ tbl: string; name: string }>).map((i) => `${i.tbl}.${i.name}`);
+        expect(keys).toEqual(
+          expect.arrayContaining([
+            'task_runs.idx_runs_schedule',
+            'webhooks.idx_webhooks_task_name',
+            'deliveries.idx_deliveries_webhook_received',
+            'deliveries.idx_deliveries_schedule',
+          ]),
+        );
+        // a derived slot with the max 168-char id inserts (wh:<uuid36>:<deliveryId128>)
+        const webhookId = '11111111-2222-3333-4444-555555555555';
+        const id = `wh:${webhookId}:${'d'.repeat(128)}`;
+        expect(id).toHaveLength(168);
+        await pool.query(
+          `INSERT INTO schedules (id, task_name, schedule_json, tz, created_at, updated_at) VALUES (?, 'task-a', ?, 'UTC', 1, 1)`,
+          [id, JSON.stringify({ kind: 'once', at: new Date() })],
+        );
+        const [rows] = await pool.query(`SELECT id FROM schedules WHERE id = ?`, [id]);
+        expect((rows as Array<{ id: string }>)[0]!.id).toBe(id);
       });
 
       it('v3 -> v5 upgrade synthesizes legacy task schedules (F2)', { timeout: 30_000 }, async () => {

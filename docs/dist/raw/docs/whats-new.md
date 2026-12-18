@@ -4,6 +4,27 @@ Version history for sched, newest first. Versioning is **per-package** (monorepo
 so each wave lists the version matrix it shipped. The full, commit-level history
 lives in the repository [`CHANGELOG.md`](https://github.com/schedjs/schedjs/blob/main/CHANGELOG.md).
 
+## 0.61.0 — inbound webhooks (2026-12-18) (core 0.61.0 / storage-mongo 0.7.0 / storage-mysql 0.7.0 / storage-postgres 0.7.0 / admin-api 0.7.0 / mcp 0.7.0 / ui 0.5.0 / daemon 0.15.0)
+
+External events now drive tasks: a verified ingress listener turns a provider
+webhook into a one-shot `wh:` run, with a delivery journal to see what happened.
+
+- **Ingress listener** — `--ingress-port` / `--ingress-host` (off by default)
+serves only `POST /hooks/:id` + `GET /health`; per-IP rate limit, 1 MB body
+cap. Signatures: generic, GitHub, Stripe (timestamp tolerance), Telegram.
+- **Delivery journal** — duplicate → 200, filter miss → 202, schema mismatch →
+422, accepted → 202 + scheduled derived slot. Deliveries are kept 7 days by
+default (`deliveryRetentionMs`).
+- **tasks.json webhooks** — provider, required unique `dedupKey` (id is
+derived), `${ENV}` secrets resolved on the file path only; `syncTasks`
+reconciles and mirrors pause/resume/disable/delete to pending deliveries.
+- **Mapping** — `applyTemplate` over the event body, `matchesFilter`
+(`equals|in|exists|prefix`) over body or headers, validators.
+- **Trigger tokens** — scoped to `POST /tasks/:name/run` of one task; webhook
+secrets are write-only and rotate without downtime (24 h overlap window).
+- **Surfaces** — admin API `/webhooks`, `/tokens`, `/deliveries`; MCP tools;
+dashboard pages; OpenAPI 30 paths.
+
 ## 0.60.0 — no silent dead task (2026-12-11) (core 0.60.0 / storage-mongo 0.6.5 / storage-mysql 0.6.4 / storage-postgres 0.6.4 / admin-api 0.6.2 / mcp 0.6.5 / daemon 0.14.2)
 
 Three silent stalls on one prod tenant (7 days, Ozon postings never written) had

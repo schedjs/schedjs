@@ -242,6 +242,137 @@ export const TOOL_DEFS: McpToolDef[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'list_webhooks',
+    description: 'List incoming webhooks (secrets are never returned: hasSecret + previousSecretExpiresAt only).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'integer', minimum: 1 },
+        offset: { type: 'integer', minimum: 0 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'get_webhook',
+    description: 'Get one incoming webhook by id (secret values are write-only).',
+    inputSchema: {
+      type: 'object',
+      properties: { webhookId: { type: 'string', description: 'Webhook id' } },
+      required: ['webhookId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'create_webhook',
+    description:
+      'Create a runtime incoming webhook (mutation). provider: generic|github|stripe|telegram; secret is write-only. ' +
+      'template/filter are validated (see mapping grammar); dedupKey must be unique when set.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        taskName: { type: 'string', description: 'Task to trigger' },
+        provider: { type: 'string', enum: ['generic', 'github', 'stripe', 'telegram'] },
+        secret: { type: 'string', description: 'HMAC/shared secret (write-only)' },
+        providerConfig: { type: 'object', description: '{ toleranceSeconds? }' },
+        filter: { description: 'Filter conditions array (AND)' },
+        template: { description: 'Template: paths $.a.b + literals' },
+        previousSecret: { type: 'string' },
+        priority: { type: 'integer', minimum: 0 },
+        retry: { type: 'object' },
+        dedupKey: { type: 'string' },
+      },
+      required: ['taskName', 'provider', 'secret'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'update_webhook',
+    description: 'Edit a webhook in place (mutation, partial merge); only fields present change.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        webhookId: { type: 'string', description: 'Webhook id' },
+        taskName: { type: 'string' },
+        provider: { type: 'string', enum: ['generic', 'github', 'stripe', 'telegram'] },
+        secret: { type: 'string' },
+        providerConfig: { type: 'object' },
+        filter: { description: 'Filter conditions array or null' },
+        template: { description: 'Template or null' },
+        previousSecret: { type: ['string', 'null'] },
+        previousSecretExpiresAt: { type: ['string', 'null'] },
+        priority: { type: 'integer', minimum: 0 },
+        retry: { type: ['object', 'null'] },
+        dedupKey: { type: ['string', 'null'] },
+      },
+      required: ['webhookId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'delete_webhook',
+    description: 'Delete a webhook (mutation) — its pending slots are retired as slot-deleted.',
+    inputSchema: {
+      type: 'object',
+      properties: { webhookId: { type: 'string', description: 'Webhook id' } },
+      required: ['webhookId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'list_tokens',
+    description: 'List trigger tokens (metadata only — never the plaintext or hash).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'integer', minimum: 1 },
+        offset: { type: 'integer', minimum: 0 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'create_token',
+    description: 'Create a trigger token for one task (mutation) — plaintext is returned exactly once.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        taskName: { type: 'string', description: 'Task the token may trigger' },
+        label: { type: 'string', description: 'Human label' },
+        expiresAt: { type: ['string', 'null'], description: 'ISO-8601 expiry or null' },
+      },
+      required: ['taskName', 'label'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'revoke_token',
+    description: 'Revoke a trigger token (mutation) — takes effect immediately.',
+    inputSchema: {
+      type: 'object',
+      properties: { tokenId: { type: 'string', description: 'Token id' } },
+      required: ['tokenId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'list_deliveries',
+    description: 'List webhook deliveries, newest first, with runIds projection. Filters: webhookId, status, limit, offset.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        webhookId: { type: 'string', description: 'Filter by webhook id' },
+        status: {
+          type: 'string',
+          enum: ['scheduled', 'dispatched', 'filtered', 'rejected', 'skipped', 'failed'],
+        },
+        limit: { type: 'integer', minimum: 1 },
+        offset: { type: 'integer', minimum: 0 },
+      },
+      additionalProperties: false,
+    },
+  },
 ];
 
 /** Tools that change state — disabled in --readonly mode. */
@@ -260,6 +391,11 @@ export const MUTATIONS = new Set([
   'delete_task',
   'cancel_run',
   'retry_run',
+  'create_webhook',
+  'update_webhook',
+  'delete_webhook',
+  'create_token',
+  'revoke_token',
 ]);
 
 function requireStr(args: Record<string, unknown>, key: string): string {
@@ -377,6 +513,83 @@ export async function runTool(
     case 'delete_run':
       await client.deleteRun(requireStr(args, 'runId'));
       return JSON.stringify({ ok: true });
+    case 'list_webhooks': {
+      const filter: { limit?: number; offset?: number } = {};
+      const limit = requireNum(args, 'limit', { min: 1 });
+      if (limit !== undefined) filter.limit = limit;
+      const offset = requireNum(args, 'offset');
+      if (offset !== undefined) filter.offset = offset;
+      return JSON.stringify(await client.listWebhooks(filter));
+    }
+    case 'get_webhook':
+      return JSON.stringify(await client.getWebhook(requireStr(args, 'webhookId')));
+    case 'create_webhook': {
+      const payload: Record<string, unknown> = {
+        taskName: requireStr(args, 'taskName'),
+        provider: requireStr(args, 'provider'),
+        secret: requireStr(args, 'secret'),
+      };
+      for (const key of ['providerConfig', 'filter', 'template', 'previousSecret', 'priority', 'retry', 'dedupKey']) {
+        if (args[key] !== undefined) payload[key] = args[key];
+      }
+      return JSON.stringify(await client.createWebhook(payload));
+    }
+    case 'update_webhook': {
+      const patch: Record<string, unknown> = {};
+      for (const key of [
+        'taskName',
+        'provider',
+        'secret',
+        'providerConfig',
+        'filter',
+        'template',
+        'previousSecret',
+        'previousSecretExpiresAt',
+        'priority',
+        'retry',
+        'dedupKey',
+      ]) {
+        if (args[key] !== undefined) patch[key] = args[key];
+      }
+      return JSON.stringify(await client.updateWebhook(requireStr(args, 'webhookId'), patch));
+    }
+    case 'delete_webhook':
+      await client.deleteWebhook(requireStr(args, 'webhookId'));
+      return JSON.stringify({ ok: true });
+    case 'list_tokens': {
+      const filter: { limit?: number; offset?: number } = {};
+      const limit = requireNum(args, 'limit', { min: 1 });
+      if (limit !== undefined) filter.limit = limit;
+      const offset = requireNum(args, 'offset');
+      if (offset !== undefined) filter.offset = offset;
+      return JSON.stringify(await client.listTokens(filter));
+    }
+    case 'create_token': {
+      const payload: { taskName: string; label: string; expiresAt?: string | null } = {
+        taskName: requireStr(args, 'taskName'),
+        label: requireStr(args, 'label'),
+      };
+      if (args.expiresAt !== undefined) {
+        if (args.expiresAt !== null && typeof args.expiresAt !== 'string') {
+          throw new Error(`argument 'expiresAt' must be a string or null`);
+        }
+        payload.expiresAt = args.expiresAt as string | null;
+      }
+      return JSON.stringify(await client.createToken(payload));
+    }
+    case 'revoke_token':
+      await client.revokeToken(requireStr(args, 'tokenId'));
+      return JSON.stringify({ ok: true });
+    case 'list_deliveries': {
+      const filter: { webhookId?: string; status?: string; limit?: number; offset?: number } = {};
+      if (args.webhookId !== undefined) filter.webhookId = requireStr(args, 'webhookId');
+      if (args.status !== undefined) filter.status = requireStr(args, 'status');
+      const limit = requireNum(args, 'limit', { min: 1 });
+      if (limit !== undefined) filter.limit = limit;
+      const offset = requireNum(args, 'offset');
+      if (offset !== undefined) filter.offset = offset;
+      return JSON.stringify(await client.listDeliveries(filter));
+    }
     default:
       throw new Error(`unknown tool '${name}'`);
   }

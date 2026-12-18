@@ -4,6 +4,27 @@ Version history for sched, newest first. Versioning is **per-package** (monorepo
 so each wave lists the version matrix it shipped. The full, commit-level history
 lives in the repository [`CHANGELOG.md`](https://github.com/schedjs/schedjs/blob/main/CHANGELOG.md){rel="&#x22;nofollow&#x22;"}.
 
+## 0.61.0 — inbound webhooks (2026-12-18) (core 0.61.0 / storage-mongo 0.7.0 / storage-mysql 0.7.0 / storage-postgres 0.7.0 / admin-api 0.7.0 / mcp 0.7.0 / ui 0.5.0 / daemon 0.15.0)
+
+External events now drive tasks: a verified ingress listener turns a provider
+webhook into a one-shot `wh:` run, with a delivery journal to see what happened.
+
+- **Ingress listener** — `--ingress-port` / `--ingress-host` (off by default)
+  serves only `POST /hooks/:id` + `GET /health`; per-IP rate limit, 1 MB body
+  cap. Signatures: generic, GitHub, Stripe (timestamp tolerance), Telegram.
+- **Delivery journal** — duplicate → 200, filter miss → 202, schema mismatch →
+  422, accepted → 202 + scheduled derived slot. Deliveries are kept 7 days by
+  default (`deliveryRetentionMs`).
+- **`tasks.json` webhooks []** — provider, required unique `dedupKey` (id is
+  derived), `${ENV}` secrets resolved on the file path only; `syncTasks`
+  reconciles and mirrors pause/resume/disable/delete to pending deliveries.
+- **Mapping** — `applyTemplate` over the event body, `matchesFilter`
+  (`equals|in|exists|prefix`) over body or headers, validators.
+- **Trigger tokens** — scoped to `POST /tasks/:name/run` of one task; webhook
+  secrets are write-only and rotate without downtime (24 h overlap window).
+- **Surfaces** — admin API `/webhooks`, `/tokens`, `/deliveries`; MCP tools;
+  dashboard pages; OpenAPI 30 paths.
+
 ## 0.60.0 — no silent dead task (2026-12-11) (core 0.60.0 / storage-mongo 0.6.5 / storage-mysql 0.6.4 / storage-postgres 0.6.4 / admin-api 0.6.2 / mcp 0.6.5 / daemon 0.14.2)
 
 Three silent stalls on one prod tenant (7 days, Ozon postings never written) had
@@ -364,39 +385,40 @@ Rows in the first block come from the two charts above; the second block holds t
 capabilities we could not fill from a published chart, so only sched's column is filled
 there.
 
-|                                                   | **sched** | BullMQ-Pro | BullMQ | Bull | Kue | Bee | pg-boss | Agenda |
-| ------------------------------------------------- | --------- | ---------- | ------ | ---- | --- | --- | ------- | ------ |
-| TypeScript                                        | ✓         | ✓          | ✓      |      |     |     | ✓       | ✓      |
-| Priorities                                        | ✓         | ✓          | ✓      | ✓    | ✓   |     | ✓       | ✓      |
-| Concurrency                                       | ✓         | ✓          | ✓      | ✓    | ✓   | ✓   | ✓       | ✓      |
-| Delayed jobs                                      | ✓¹        | ✓          | ✓      | ✓    | ✓   |     | ✓       | ✓      |
-| Global events                                     |           | ✓          | ✓      | ✓    | ✓   |     |         |        |
-| Rate limiter                                      |           | ✓          | ✓      | ✓    |     |     | ✓       |        |
-| Deduplication (debouncing)                        |           | ✓          | ✓      | ✓    |     |     | ✓       | ✓      |
-| Pause / resume                                    | ✓         | ✓          | ✓      | ✓    | ✓   |     |         | ✓      |
-| Sandboxed worker                                  |           | ✓          | ✓      | ✓    |     |     |         |        |
-| Repeatable jobs (cron)                            | ✓         | ✓          | ✓      | ✓    |     |     | ✓       | ✓      |
-| Auto-retry with backoff                           | ✓         | ✓          | ✓      | ✓    |     |     | ✓       | ✓      |
-| Dead letter queue                                 |           | ✓          | ✓      | ✓    |     |     | ✓       |        |
-| Parent/child dependencies                         |           | ✓          | ✓      |      |     |     |         |        |
-| Atomic ops                                        | ✓         | ✓          | ✓      | ✓    |     | ✓   | ✓       | \~     |
-| Persistence                                       | ✓         | ✓          | ✓      | ✓    | ✓   | ✓   | ✓       | ✓      |
-| UI                                                | ✓         | ✓          | ✓      | ✓    | ✓   |     |         | ✓      |
-| REST API                                          | ✓         |            |        |      |     |     |         | ✓      |
-| Central (scalable) queue                          | ✓         | ✓          | ✓      |      |     |     | ✓       | ✓      |
-| Optimized for long-running jobs                   | ✓         |            |        |      |     |     |         | ✓      |
-| Human-readable intervals                          | ✓         |            |        |      |     |     |         | ✓      |
-| Cron with a timezone, DST-safe                    | ✓         |            |        |      |     |     |         |        |
-| Run history: progress, log, artifacts             | ✓         |            |        |      |     |     |         |        |
-| Run history window (`since` / `until` / `runner`) | ✓         |            |        |      |     |     |         |        |
-| Cancel a *running* job                            | ✓         |            |        |      |     |     |         |        |
-| Bulk cancel / retry (many runs in one call)       | ✓         |            |        |      |     |     |         |        |
-| Run deadline (`timeoutMs`)                        | ✓         |            |        |      |     |     |         |        |
-| Many schedules per task                           | ✓         |            |        |      |     |     |         |        |
-| Polyglot workers (HTTP / Docker / SSH / process)  | ✓         |            |        |      |     |     |         |        |
-| MCP: control plane **and** MCP server as a worker | ✓         |            |        |      |     |     |         |        |
-| Tool allowlist sandbox (`allowedTools`)           | ✓         |            |        |      |     |     |         |        |
-| Alerts on a missed slot / final run               | ✓         |            |        |      |     |     |         |        |
+|                                                             | **sched** | BullMQ-Pro | BullMQ | Bull | Kue | Bee | pg-boss | Agenda |
+| ----------------------------------------------------------- | --------- | ---------- | ------ | ---- | --- | --- | ------- | ------ |
+| TypeScript                                                  | ✓         | ✓          | ✓      |      |     |     | ✓       | ✓      |
+| Priorities                                                  | ✓         | ✓          | ✓      | ✓    | ✓   |     | ✓       | ✓      |
+| Concurrency                                                 | ✓         | ✓          | ✓      | ✓    | ✓   | ✓   | ✓       | ✓      |
+| Delayed jobs                                                | ✓¹        | ✓          | ✓      | ✓    | ✓   |     | ✓       | ✓      |
+| Global events                                               |           | ✓          | ✓      | ✓    | ✓   |     |         |        |
+| Rate limiter                                                |           | ✓          | ✓      | ✓    |     |     | ✓       |        |
+| Deduplication (debouncing)                                  |           | ✓          | ✓      | ✓    |     |     | ✓       | ✓      |
+| Pause / resume                                              | ✓         | ✓          | ✓      | ✓    | ✓   |     |         | ✓      |
+| Sandboxed worker                                            |           | ✓          | ✓      | ✓    |     |     |         |        |
+| Repeatable jobs (cron)                                      | ✓         | ✓          | ✓      | ✓    |     |     | ✓       | ✓      |
+| Auto-retry with backoff                                     | ✓         | ✓          | ✓      | ✓    |     |     | ✓       | ✓      |
+| Dead letter queue                                           |           | ✓          | ✓      | ✓    |     |     | ✓       |        |
+| Parent/child dependencies                                   |           | ✓          | ✓      |      |     |     |         |        |
+| Atomic ops                                                  | ✓         | ✓          | ✓      | ✓    |     | ✓   | ✓       | \~     |
+| Persistence                                                 | ✓         | ✓          | ✓      | ✓    | ✓   | ✓   | ✓       | ✓      |
+| UI                                                          | ✓         | ✓          | ✓      | ✓    | ✓   |     |         | ✓      |
+| REST API                                                    | ✓         |            |        |      |     |     |         | ✓      |
+| Central (scalable) queue                                    | ✓         | ✓          | ✓      |      |     |     | ✓       | ✓      |
+| Optimized for long-running jobs                             | ✓         |            |        |      |     |     |         | ✓      |
+| Human-readable intervals                                    | ✓         |            |        |      |     |     |         | ✓      |
+| Cron with a timezone, DST-safe                              | ✓         |            |        |      |     |     |         |        |
+| Run history: progress, log, artifacts                       | ✓         |            |        |      |     |     |         |        |
+| Run history window (`since` / `until` / `runner`)           | ✓         |            |        |      |     |     |         |        |
+| Cancel a *running* job                                      | ✓         |            |        |      |     |     |         |        |
+| Bulk cancel / retry (many runs in one call)                 | ✓         |            |        |      |     |     |         |        |
+| Run deadline (`timeoutMs`)                                  | ✓         |            |        |      |     |     |         |        |
+| Many schedules per task                                     | ✓         |            |        |      |     |     |         |        |
+| Polyglot workers (HTTP / Docker / SSH / process)            | ✓         |            |        |      |     |     |         |        |
+| MCP: control plane **and** MCP server as a worker           | ✓         |            |        |      |     |     |         |        |
+| Tool allowlist sandbox (`allowedTools`)                     | ✓         |            |        |      |     |     |         |        |
+| Alerts on a missed slot / final run                         | ✓         |            |        |      |     |     |         |        |
+| Incoming webhooks (HMAC verifiers, filter/template mapping) | ✓         |            |        |      |     |     |         |        |
 
 ¹ &#x2A;*Delayed jobs, sched's flavour.** A delay is expressed as a **one-shot schedule**, not as
 a property of an enqueued job: `{ "once": "tomorrow at noon" }` in `tasks.json`, or
@@ -1123,6 +1145,54 @@ runner, for example, aborts startup when a task's image is outside the runner's 
   also accepts `-1` = no container timeout (since daemon 0.11.0), mirroring the
   task-level run-deadline `-1`
 - **custom** — whatever your runner's config shape is — see [Custom runners](https://schedjs.github.io/schedjs/runners/custom)
+
+## Incoming webhooks (`webhooks[]`)
+
+A task may declare incoming webhooks — each one fires that task (a derived
+one-shot slot `wh:<webhookId>:<deliveryId>`) when an HTTP delivery with a valid
+provider signature arrives on the ingress listener (`--ingress-port`):
+
+```json
+{
+  "name": "deploy",
+  "schedules": [{ "interval": "every 5 minutes" }],
+  "config": { "url": "http://worker:3000/deploy" },
+  "webhooks": [
+    {
+      "provider": "github",
+      "dedupKey": "repo-push",
+      "secret": "${GITHUB_WEBHOOK_SECRET}",
+      "filter": [{ "path": "$.headers.x-github-event", "op": "equals", "value": "push" }],
+      "template": { "repo": "$.repository.name", "event": "push" },
+      "priority": 0
+    }
+  ]
+}
+```
+
+- `provider` — one of `generic | github | stripe | telegram` (anything else fails the load).
+- `dedupKey` — **required**, globally unique across the whole file; the webhook id is
+  deterministic: `wh_<sha256(taskName NUL dedupKey)[:24]>`. File webhooks are
+  `fileManaged: true`; runtime webhooks (`POST /webhooks`) use a random UUID and
+  `dedupKey: null`.
+- `secret` / `previousSecret` — `${ENV_VAR}` placeholders are substituted **only** on
+  the file-load path; an unset variable fails fast naming the variable (never the
+  value). `POST /tasks` / `PATCH /webhooks` never substitute placeholders.
+- `filter` — AND-list of `{ path, op, value? }`; paths address `$.headers.<name>`
+  (header names case-insensitive) or `$.body.<a.b>`; ops: `equals`, `in`, `exists`,
+  `prefix`; a missing path evaluates to `false`.
+- `template` — JSON value where strings starting with `$.` resolve against the event
+  **body** (paths `$.a.b`), other strings are literals; `null` passes the body through.
+  The mapped result is validated against the task's `inputSchema` (mismatch → delivery
+  `rejected` `bad-schema`, 422).
+- optional: `providerConfig` (`{ toleranceSeconds? }` for stripe, default 300),
+  `priority` (default 0), `retry` (default `null` = inherit the task).
+
+Sync semantics: webhooks upsert by id; removed from the file → `disabled: true`,
+`disabledBy: 'sync'` (pending slots skipped `webhook-disabled` + deleted); returned →
+sync clears its own flag while an operator disable stays; runtime webhooks are never
+touched. Order on sync: removed webhooks are marked first, then `${ENV}` is resolved
+for the present ones only — a removed webhook whose env var is gone never breaks sync.
 
 ## Pause — two levels (AND semantics)
 
@@ -2897,7 +2967,28 @@ method. The same code lives in `packages/core/test/helpers/memory-storage.ts`:
 
 ```ts
 import type { CompleteResult, RunFinish, RunUpdate, ScheduleListFilter, Storage } from '../../src/storage.js';
-import type { RunRecord, ScheduleRecord, TaskRecord } from '../../src/types.js';
+import type {
+  DeliveryRecord,
+  RunRecord,
+  ScheduleRecord,
+  TaskRecord,
+  TriggerToken,
+  WebhookRecord,
+} from '../../src/types.js';
+
+const TERMINAL_DELIVERY = new Set(['dispatched', 'filtered', 'rejected', 'skipped', 'failed']);
+
+function deliveryKey(webhookId: string, deliveryId: string): string {
+  return `${webhookId}\u0000${deliveryId}`;
+}
+
+/** Webhook id embedded in a derived slot id `wh:<webhookId>:<deliveryId>` (K6); null for non-derived ids. */
+function derivedWebhookId(slotId: string): string | null {
+  if (!slotId.startsWith('wh:')) return null;
+  const rest = slotId.slice(3);
+  const sep = rest.indexOf(':');
+  return sep < 0 ? '' : rest.slice(0, sep);
+}
 
 /**
  * In-memory Storage fake for engine tests. Mirrors the semantics pinned by the
@@ -2909,6 +3000,10 @@ export class MemoryStorage implements Storage {
   tasks = new Map<string, TaskRecord>();
   runs = new Map<string, RunRecord>();
   schedules = new Map<string, ScheduleRecord>();
+  webhooks = new Map<string, WebhookRecord>();
+  deliveries = new Map<string, DeliveryRecord>();
+  deliveryKeys = new Map<string, string>();
+  triggerTokens = new Map<string, TriggerToken>();
 
   async upsertTask(task: TaskRecord): Promise<void> {
     this.tasks.set(task.name, { ...task });
@@ -3136,11 +3231,12 @@ export class MemoryStorage implements Storage {
   }
 
   async listRuns(
-    filter: { taskName?: string; status?: string; since?: Date; until?: Date; runner?: string; limit?: number; offset?: number } = {},
+    filter: { taskName?: string; status?: string; scheduleId?: string; since?: Date; until?: Date; runner?: string; limit?: number; offset?: number } = {},
   ): Promise<RunRecord[]> {
     let list = [...this.runs.values()];
     if (filter.taskName !== undefined) list = list.filter((r) => r.taskName === filter.taskName);
     if (filter.status !== undefined) list = list.filter((r) => r.status === filter.status);
+    if (filter.scheduleId !== undefined) list = list.filter((r) => r.scheduleId === filter.scheduleId);
     if (filter.runner !== undefined) list = list.filter((r) => r.runner === filter.runner);
     // Start-time window, both bounds inclusive — anchored on startedAt, like the sort.
     const since = filter.since?.getTime();
@@ -3149,6 +3245,153 @@ export class MemoryStorage implements Storage {
     if (until !== undefined) list = list.filter((r) => r.startedAt.getTime() <= until);
     list.sort((a, b) => b.startedAt.getTime() - a.startedAt.getTime());
     return list.slice(filter.offset ?? 0, (filter.offset ?? 0) + (filter.limit ?? 100));
+  }
+
+  // --- incoming webhooks ---
+  async createWebhook(webhook: WebhookRecord): Promise<void> {
+    if (webhook.dedupKey !== null) {
+      for (const [id, w] of this.webhooks) {
+        if (id !== webhook.id && w.dedupKey === webhook.dedupKey) {
+          throw new Error(`duplicate webhook dedupKey: ${webhook.dedupKey}`);
+        }
+      }
+    }
+    this.webhooks.set(webhook.id, structuredClone(webhook));
+  }
+
+  async getWebhook(id: string): Promise<WebhookRecord | null> {
+    const w = this.webhooks.get(id);
+    return w ? structuredClone(w) : null;
+  }
+
+  async updateWebhook(id: string, patch: Partial<WebhookRecord>): Promise<void> {
+    const w = this.webhooks.get(id);
+    if (!w) return; // idempotent no-op
+    const { id: _id, ...rest } = patch; // id is the identity, never patchable
+    this.webhooks.set(id, structuredClone({ ...w, ...rest, id }));
+  }
+
+  async deleteWebhook(id: string): Promise<void> {
+    this.webhooks.delete(id);
+  }
+
+  async listWebhooks(filter: { limit?: number; offset?: number } = {}): Promise<WebhookRecord[]> {
+    const list = [...this.webhooks.values()].sort((a, b) => a.id.localeCompare(b.id));
+    const limit = Math.min(filter.limit ?? 100, 1000);
+    return list.slice(filter.offset ?? 0, (filter.offset ?? 0) + limit).map((w) => structuredClone(w));
+  }
+
+  // --- webhook deliveries ---
+  async recordDelivery(delivery: DeliveryRecord): Promise<{ created: boolean }> {
+    const key = deliveryKey(delivery.webhookId, delivery.deliveryId);
+    if (this.deliveryKeys.has(key)) return { created: false };
+    if (this.deliveries.has(delivery.id)) throw new Error(`duplicate delivery id: ${delivery.id}`);
+    this.deliveries.set(delivery.id, structuredClone(delivery));
+    this.deliveryKeys.set(key, delivery.id);
+    return { created: true };
+  }
+
+  async getDeliveryByKey(webhookId: string, deliveryId: string): Promise<DeliveryRecord | null> {
+    const id = this.deliveryKeys.get(deliveryKey(webhookId, deliveryId));
+    return id === undefined ? null : this.getDelivery(id);
+  }
+
+  async getDelivery(id: string): Promise<DeliveryRecord | null> {
+    const d = this.deliveries.get(id);
+    return d ? structuredClone(d) : null;
+  }
+
+  async listDeliveries(
+    filter: { webhookId?: string; status?: DeliveryRecord['status']; limit?: number; offset?: number } = {},
+  ): Promise<DeliveryRecord[]> {
+    let list = [...this.deliveries.values()];
+    if (filter.webhookId !== undefined) list = list.filter((d) => d.webhookId === filter.webhookId);
+    if (filter.status !== undefined) list = list.filter((d) => d.status === filter.status);
+    list.sort((a, b) => b.receivedAt.getTime() - a.receivedAt.getTime() || a.id.localeCompare(b.id));
+    const limit = Math.min(filter.limit ?? 100, 1000);
+    return list.slice(filter.offset ?? 0, (filter.offset ?? 0) + limit).map((d) => structuredClone(d));
+  }
+
+  async updateDelivery(
+    id: string,
+    cas: { expect: DeliveryRecord['status']; patch: Partial<DeliveryRecord> },
+  ): Promise<boolean> {
+    const d = this.deliveries.get(id);
+    if (!d || d.status !== cas.expect) return false;
+    const { id: _id, ...rest } = cas.patch; // id is the identity, never patchable
+    this.deliveries.set(id, structuredClone({ ...d, ...rest, id }));
+    return true;
+  }
+
+  async pruneDeliveries(filter: { olderThan: Date }): Promise<number> {
+    let count = 0;
+    for (const [id, d] of [...this.deliveries]) {
+      if (!TERMINAL_DELIVERY.has(d.status)) continue;
+      if (d.receivedAt >= filter.olderThan) continue;
+      if (d.scheduleId !== null && this.schedules.has(d.scheduleId)) continue;
+      this.deliveries.delete(id);
+      this.deliveryKeys.delete(deliveryKey(d.webhookId, d.deliveryId));
+      count += 1;
+    }
+    return count;
+  }
+
+  // --- derived webhook slots ---
+  async createDerivedSlot(schedule: ScheduleRecord): Promise<{ created: boolean }> {
+    if (this.schedules.has(schedule.id)) return { created: false };
+    this.schedules.set(schedule.id, { ...schedule, data: structuredClone(schedule.data) });
+    return { created: true };
+  }
+
+  async pruneDerivedSlots(): Promise<number> {
+    let count = 0;
+    for (const [id, slot] of [...this.schedules]) {
+      const webhookId = derivedWebhookId(id);
+      if (webhookId === null) continue; // not a derived slot
+      if (slot.lockedAt !== null) continue; // a run is in flight
+      const delivery = [...this.deliveries.values()].find((d) => d.scheduleId === id);
+      const orphan = webhookId === '' || !this.webhooks.has(webhookId) || delivery === undefined;
+      const terminal = delivery !== undefined && TERMINAL_DELIVERY.has(delivery.status);
+      if (orphan || terminal) {
+        this.schedules.delete(id);
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  // --- trigger tokens ---
+  async createTriggerToken(token: TriggerToken): Promise<void> {
+    if (this.triggerTokens.has(token.id)) throw new Error(`duplicate trigger token id: ${token.id}`);
+    for (const existing of this.triggerTokens.values()) {
+      if (existing.tokenHash === token.tokenHash) throw new Error('duplicate trigger token hash');
+    }
+    this.triggerTokens.set(token.id, { ...token });
+  }
+
+  async getTriggerTokenByHash(tokenHash: string): Promise<TriggerToken | null> {
+    for (const token of this.triggerTokens.values()) {
+      if (token.tokenHash === tokenHash) return { ...token };
+    }
+    return null;
+  }
+
+  async listTriggerTokens(filter: { limit?: number; offset?: number } = {}): Promise<TriggerToken[]> {
+    const list = [...this.triggerTokens.values()].sort((a, b) => a.id.localeCompare(b.id));
+    const limit = Math.min(filter.limit ?? 100, 1000);
+    return list.slice(filter.offset ?? 0, (filter.offset ?? 0) + limit).map((t) => ({ ...t }));
+  }
+
+  async revokeTriggerToken(id: string, revokedAt: Date = new Date()): Promise<void> {
+    const token = this.triggerTokens.get(id);
+    if (!token) return; // idempotent no-op
+    this.triggerTokens.set(id, { ...token, revokedAt });
+  }
+
+  async touchTriggerToken(id: string, at: Date): Promise<void> {
+    const token = this.triggerTokens.get(id);
+    if (!token) return; // idempotent no-op
+    this.triggerTokens.set(id, { ...token, lastUsedAt: at });
   }
 }
 ```
@@ -3473,6 +3716,14 @@ the API is open (bind to a private host in that case).
 **Exception: `GET /health` is always open** — even with a key configured, the health
 probe answers without credentials (compose healthchecks / LB probes carry none, and the
 payload has no secrets). Every other route 401s without the key.
+
+**Three access levels** (also declared as `securitySchemes` in the OpenAPI spec):
+
+| Level                          | Credential                                            | Access                                                                                                                                                                    |
+| ------------------------------ | ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| admin (`adminKey`)             | `Authorization: Bearer <SCHED_ADMIN_KEY>`             | every route                                                                                                                                                               |
+| trigger token (`triggerToken`) | `Authorization: Bearer <plaintext from POST /tokens>` | only `POST /tasks/{name}/run` of its own task; 403 on any other path/task or a paused/disabled task, 404 when the task is missing, 401 for expired/revoked/unknown tokens |
+| anonymous (`devOpen`)          | none                                                  | `GET /health`, plus the whole API when `SCHED_ADMIN_KEY` is unset (dev mode, warned in the log)                                                                           |
 
 > **Machine-readable contract.** An OpenAPI 3.1 spec ships with the server package:
 > `@schedjs/admin-api/openapi.json` — generate a client in any language with
@@ -3866,6 +4117,86 @@ survives. `POST /schedules/:id/pause|resume` toggles only the schedule-level fla
 `resume` re-plans that schedule's overdue slot to the next future one (a
 schedule with `nextRunAt: null` stays as is).
 
+## Webhooks
+
+Incoming webhooks declared in `tasks.json` (`webhooks[]`) or created at runtime
+via the admin API. Secret values are **write-only**: every response goes through
+the sanitizer and carries `hasSecret` + `previousSecretExpiresAt` instead of
+`secret`/`previousSecret`.
+
+| Route                                            | Description                                                                                                                                                                                                                 |
+| ------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /webhooks?limit=&offset=`                   | list webhooks, ordered by id (secrets stripped)                                                                                                                                                                             |
+| `POST /webhooks`                                 | create a runtime webhook — `id = randomUUID()`; body `{ taskName, provider, secret, providerConfig?, filter?, template?, previousSecret?, priority?, retry?, dedupKey? }`; `provider` ∈ \`generic                           |
+| `GET /webhooks/:id`                              | one webhook (sanitized)                                                                                                                                                                                                     |
+| `PATCH /webhooks/:id`                            | partial merge of the declarative fields (same validation as create; `secret`/`previousSecret` write-only; unknown fields → 400)                                                                                             |
+| `DELETE /webhooks/:id`                           | delete — pending slots are retired (`skipped` + `reasonCode: 'slot-deleted'`) and deleted; 204                                                                                                                              |
+| `POST /webhooks/:id/rotate`                      | runtime only: `secret ← new`, `previousSecret ← old`, `previousSecretExpiresAt = now + 24h` in one write; file-managed → `400 { error: 'file-managed' }`                                                                    |
+| `POST /webhooks/:id/pause|resume|disable|enable` | state transitions mirrored to the derived slots via `mirrorWebhookState`: pause → slots wait, resume → fire; disable → CAS `scheduled → skipped('webhook-disabled')` + slots deleted; enable never resurrects deleted slots |
+
+Derived slots live in the schedule table as `wh:<webhookId>:<deliveryId>`, are
+`fileManaged: false` (sync never disables them) and are retired only on terminal
+completion / skip branches / webhook delete (at-least-once on crash).
+
+## Trigger tokens
+
+| Route                        | Description                                                                                                                             |
+| ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /tokens`               | create — body `{ taskName, label, expiresAt? }` → 201 `{ token, plaintext }`; plaintext is returned **once**, storage keeps sha256 only |
+| `GET /tokens?limit=&offset=` | metadata only (no plaintext, no hash)                                                                                                   |
+| `POST /tokens/:id/revoke`    | revoke immediately (→ 401 on the next call)                                                                                             |
+
+A token may only call `POST /tasks/{name}/run` for its own task (name decoded
+from the path): other path/task → 403, paused/disabled own task → 403, missing
+task → 404, bad/expired/revoked token → 401. `triggeredBy` becomes
+`token:<label>` (a body `triggeredBy` is ignored) and `lastUsedAt` is touched
+best-effort.
+
+## Deliveries
+
+`GET /deliveries?webhookId=&status=&limit=&offset=` — read-only journal of
+accepted webhooks, newest first. `status` ∈ `scheduled|dispatched|filtered|rejected|skipped|failed`
+(bad value → 400). Each row is a `DeliveryRecord` plus `runIds` — the projection
+`listRuns({ scheduleId })` computed on read (never stored). Typical verdicts:
+`filtered` (filter not matched, 202), `rejected` (`bad-schema` inputSchema
+mismatch, 422), `skipped` (`webhook-disabled` / `slot-deleted`), `failed`
+(`task-missing` / `task-disabled`), `scheduled` → `dispatched`. Terminal
+deliveries keep at most 64 KB of payload (64 KB cap applied in the same CAS
+patch); retention prunes terminal deliveries without a slot after 7 days
+(`deliveryRetentionMs`).
+
+## Ingress listener (incoming webhooks)
+
+Enabled only with `--ingress-port` (and `--ingress-host`, default `127.0.0.1`) —
+it is a **separate HTTP listener**, not part of the admin API (the admin API has
+no `/hooks/:id` route and answers 404 there). It serves exactly:
+
+- `POST /hooks/:id` — incoming provider webhook
+- `GET /health` — liveness
+
+Request handling order and codes:
+
+| Code                  | When                                                                                                                                     |
+| --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `413`                 | body > 1 MB — checked from `Content-Length` before reading and enforced on the stream (`--ingress-port` limit is per request)            |
+| `429` + `Retry-After` | per-IP token bucket exhausted — checked **before** webhook lookup/body read (unknown ids cost a bucket slot, no storage read, no record) |
+| `401`                 | unknown/disabled/deleted webhook id OR bad signature — identical body and timing (dummy-secret HMAC for unknown ids), nothing recorded   |
+| `400`                 | invalid JSON body, or missing/malformed delivery id                                                                                      |
+| `200`                 | duplicate delivery id (already accepted)                                                                                                 |
+| `202`                 | accepted: `scheduled` (slot created) or `filtered` (filter did not match, no slot)                                                       |
+| `422`                 | mapped `data` fails the task's `inputSchema` — delivery stored `rejected` with `reasonCode: 'bad-schema'`                                |
+| `503`                 | storage failure creating the derived slot — delivery stays `scheduled` with `reasonCode: 'storage-error'`; retries/reaper recover        |
+
+Signature verification runs over the **raw body** (before JSON.parse):
+`generic` → `X-Sched-Signature-256: sha256=<hex>`; `github` →
+`X-Hub-Signature-256: sha256=<hex>`; `stripe` → `Stripe-Signature: t=<unix>,v1=<hex>[,v1=…]` over `<t>.<rawBody>` with a replay tolerance
+(`providerConfig.toleranceSeconds`, default 300 s); `telegram` → constant-time
+`X-Telegram-Bot-Api-Secret-Token`. A duplicate signature header is rejected.
+Delivery ids: `generic` — `X-Sched-Delivery-Id`, `github` — `X-GitHub-Delivery`,
+`stripe` — `event.id`, `telegram` — `update_id` (empty / >128 chars / outside
+`[A-Za-z0-9_.:-]` → 400). After rotation the previous secret is accepted only
+until `previousSecretExpiresAt`.
+
 ## Errors
 
 - `404` — unknown resource
@@ -3924,6 +4255,8 @@ folder) and point it at your admin api mount:
 <sched-runs base="/api" token="…" limit="50"></sched-runs>
 <sched-tasks base="/api"></sched-tasks>
 <sched-schedules base="/api"></sched-schedules>
+<sched-webhooks base="/api"></sched-webhooks>
+<sched-tokens base="/api"></sched-tokens>
 <sched-queue base="/api"></sched-queue>
 ```
 
@@ -4038,6 +4371,26 @@ retention/prune keep working. See [Admin API](https://schedjs.github.io/schedjs/
 When the host has no queue accessor (an embedded `createAdminApi` without the
 engine link), the routes answer **501*&#x2A; and the widget says &#x2A;*`queue: n/a`** with
 the button disabled — never a fake "active", never a button that cannot work.
+
+## Webhooks & tokens
+
+`<sched-webhooks>` lists incoming webhooks with their state badges (`active` /
+`paused` / `disabled`, `hasSecret`, `file` for tasks.json-managed rows,
+`old until …` while a rotated secret is still accepted) and offers
+pause/resume, disable/enable and secret rotation. The **rotate** button is
+shown only for runtime webhooks — file-managed ones are rotated in tasks.json
+(the API answers `400 file-managed`). The **deliveries journal** below the list
+shows, per delivery: received time, delivery id, verdict (`scheduled` /
+`dispatched` / `filtered` / `rejected` / `skipped` / `failed`), reason and
+reason code, payload digest + size, and run links built from the delivery's
+`runIds` projection (`listRuns({scheduleId})`, computed by the admin API — never
+stored on the delivery). Clicking a webhook id filters the journal to that
+webhook; the status select narrows it by verdict.
+
+`<sched-tokens>` lists trigger tokens with state (active / expired / revoked)
+and lets you create one (task + label) and revoke it. The plaintext token is
+shown **exactly once** in a banner right after creation — the list and the
+API never return it again.
 
 ## 4. Custom UI
 
@@ -4195,7 +4548,7 @@ engine loops + optional admin server.
 schedd [--tasks tasks.json] [--db sched.db] [--lock-ttl SECONDS]
        [--lock-heartbeat SECONDS] [--retention-ttl SECONDS] [--temporary-retention-ttl SECONDS]
        [--poll-timeout SECONDS] [--startup-grace SECONDS] [--tick-interval MS] [--watchdog-interval MS]
-       [--admin-port PORT] [--admin-host HOST] [--storage SPECIFIER]
+       [--admin-port PORT] [--admin-host HOST] [--ingress-port PORT] [--ingress-host HOST] [--storage SPECIFIER]
 ```
 
 | Flag                        | Default        | Description                                                                                                                                                                                                                                                                                                                             |
@@ -4213,6 +4566,8 @@ schedd [--tasks tasks.json] [--db sched.db] [--lock-ttl SECONDS]
 | `--watchdog-interval`       | 60000          | Watchdog cadence in ms (zombie reaping)                                                                                                                                                                                                                                                                                                 |
 | `--admin-port`              | —              | Serve the admin API (`/api/*`) on this port                                                                                                                                                                                                                                                                                             |
 | `--admin-host`              | `127.0.0.1`    | Bind host for the admin server                                                                                                                                                                                                                                                                                                          |
+| `--ingress-port`            | — (off)        | Serve incoming webhooks on this port: `POST /hooks/:id` + `GET /health` only (separate listener from the admin API; body cap 1 MB, per-IP token bucket → 429 + `Retry-After`)                                                                                                                                                           |
+| `--ingress-host`            | `127.0.0.1`    | Bind host for the ingress server                                                                                                                                                                                                                                                                                                        |
 
 ## Environment
 

@@ -16,6 +16,98 @@ the API is open (bind to a private host in that case).
 probe answers without credentials (compose healthchecks / LB probes carry none, and the
 payload has no secrets). Every other route 401s without the key.
 
+**Three access levels** (also declared as `securitySchemes` in the OpenAPI spec):
+
+<table>
+<thead>
+  <tr>
+    <th>
+      Level
+    </th>
+    
+    <th>
+      Credential
+    </th>
+    
+    <th>
+      Access
+    </th>
+  </tr>
+</thead>
+
+<tbody>
+  <tr>
+    <td>
+      admin (<code>
+        adminKey
+      </code>
+      
+      )
+    </td>
+    
+    <td>
+      <code>
+        Authorization: Bearer <SCHED_ADMIN_KEY>
+      </code>
+    </td>
+    
+    <td>
+      every route
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      trigger token (<code>
+        triggerToken
+      </code>
+      
+      )
+    </td>
+    
+    <td>
+      <code>
+        Authorization: Bearer <plaintext from POST /tokens>
+      </code>
+    </td>
+    
+    <td>
+      only <code>
+        POST /tasks/{name}/run
+      </code>
+      
+       of its own task; 403 on any other path/task or a paused/disabled task, 404 when the task is missing, 401 for expired/revoked/unknown tokens
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      anonymous (<code>
+        devOpen
+      </code>
+      
+      )
+    </td>
+    
+    <td>
+      none
+    </td>
+    
+    <td>
+      <code>
+        GET /health
+      </code>
+      
+      , plus the whole API when <code>
+        SCHED_ADMIN_KEY
+      </code>
+      
+       is unset (dev mode, warned in the log)
+    </td>
+  </tr>
+</tbody>
+</table>
+
 > **Machine-readable contract.** An OpenAPI 3.1 spec ships with the server package:
 > `@schedjs/admin-api/openapi.json` — generate a client in any language with
 > `openapi-generator` / `kiota` / fern. The spec is route-parity-tested against the
@@ -527,6 +619,431 @@ survives. `POST /schedules/:id/pause|resume` toggles only the schedule-level fla
 (`pauseTask` remains the family stop). Like the task-level resume, a schedule
 `resume` re-plans that schedule's overdue slot to the next future one (a
 schedule with `nextRunAt: null` stays as is).
+
+## Webhooks
+
+Incoming webhooks declared in `tasks.json` (`webhooks[]`) or created at runtime
+via the admin API. Secret values are **write-only**: every response goes through
+the sanitizer and carries `hasSecret` + `previousSecretExpiresAt` instead of
+`secret`/`previousSecret`.
+
+<table>
+<thead>
+  <tr>
+    <th>
+      Route
+    </th>
+    
+    <th>
+      Description
+    </th>
+  </tr>
+</thead>
+
+<tbody>
+  <tr>
+    <td>
+      <code>
+        GET /webhooks?limit=&offset=
+      </code>
+    </td>
+    
+    <td>
+      list webhooks, ordered by id (secrets stripped)
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        POST /webhooks
+      </code>
+    </td>
+    
+    <td>
+      create a runtime webhook — <code>
+        id = randomUUID()
+      </code>
+      
+      ; body <code>
+        { taskName, provider, secret, providerConfig?, filter?, template?, previousSecret?, priority?, retry?, dedupKey? }
+      </code>
+      
+      ; <code>
+        provider
+      </code>
+      
+       ∈ `generic
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        GET /webhooks/:id
+      </code>
+    </td>
+    
+    <td>
+      one webhook (sanitized)
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        PATCH /webhooks/:id
+      </code>
+    </td>
+    
+    <td>
+      partial merge of the declarative fields (same validation as create; <code>
+        secret
+      </code>
+      
+      /<code>
+        previousSecret
+      </code>
+      
+       write-only; unknown fields → 400)
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        DELETE /webhooks/:id
+      </code>
+    </td>
+    
+    <td>
+      delete — pending slots are retired (<code>
+        skipped
+      </code>
+      
+       + <code>
+        reasonCode: 'slot-deleted'
+      </code>
+      
+      ) and deleted; 204
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        POST /webhooks/:id/rotate
+      </code>
+    </td>
+    
+    <td>
+      runtime only: <code>
+        secret ← new
+      </code>
+      
+      , <code>
+        previousSecret ← old
+      </code>
+      
+      , <code>
+        previousSecretExpiresAt = now + 24h
+      </code>
+      
+       in one write; file-managed → <code>
+        400 { error: 'file-managed' }
+      </code>
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        POST /webhooks/:id/pause|resume|disable|enable
+      </code>
+    </td>
+    
+    <td>
+      state transitions mirrored to the derived slots via <code>
+        mirrorWebhookState
+      </code>
+      
+      : pause → slots wait, resume → fire; disable → CAS <code>
+        scheduled → skipped('webhook-disabled')
+      </code>
+      
+       + slots deleted; enable never resurrects deleted slots
+    </td>
+  </tr>
+</tbody>
+</table>
+
+Derived slots live in the schedule table as `wh:<webhookId>:<deliveryId>`, are
+`fileManaged: false` (sync never disables them) and are retired only on terminal
+completion / skip branches / webhook delete (at-least-once on crash).
+
+## Trigger tokens
+
+<table>
+<thead>
+  <tr>
+    <th>
+      Route
+    </th>
+    
+    <th>
+      Description
+    </th>
+  </tr>
+</thead>
+
+<tbody>
+  <tr>
+    <td>
+      <code>
+        POST /tokens
+      </code>
+    </td>
+    
+    <td>
+      create — body <code>
+        { taskName, label, expiresAt? }
+      </code>
+      
+       → 201 <code>
+        { token, plaintext }
+      </code>
+      
+      ; plaintext is returned <strong>
+        once
+      </strong>
+      
+      , storage keeps sha256 only
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        GET /tokens?limit=&offset=
+      </code>
+    </td>
+    
+    <td>
+      metadata only (no plaintext, no hash)
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        POST /tokens/:id/revoke
+      </code>
+    </td>
+    
+    <td>
+      revoke immediately (→ 401 on the next call)
+    </td>
+  </tr>
+</tbody>
+</table>
+
+A token may only call `POST /tasks/{name}/run` for its own task (name decoded
+from the path): other path/task → 403, paused/disabled own task → 403, missing
+task → 404, bad/expired/revoked token → 401. `triggeredBy` becomes
+`token:<label>` (a body `triggeredBy` is ignored) and `lastUsedAt` is touched
+best-effort.
+
+## Deliveries
+
+`GET /deliveries?webhookId=&status=&limit=&offset=` — read-only journal of
+accepted webhooks, newest first. `status` ∈ `scheduled|dispatched|filtered|rejected|skipped|failed`
+(bad value → 400). Each row is a `DeliveryRecord` plus `runIds` — the projection
+`listRuns({ scheduleId })` computed on read (never stored). Typical verdicts:
+`filtered` (filter not matched, 202), `rejected` (`bad-schema` inputSchema
+mismatch, 422), `skipped` (`webhook-disabled` / `slot-deleted`), `failed`
+(`task-missing` / `task-disabled`), `scheduled` → `dispatched`. Terminal
+deliveries keep at most 64 KB of payload (64 KB cap applied in the same CAS
+patch); retention prunes terminal deliveries without a slot after 7 days
+(`deliveryRetentionMs`).
+
+## Ingress listener (incoming webhooks)
+
+Enabled only with `--ingress-port` (and `--ingress-host`, default `127.0.0.1`) —
+it is a **separate HTTP listener**, not part of the admin API (the admin API has
+no `/hooks/:id` route and answers 404 there). It serves exactly:
+
+- `POST /hooks/:id` — incoming provider webhook
+- `GET /health` — liveness
+
+Request handling order and codes:
+
+<table>
+<thead>
+  <tr>
+    <th>
+      Code
+    </th>
+    
+    <th>
+      When
+    </th>
+  </tr>
+</thead>
+
+<tbody>
+  <tr>
+    <td>
+      <code>
+        413
+      </code>
+    </td>
+    
+    <td>
+      body > 1 MB — checked from <code>
+        Content-Length
+      </code>
+      
+       before reading and enforced on the stream (<code>
+        --ingress-port
+      </code>
+      
+       limit is per request)
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        429
+      </code>
+      
+       + <code>
+        Retry-After
+      </code>
+    </td>
+    
+    <td>
+      per-IP token bucket exhausted — checked <strong>
+        before
+      </strong>
+      
+       webhook lookup/body read (unknown ids cost a bucket slot, no storage read, no record)
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        401
+      </code>
+    </td>
+    
+    <td>
+      unknown/disabled/deleted webhook id OR bad signature — identical body and timing (dummy-secret HMAC for unknown ids), nothing recorded
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        400
+      </code>
+    </td>
+    
+    <td>
+      invalid JSON body, or missing/malformed delivery id
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        200
+      </code>
+    </td>
+    
+    <td>
+      duplicate delivery id (already accepted)
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        202
+      </code>
+    </td>
+    
+    <td>
+      accepted: <code>
+        scheduled
+      </code>
+      
+       (slot created) or <code>
+        filtered
+      </code>
+      
+       (filter did not match, no slot)
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        422
+      </code>
+    </td>
+    
+    <td>
+      mapped <code>
+        data
+      </code>
+      
+       fails the task's <code>
+        inputSchema
+      </code>
+      
+       — delivery stored <code>
+        rejected
+      </code>
+      
+       with <code>
+        reasonCode: 'bad-schema'
+      </code>
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        503
+      </code>
+    </td>
+    
+    <td>
+      storage failure creating the derived slot — delivery stays <code>
+        scheduled
+      </code>
+      
+       with <code>
+        reasonCode: 'storage-error'
+      </code>
+      
+      ; retries/reaper recover
+    </td>
+  </tr>
+</tbody>
+</table>
+
+Signature verification runs over the **raw body** (before JSON.parse):
+`generic` → `X-Sched-Signature-256: sha256=<hex>`; `github` →
+`X-Hub-Signature-256: sha256=<hex>`; `stripe` → `Stripe-Signature: t=<unix>,v1=<hex>[,v1=…]` over `<t>.<rawBody>` with a replay tolerance
+(`providerConfig.toleranceSeconds`, default 300 s); `telegram` → constant-time
+`X-Telegram-Bot-Api-Secret-Token`. A duplicate signature header is rejected.
+Delivery ids: `generic` — `X-Sched-Delivery-Id`, `github` — `X-GitHub-Delivery`,
+`stripe` — `event.id`, `telegram` — `update_id` (empty / >128 chars / outside
+`[A-Za-z0-9_.:-]` → 400). After rotation the previous secret is accepted only
+until `previousSecretExpiresAt`.
 
 ## Errors
 

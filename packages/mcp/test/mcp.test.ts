@@ -245,15 +245,22 @@ describe('product MCP over admin api', () => {
     expect(names).toEqual([
       'cancel_run',
       'create_schedule',
+      'create_token',
+      'create_webhook',
       'delete_run',
       'delete_schedule',
       'delete_task',
+      'delete_webhook',
       'get_run',
       'get_schedule',
       'get_task',
+      'get_webhook',
+      'list_deliveries',
       'list_runs',
       'list_schedules',
       'list_tasks',
+      'list_tokens',
+      'list_webhooks',
       'pause_queue',
       'pause_schedule',
       'pause_task',
@@ -261,8 +268,10 @@ describe('product MCP over admin api', () => {
       'resume_schedule',
       'resume_task',
       'retry_run',
+      'revoke_token',
       'trigger_task',
       'update_schedule',
+      'update_webhook',
     ]);
   });
 

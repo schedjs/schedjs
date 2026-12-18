@@ -879,6 +879,54 @@ also accepts `-1` = no container timeout (since daemon 0.11.0), mirroring the
 task-level run-deadline `-1`
 - **custom** — whatever your runner's config shape is — see [Custom runners](runners/custom)
 
+## Incoming webhooks (`webhooks[]`)
+
+A task may declare incoming webhooks — each one fires that task (a derived
+one-shot slot `wh:<webhookId>:<deliveryId>`) when an HTTP delivery with a valid
+provider signature arrives on the ingress listener (`--ingress-port`):
+
+```json
+{
+  "name": "deploy",
+  "schedules": [{ "interval": "every 5 minutes" }],
+  "config": { "url": "http://worker:3000/deploy" },
+  "webhooks": [
+    {
+      "provider": "github",
+      "dedupKey": "repo-push",
+      "secret": "${GITHUB_WEBHOOK_SECRET}",
+      "filter": [{ "path": "$.headers.x-github-event", "op": "equals", "value": "push" }],
+      "template": { "repo": "$.repository.name", "event": "push" },
+      "priority": 0
+    }
+  ]
+}
+```
+
+- `provider` — one of `generic | github | stripe | telegram` (anything else fails the load).
+- `dedupKey` — **required**, globally unique across the whole file; the webhook id is
+deterministic: `wh_<sha256(taskName NUL dedupKey)[:24]>`. File webhooks are
+`fileManaged: true`; runtime webhooks (`POST /webhooks`) use a random UUID and
+`dedupKey: null`.
+- `secret` / `previousSecret` — `${ENV_VAR}` placeholders are substituted **only** on
+the file-load path; an unset variable fails fast naming the variable (never the
+value). `POST /tasks` / `PATCH /webhooks` never substitute placeholders.
+- `filter` — AND-list of `{ path, op, value? }`; paths address `$.headers.<name>`
+(header names case-insensitive) or `$.body.<a.b>`; ops: `equals`, `in`, `exists`,
+`prefix`; a missing path evaluates to `false`.
+- `template` — JSON value where strings starting with `$.` resolve against the event
+**body** (paths `$.a.b`), other strings are literals; `null` passes the body through.
+The mapped result is validated against the task's `inputSchema` (mismatch → delivery
+`rejected` `bad-schema`, 422).
+- optional: `providerConfig` (`{ toleranceSeconds? }` for stripe, default 300),
+`priority` (default 0), `retry` (default `null` = inherit the task).
+
+Sync semantics: webhooks upsert by id; removed from the file → `disabled: true`,
+`disabledBy: 'sync'` (pending slots skipped `webhook-disabled` + deleted); returned →
+sync clears its own flag while an operator disable stays; runtime webhooks are never
+touched. Order on sync: removed webhooks are marked first, then `${ENV}` is resolved
+for the present ones only — a removed webhook whose env var is gone never breaks sync.
+
 ## Pause — two levels (AND semantics)
 
 Pause exists on **both** the task and the schedule. A schedule-fired run fires iff

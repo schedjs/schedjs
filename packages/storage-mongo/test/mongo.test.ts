@@ -20,6 +20,9 @@ describe('mongo adapter', () => {
       db.collection('sched_tasks').deleteMany({}),
       db.collection('sched_runs').deleteMany({}),
       db.collection('sched_schedules').deleteMany({}),
+      db.collection('sched_webhooks').deleteMany({}),
+      db.collection('sched_deliveries').deleteMany({}),
+      db.collection('sched_trigger_tokens').deleteMany({}),
     ]);
     storage = await createMongoStorage(db);
   });
@@ -138,6 +141,38 @@ describe('mongo adapter', () => {
       const listed = await storage2.listRuns({ limit: 10 });
       expect(listed).toHaveLength(10);
       expect(listed[0]!.startedAt.getTime()).toBeGreaterThan(listed[9]!.startedAt.getTime());
+    });
+  });
+
+  describe('webhook indexes (requirements:160 AC4)', () => {
+    it('creates unique indexes at open and a taskRuns.scheduleId index', { timeout: 30_000 }, async () => {
+      const db = client.db('sched-test');
+      await db.dropDatabase();
+      await createMongoStorage(db);
+      const keysOf = async (coll: string) =>
+        (await db.collection(coll).indexes()).map((i) => ({ key: i.key, unique: i.unique === true, partial: !!i.partialFilterExpression }));
+      const schedulesIdx = await keysOf('sched_schedules');
+      expect(schedulesIdx).toEqual(expect.arrayContaining([{ key: { id: 1 }, unique: true, partial: false }]));
+      const webhooksIdx = await keysOf('sched_webhooks');
+      expect(webhooksIdx).toEqual(
+        expect.arrayContaining([
+          { key: { id: 1 }, unique: true, partial: false },
+          { key: { taskName: 1 }, unique: false, partial: false },
+          { key: { dedupKey: 1 }, unique: true, partial: true },
+        ]),
+      );
+      const deliveriesIdx = await keysOf('sched_deliveries');
+      expect(deliveriesIdx).toEqual(
+        expect.arrayContaining([
+          { key: { webhookId: 1, deliveryId: 1 }, unique: true, partial: false },
+          { key: { webhookId: 1, receivedAt: -1 }, unique: false, partial: false },
+          { key: { scheduleId: 1 }, unique: false, partial: false },
+        ]),
+      );
+      const tokensIdx = await keysOf('sched_trigger_tokens');
+      expect(tokensIdx).toEqual(expect.arrayContaining([{ key: { tokenHash: 1 }, unique: true, partial: false }]));
+      const runsIdx = await keysOf('sched_runs');
+      expect(runsIdx).toEqual(expect.arrayContaining([{ key: { scheduleId: 1 }, unique: false, partial: false }]));
     });
   });
 

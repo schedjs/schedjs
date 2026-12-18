@@ -80,6 +80,7 @@ describe('openapi.json — route parity with the router', () => {
 
   it('covers the canonical endpoint list (docstring-parity)', () => {
     expect(Object.keys(SPEC.paths).sort()).toEqual([
+      '/deliveries',
       '/health',
       '/queue',
       '/queue/pause',
@@ -100,6 +101,15 @@ describe('openapi.json — route parity with the router', () => {
       '/tasks/{name}/pause',
       '/tasks/{name}/resume',
       '/tasks/{name}/run',
+      '/tokens',
+      '/tokens/{id}/revoke',
+      '/webhooks',
+      '/webhooks/{id}',
+      '/webhooks/{id}/disable',
+      '/webhooks/{id}/enable',
+      '/webhooks/{id}/pause',
+      '/webhooks/{id}/resume',
+      '/webhooks/{id}/rotate',
     ]);
   });
 
@@ -159,5 +169,30 @@ describe('openapi.json — response shapes match the server (F&F openapi-client 
     expect(sched.required).toEqual(['kind']);
     const props = sched.properties;
     for (const p of ['kind', 'cron', 'timezone', 'ms', 'at']) expect(props[p]).toBeDefined();
+  });
+
+  it('task:5566: three access-level securitySchemes + per-operation security', () => {
+    const schemes = Object.keys((SPEC as any).components.securitySchemes).sort();
+    expect(schemes).toEqual(['adminKey', 'devOpen', 'triggerToken']);
+    // global default is the admin key; health stays open; trigger run accepts admin OR trigger token
+    expect((SPEC as any).security).toEqual([{ adminKey: [] }]);
+    expect(op('/health', 'get').security).toEqual([]);
+    expect(op('/tasks/{name}/run', 'post').security).toEqual([{ adminKey: [] }, { triggerToken: [] }]);
+  });
+
+  it('task:5566: webhooks/tokens/deliveries schemas declare no secret values on read', () => {
+    const schemas = (SPEC as any).components.schemas;
+    const webhookProps = schemas.Webhook.properties;
+    expect(webhookProps.secret).toBeUndefined();
+    expect(webhookProps.previousSecret).toBeUndefined();
+    expect(webhookProps.hasSecret).toBeDefined();
+    expect(webhookProps.previousSecretExpiresAt).toBeDefined();
+    expect(schemas.Delivery.properties.runIds).toBeDefined();
+    expect(schemas.TriggerTokenCreated.properties.plaintext).toBeDefined();
+    for (const path of ['/webhooks', '/tokens', '/deliveries']) expect(SPEC.paths[path]).toBeDefined();
+    for (const action of ['rotate', 'pause', 'resume', 'disable', 'enable']) {
+      expect(SPEC.paths[`/webhooks/{id}/${action}`]).toBeDefined();
+    }
+    expect(SPEC.paths['/tokens/{id}/revoke']).toBeDefined();
   });
 });
