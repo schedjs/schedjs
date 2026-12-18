@@ -105,6 +105,8 @@ export class SchedWebhooks extends LitElement {
   declare error: string;
 
   private timer: ReturnType<typeof setInterval> | null = null;
+  private webhooksSeq = 0;
+  private deliveriesSeq = 0;
 
   constructor() {
     super();
@@ -132,20 +134,29 @@ export class SchedWebhooks extends LitElement {
     super.disconnectedCallback();
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    // never keep a rotated-in secret in a detached element
+    this.rotateId = null;
+    this.rotateSecret = '';
+    this.rotateError = '';
   }
 
   async load(): Promise<void> {
+    const seq = (this.webhooksSeq = (this.webhooksSeq ?? 0) + 1);
     try {
       const body = (await apiGet(this.base, `/webhooks?limit=${this.limit}`, this.token)) as { webhooks: WebhookRow[] };
+      if (seq !== this.webhooksSeq) return; // stale response (newer load/filter won)
       this.webhooks = body.webhooks ?? [];
-      await this.loadDeliveries();
       this.error = '';
     } catch (e) {
+      if (seq !== this.webhooksSeq) return;
       this.error = e instanceof Error ? e.message : String(e);
     }
+    // always refresh the journal too — a /webhooks failure must not freeze it
+    await this.loadDeliveries();
   }
 
   async loadDeliveries(): Promise<void> {
+    const seq = (this.deliveriesSeq = (this.deliveriesSeq ?? 0) + 1);
     try {
       const path = deliveriesQuery({
         limit: 50,
@@ -153,8 +164,10 @@ export class SchedWebhooks extends LitElement {
         status: this.statusFilter,
       });
       const body = (await apiGet(this.base, path, this.token)) as { deliveries: DeliveryRow[] };
+      if (seq !== this.deliveriesSeq) return; // a filter change superseded this request
       this.deliveries = body.deliveries ?? [];
     } catch (e) {
+      if (seq !== this.deliveriesSeq) return;
       this.error = e instanceof Error ? e.message : String(e);
     }
   }
@@ -283,7 +296,9 @@ export class SchedWebhooks extends LitElement {
                         ? html`<button class="btn mini resume-btn" @click=${() => void this.act(w.id, 'resume')}>resume</button>`
                         : html`<button class="btn mini pause-btn" @click=${() => void this.act(w.id, 'pause')}>pause</button>`}
                       ${w.disabled
-                        ? html`<button class="btn mini enable-btn" @click=${() => void this.act(w.id, 'enable')}>enable</button>`
+                        ? w.fileManaged
+                          ? html`<span class="muted" title="managed by tasks.json">in file</span>`
+                          : html`<button class="btn mini enable-btn" @click=${() => void this.act(w.id, 'enable')}>enable</button>`
                         : html`<button class="btn mini danger disable-btn" @click=${() => void this.act(w.id, 'disable')}>disable</button>`}
                       ${w.fileManaged
                         ? ''
@@ -302,7 +317,7 @@ export class SchedWebhooks extends LitElement {
             ? html`<button class="btn mini clear-wh" @click=${() => void this.selectWebhook(this.selectedWebhookId!)}>clear</button>`
             : ''}
           <span class="spacer"></span>
-          <select class="status-filter" .value=${this.statusFilter ?? ''} @change=${(e: Event) => void this.setStatusFilter((e.target as HTMLSelectElement).value)}>
+          <select class="status-filter" @change=${(e: Event) => void this.setStatusFilter((e.target as HTMLSelectElement).value)}>
             ${['', 'scheduled', 'dispatched', 'filtered', 'rejected', 'skipped', 'failed'].map(
               (s) => html`<option value=${s} ?selected=${(this.statusFilter ?? '') === s}>${s || 'all statuses'}</option>`,
             )}
@@ -320,10 +335,10 @@ export class SchedWebhooks extends LitElement {
                   (d) => d.id,
                   (d) => html`<tr>
                     <td>${fmt(d.receivedAt)}</td>
-                    <td><span title="${d.webhookId}">${d.deliveryId}</span></td>
+                    <td><span title="${d.webhookId}:${d.deliveryId}">${d.deliveryId.length > 24 ? `${d.deliveryId.slice(0, 24)}…` : d.deliveryId}</span></td>
                     <td><span class="badge ${d.status}">${d.status}</span></td>
                     <td>${d.reason ? html`${d.reason}${d.reasonCode ? html` <span class="digest">(${d.reasonCode})</span>` : ''}` : d.reasonCode ?? '—'}</td>
-                    <td><span class="digest" title="${d.payloadDigest}">${(d.payloadDigest ?? '').slice(0, 24)}…</span> <span class="digest">${d.payloadSize}B</span></td>
+                    <td><span class="digest" title="${d.payloadDigest}">${d.payloadDigest.length > 24 ? `${d.payloadDigest.slice(0, 24)}…` : d.payloadDigest}</span> <span class="digest">${d.payloadSize}B</span></td>
                     <td>${this.runLinks(d)}</td>
                   </tr>`,
                 )}

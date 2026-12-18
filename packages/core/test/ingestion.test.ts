@@ -287,6 +287,17 @@ describe('ingestion pipeline K3 (task:5562)', () => {
     expect(fresh.status).toBe(202);
   });
 
+  it('a storage failure on ingest answers 503 (never 500 with driver text)', async () => {
+    const storage = new MemoryStorage();
+    await seed(storage);
+    (storage as unknown as { getWebhook: () => Promise<never> }).getWebhook = async () => {
+      throw new Error('db down');
+    };
+    const res = await ingestWebhook(storage, makeReq(BODY));
+    expect(res.status).toBe(503);
+    expect(res.body).toEqual({ error: 'storage error' });
+  });
+
   it('carries webhook priority/retry onto the derived slot and blocks missing task only at tick', async () => {
     const storage = new MemoryStorage();
     await storage.createWebhook(

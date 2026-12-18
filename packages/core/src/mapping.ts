@@ -1,8 +1,9 @@
 /**
  * Declarative webhook mapping + filter grammar (K18, task:5559).
  *
- * Template: any JSON value. Strings starting with `$.` are path expressions
- * resolved against `event.body` only; every other string is a literal.
+ * Template: any JSON value. Strings starting with `$` are reserved: `$.a.b`
+ * is a path expression resolved against `event.body` only; any other `$`-prefixed
+ * string is a template syntax error (K18). Every other string is a literal.
  * Missing paths resolve to `undefined` (omitted from objects, `null` in arrays).
  * `null`/`undefined` template passes the body through unchanged.
  *
@@ -108,7 +109,11 @@ function resolveTemplateNode(node: unknown, body: unknown, pathPrefix: string): 
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
     const resolved = resolveTemplateNode(v, body, `${pathPrefix}.${k}`);
-    if (resolved !== undefined) out[k] = resolved;
+    if (resolved !== undefined) {
+      // defineProperty, not `out[k] = `: a template key `__proto__` (JSON.parse
+      // keeps it as an own key) must not mutate the output's prototype.
+      Object.defineProperty(out, k, { value: resolved, enumerable: true, writable: true, configurable: true });
+    }
   }
   return out;
 }

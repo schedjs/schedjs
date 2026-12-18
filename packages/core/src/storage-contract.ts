@@ -889,6 +889,13 @@ export function storageContractTests(api: ContractTestApi, name: string, make: (
         await expect(s.updateWebhook('nope', { paused: true })).resolves.toBeUndefined();
       });
 
+      it('updateWebhook of a deleted id does not resurrect the webhook', async () => {
+        await s.createWebhook(makeWebhook({ id: 'wh-1' }));
+        await s.deleteWebhook('wh-1');
+        await s.updateWebhook('wh-1', { paused: true });
+        expect(await s.getWebhook('wh-1')).toBeNull();
+      });
+
       it('deleteWebhook removes the webhook; unknown id is a no-op', async () => {
         await s.createWebhook(makeWebhook());
         await s.deleteWebhook('wh-1');

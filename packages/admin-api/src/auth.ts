@@ -23,15 +23,18 @@ export function newTokenPlaintext(): string {
 }
 
 function constantTimeEqualString(a: string, b: string): boolean {
-  const ba = Buffer.from(a);
-  const bb = Buffer.from(b);
-  return ba.length === bb.length && timingSafeEqual(ba, bb);
+  // Compare fixed-length digests: no length oracle on the admin key.
+  const da = createHash('sha256').update(a).digest();
+  const db = createHash('sha256').update(b).digest();
+  return timingSafeEqual(da, db);
 }
 
 function bearerOf(req: IncomingMessage): string | null {
   const header = req.headers.authorization;
-  if (typeof header !== 'string' || !header.startsWith('Bearer ')) return null;
-  const value = header.slice('Bearer '.length);
+  if (typeof header !== 'string') return null;
+  const m = /^bearer\s+(.+)$/i.exec(header); // RFC 7235: scheme is case-insensitive
+  if (!m) return null;
+  const value = m[1]!;
   return value.length > 0 ? value : null;
 }
 

@@ -217,6 +217,27 @@ const noContent = (res: import('node:http').ServerResponse): void => {
 
 const MAX_BODY = 1024 * 1024;
 
+/** True for a storage duplicate-key failure on the webhook dedupKey UNIQUE index. */
+function isDedupConflict(err: unknown): boolean {
+  const e = err as { code?: string | number; errno?: number; message?: string } | null;
+  if (e?.code === '23505' || e?.code === 'ER_DUP_ENTRY' || e?.errno === 1062 || e?.code === 11000) return true;
+  const msg = String(e?.message ?? '');
+  return /duplicate webhook dedupKey|uq_webhooks_dedup_key|webhooks\.dedup_key|webhooks_dedup_key/i.test(msg);
+}
+
+/** Serialize per-webhook operations in this process (rotation must read-modify-write atomically). */
+const webhookLocks = new Map<string, Promise<unknown>>();
+async function withWebhookLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
+  const prev = webhookLocks.get(id) ?? Promise.resolve();
+  const next = prev.catch(() => undefined).then(fn);
+  webhookLocks.set(id, next);
+  try {
+    return await next;
+  } finally {
+    if (webhookLocks.get(id) === next) webhookLocks.delete(id);
+  }
+}
+
 /** Read a request body as text, capped at 1 MB (admin api JSON is tiny). */
 function readBody(req: import('node:http').IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -320,6 +341,9 @@ export function createAdminApi(options: AdminApiOptions): AdminApi {
   const { storage } = options;
   const taskOps = options.taskOps ?? createTaskOps(storage);
   const apiKey = options.auth?.apiKey;
+  if (apiKey !== undefined && apiKey.length === 0) {
+    throw new Error('auth.apiKey must be a non-empty string (set SCHED_ADMIN_KEY or leave it unset for dev mode)');
+  }
   const clock = options.now ?? (() => new Date());
   const rotationTtlMs = options.webhookSecretRotationTtlMs ?? 24 * 60 * 60 * 1000;
   if (!apiKey) {
@@ -401,6 +425,10 @@ export function createAdminApi(options: AdminApiOptions): AdminApi {
         if (!task) return json(res, 404, { error: `task ${tokenTask} not found` });
         if (task.paused || task.disabled) return json(res, 403, { error: 'forbidden' });
         tokenAuth = auth.token;
+      }
+      // Defense in depth: a token-kind request can never fall through to other routes.
+      if (auth.kind === 'token' && tokenAuth === null) {
+        return json(res, 403, { error: 'forbidden' });
       }
 
       // --- trigger tokens (K12: admin-only; a token never reaches these) ---
@@ -530,14 +558,16 @@ export function createAdminApi(options: AdminApiOptions): AdminApi {
             dedupKey = body.dedupKey;
           }
           const now = clock();
+          const previousSecret = typeof body.previousSecret === 'string' ? body.previousSecret : null;
           const record: WebhookRecord = {
             id: randomUUID(),
             taskName: body.taskName,
             provider,
             providerConfig,
             secret: body.secret,
-            previousSecret: typeof body.previousSecret === 'string' ? body.previousSecret : null,
-            previousSecretExpiresAt: null,
+            previousSecret,
+            // an old secret supplied on create gets the same 24h grace as rotate (K13)
+            previousSecretExpiresAt: previousSecret !== null ? new Date(now.getTime() + rotationTtlMs) : null,
             filter,
             template,
             priority,
@@ -550,7 +580,12 @@ export function createAdminApi(options: AdminApiOptions): AdminApi {
             createdAt: now,
             updatedAt: now,
           };
-          await storage.createWebhook(record);
+          try {
+            await storage.createWebhook(record);
+          } catch (err) {
+            if (isDedupConflict(err)) throw new HttpError(400, `dedupKey '${record.dedupKey ?? ''}' is already in use`);
+            throw err;
+          }
           json(res, 201, { webhook: sanitizeWebhook(record) });
           return;
         }
@@ -581,7 +616,9 @@ export function createAdminApi(options: AdminApiOptions): AdminApi {
                 : { disabled: false, disabledBy: null, updatedAt: now };
         await storage.updateWebhook(id, patch);
         const merged: WebhookRecord = { ...webhook, ...patch };
-        await mirrorWebhookState(storage, merged, 'webhook-disabled');
+        // disable retires scheduled slots; pause/resume/enable only mirror the
+        // paused flag (enable never resurrects — mirror retire needs webhook.disabled)
+        await mirrorWebhookState(storage, merged, action === 'disable' ? 'webhook-disabled' : undefined);
         json(res, 200, { ok: true, webhook: sanitizeWebhook(merged) });
         return;
       }
@@ -621,7 +658,13 @@ export function createAdminApi(options: AdminApiOptions): AdminApi {
           for (const key of Object.keys(body)) {
             if (!allowed.has(key)) throw new HttpError(400, `unknown field "${key}"`);
           }
+          if (webhook.fileManaged && Object.keys(body).length > 0) {
+            // K15/K13: a file-managed webhook is declared by tasks.json — sync
+            // would overwrite any API edit (and secrets rotate only via file/env).
+            throw new HttpError(400, 'file-managed');
+          }
           const patch: Partial<WebhookRecord> = {};
+          const now = clock();
           if ('taskName' in body) {
             if (typeof body.taskName !== 'string' || body.taskName.length === 0) {
               throw new HttpError(400, 'taskName must be a non-empty string');
@@ -637,12 +680,23 @@ export function createAdminApi(options: AdminApiOptions): AdminApi {
               throw new HttpError(400, 'secret must be a non-empty string');
             }
             patch.secret = body.secret;
+            if (!('previousSecret' in body) && body.secret !== webhook.secret) {
+              // K13: a secret change is a rotation — keep the old value for 24h
+              patch.previousSecret = webhook.secret;
+              patch.previousSecretExpiresAt = new Date(now.getTime() + rotationTtlMs);
+            }
           }
           if ('previousSecret' in body) {
-            if (body.previousSecret !== null && typeof body.previousSecret !== 'string') {
-              throw new HttpError(400, 'previousSecret must be a string or null');
+            if (
+              body.previousSecret !== null &&
+              (typeof body.previousSecret !== 'string' || body.previousSecret.length === 0)
+            ) {
+              throw new HttpError(400, 'previousSecret must be a non-empty string or null');
             }
             patch.previousSecret = body.previousSecret;
+            if (body.previousSecret !== null && !('previousSecretExpiresAt' in body)) {
+              patch.previousSecretExpiresAt = new Date(now.getTime() + rotationTtlMs);
+            }
           }
           if ('previousSecretExpiresAt' in body) {
             if (body.previousSecretExpiresAt === null) patch.previousSecretExpiresAt = null;
@@ -671,17 +725,28 @@ export function createAdminApi(options: AdminApiOptions): AdminApi {
               patch.dedupKey = body.dedupKey;
             }
           }
-          patch.updatedAt = clock();
-          await storage.updateWebhook(id, patch);
+          patch.updatedAt = now;
+          try {
+            await storage.updateWebhook(id, patch);
+          } catch (err) {
+            if (isDedupConflict(err)) throw new HttpError(400, `dedupKey '${patch.dedupKey ?? ''}' is already in use`);
+            throw err;
+          }
           const updated = await storage.getWebhook(id);
           json(res, 200, { webhook: updated ? sanitizeWebhook(updated) : null });
           return;
         }
         if (method === 'DELETE') {
-          const webhook = await storage.getWebhook(id);
-          if (!webhook) return json(res, 404, { error: `webhook ${id} not found` });
-          await storage.deleteWebhook(id);
-          await mirrorWebhookState(storage, webhook, 'slot-deleted');
+          const outcome = await withWebhookLock(id, async () => {
+            const webhook = await storage.getWebhook(id);
+            if (!webhook) return 404;
+            // Mirror first: if the slot sweep throws, the webhook row still exists
+            // for a retry (mirror is idempotent). Deleting first would strand slots.
+            await mirrorWebhookState(storage, webhook, 'slot-deleted');
+            await storage.deleteWebhook(id);
+            return 204;
+          });
+          if (outcome === 404) return json(res, 404, { error: `webhook ${id} not found` });
           noContent(res);
           return;
         }
@@ -702,7 +767,7 @@ export function createAdminApi(options: AdminApiOptions): AdminApi {
           filter.status = status as import('@schedjs/core').DeliveryStatus;
         }
         const limit = num(url.searchParams.get('limit'));
-        if (limit !== undefined) filter.limit = limit;
+        if (limit !== undefined) filter.limit = Math.min(Math.max(1, limit), 1000);
         const offset = num(url.searchParams.get('offset'));
         if (offset !== undefined) filter.offset = offset;
         const deliveries = await storage.listDeliveries(filter);
@@ -710,7 +775,8 @@ export function createAdminApi(options: AdminApiOptions): AdminApi {
         for (const d of deliveries) {
           const runIds: string[] = [];
           if (d.scheduleId !== null) {
-            for (let off = 0; ; off += 500) {
+            // bounded projection: 20 pages × 500 = 10k runs per delivery is plenty
+            for (let pageNo = 0, off = 0; pageNo < 20; pageNo++, off += 500) {
               const page = await storage.listRuns({ scheduleId: d.scheduleId, limit: 500, offset: off });
               for (const run of page) runIds.push(run.id);
               if (page.length < 500) break;
@@ -740,17 +806,24 @@ export function createAdminApi(options: AdminApiOptions): AdminApi {
         if (typeof secret !== 'string' || secret.length === 0) {
           throw new HttpError(400, 'secret must be a non-empty string');
         }
-        // one write: new secret + old as previousSecret + its expiry (K13)
-        const now = clock();
-        const expiresAt = new Date(now.getTime() + rotationTtlMs);
-        await storage.updateWebhook(id, {
-          secret,
-          previousSecret: webhook.secret,
-          previousSecretExpiresAt: expiresAt,
-          updatedAt: now,
+        // one write: new secret + old as previousSecret + its expiry (K13);
+        // serialized per webhook so two concurrent rotates cannot drop the chain.
+        const outcome = await withWebhookLock(id, async () => {
+          const fresh = await storage.getWebhook(id);
+          if (!fresh) return { status: 404, body: { error: `webhook ${id} not found` } };
+          if (fresh.fileManaged) return { status: 400, body: { error: 'file-managed' } };
+          const now = clock();
+          const expiresAt = new Date(now.getTime() + rotationTtlMs);
+          await storage.updateWebhook(id, {
+            secret,
+            previousSecret: fresh.secret,
+            previousSecretExpiresAt: expiresAt,
+            updatedAt: now,
+          });
+          const updated = await storage.getWebhook(id);
+          return { status: 200, body: { webhook: updated ? sanitizeWebhook(updated) : null } };
         });
-        const updated = await storage.getWebhook(id);
-        json(res, 200, { webhook: updated ? sanitizeWebhook(updated) : null });
+        json(res, outcome.status, outcome.body);
         return;
       }
         // --- queue pause (R2) ---
@@ -1084,7 +1157,9 @@ export function createAdminApi(options: AdminApiOptions): AdminApi {
             if (tokenAuth) {
               // best-effort: lastUsedAt must never block the trigger response
               const tokenId = tokenAuth.id;
-              void storage.touchTriggerToken(tokenId, clock()).catch(() => {});
+              void storage.touchTriggerToken(tokenId, clock()).catch((err: unknown) => {
+                console.warn('[sched] touchTriggerToken failed:', err instanceof Error ? err.message : String(err));
+              });
             }
             json(res, 200, { run });
             return;

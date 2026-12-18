@@ -342,9 +342,9 @@ export function createDaemon(options: DaemonOptions): Daemon {
     getAdminApi: () => adminApi,
     getIngressServer: () => ingressServer?.server,
     async start() {
-      await startAdmin();
-      await startIngress();
-      const defs = await loadTasksJson(options.tasksPath);
+      try {
+        await startAdmin();
+        const defs = await loadTasksJson(options.tasksPath);
       const registered = new Set(Object.keys(runners));
       for (const def of defs) {
         const name = def.runner ?? 'http';
@@ -372,11 +372,21 @@ export function createDaemon(options: DaemonOptions): Daemon {
       // first tick cannot claim anything.
       if (startPaused) engine.pause(processStartedAt, { startPaused: true });
       engine.start();
-      const syncIntervalMs = options.syncIntervalMs ?? 60_000;
-      if (syncIntervalMs > 0) {
-        syncTimer = setInterval(() => {
-          void daemon.runSyncOnce();
-        }, syncIntervalMs);
+      // Ingress listens only after the tasks.json webhooks are synced: a hook
+      // POST arriving before sync used to hit a not-yet-existing webhook (401,
+      // event silently lost) — K3 payloads must land on a ready config.
+      await startIngress();
+        const syncIntervalMs = options.syncIntervalMs ?? 60_000;
+        if (syncIntervalMs > 0) {
+          syncTimer = setInterval(() => {
+            void daemon.runSyncOnce();
+          }, syncIntervalMs);
+        }
+      } catch (err) {
+        // a failed start (bad tasks.json, port in use) must not leak the admin
+        // server / engine / sqlite handle it already opened
+        daemon.stop();
+        throw err;
       }
     },
     async runSyncOnce() {
@@ -387,9 +397,17 @@ export function createDaemon(options: DaemonOptions): Daemon {
       syncTimer = null;
       engine.stop();
       if (adminServer) adminServer.close();
-      if (ingressServer) void ingressServer.close();
-      // external storage is owned by the caller — only close the sqlite we created
-      if (db) db.close();
+      // external storage is owned by the caller — only close the sqlite we created.
+      // Close it AFTER the ingress server finishes in-flight hook handlers.
+      const closeDb = () => {
+        try {
+          db?.close();
+        } catch {
+          // stop() is idempotent — a second call (or a failed start's cleanup) finds it closed
+        }
+      };
+      if (ingressServer) void ingressServer.close().then(closeDb, closeDb);
+      else closeDb();
     },
   };
   return daemon;

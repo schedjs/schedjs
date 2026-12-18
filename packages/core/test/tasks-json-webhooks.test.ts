@@ -101,6 +101,21 @@ describe('tasks.json webhooks[] (task:5551)', () => {
     );
   });
 
+  it('rejects an empty previousSecret string or unknown providerConfig key', () => {
+    expect(() => toWebhooks([baseTask('t', [wh({ providerConfig: { toleranceSecond: 5 } })])], NOON)).toThrow(
+      /providerConfig/,
+    );
+    expect(() => toWebhooks([baseTask('t', [wh({ previousSecret: '' })])], NOON)).toThrow(/previousSecret/);
+  });
+
+  it('toTasks rejects a duplicate dedupKey across tasks (whole-file validation)', () => {
+    const defs = [
+      baseTask('a', [wh({ dedupKey: 'shared' })]),
+      baseTask('b', [wh({ dedupKey: 'shared' })]),
+    ];
+    expect(() => toTasks(defs, NOON)).toThrow(/dedupKey/);
+  });
+
   it('rejects bad secret/providerConfig/priority/retry shapes', () => {
     expect(() => toWebhooks([baseTask('t', [wh({ secret: undefined })])], NOON)).toThrow(/secret/);
     expect(() => toWebhooks([baseTask('t', [wh({ previousSecret: 42 })])], NOON)).toThrow(/previousSecret/);

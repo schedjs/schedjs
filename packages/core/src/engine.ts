@@ -1130,15 +1130,25 @@ export function createEngine(config: EngineConfig): Engine {
    * `scheduled → dispatched` + payload trim to ≤64 KB in the same patch. No-op
    * for missing deliveries or non-`wh:` slots.
    */
-  async function markDerivedSlotDispatched(scheduleId: string): Promise<void> {
+  async function markDerivedSlotDispatched(scheduleId: string): Promise<boolean> {
     const parsed = parseDerivedSlotId(scheduleId);
-    if (!parsed) return;
+    if (!parsed) return true;
     const d = await storage.getDeliveryByKey(parsed.webhookId, parsed.deliveryId);
-    if (!d || d.status !== 'scheduled') return;
-    await storage.updateDelivery(d.id, {
-      expect: 'scheduled',
-      patch: { status: 'dispatched', payload: truncatePayload(d.payload) },
-    });
+    if (!d) return true; // K7: no delivery — the CAS is a no-op, dispatch continues
+    if (d.status === 'scheduled') {
+      const ok = await storage.updateDelivery(d.id, {
+        expect: 'scheduled',
+        patch: { status: 'dispatched', payload: truncatePayload(d.payload) },
+      });
+      if (ok) return true;
+      // Lost a CAS race: proceed only if the delivery is now dispatched (another
+      // dispatch / at-least-once re-fire); a terminal or vanished delivery must
+      // not fire a run.
+      const fresh = await storage.getDeliveryByKey(parsed.webhookId, parsed.deliveryId);
+      return fresh === null || fresh.status === 'dispatched';
+    }
+    // K8 at-least-once: a slot re-fired after a crash keeps status dispatched.
+    return d.status === 'dispatched';
   }
 
   /**
@@ -1150,7 +1160,7 @@ export function createEngine(config: EngineConfig): Engine {
     if (parsed) {
       const d = await storage.getDeliveryByKey(parsed.webhookId, parsed.deliveryId);
       if (d && d.status === 'scheduled') {
-        await storage.updateDelivery(d.id, {
+        const ok = await storage.updateDelivery(d.id, {
           expect: 'scheduled',
           patch: {
             status: 'failed',
@@ -1159,6 +1169,13 @@ export function createEngine(config: EngineConfig): Engine {
             payload: truncatePayload(d.payload),
           },
         });
+        if (!ok) {
+          const fresh = await storage.getDeliveryByKey(parsed.webhookId, parsed.deliveryId);
+          if (fresh && fresh.status === 'scheduled') return; // CAS lost without a transition — retry next tick
+          if (fresh && fresh.status === 'dispatched') return; // in-flight run owns the slot (K8)
+        }
+      } else if (d && d.status === 'dispatched') {
+        return; // in-flight run owns the slot (K8)
       }
     }
     await storage.deleteSchedule(schedule.id);
@@ -1176,8 +1193,15 @@ export function createEngine(config: EngineConfig): Engine {
   ): Promise<void> {
     const parsed = parseDerivedSlotId(schedule.id);
     if (parsed) {
-      const d = await storage.getDeliveryByKey(parsed.webhookId, parsed.deliveryId);
-      if (d) {
+      // Re-read + retry on a lost CAS so the terminal payload trim / failed
+      // status is not silently dropped (K5).
+      let finalized = false;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const d = await storage.getDeliveryByKey(parsed.webhookId, parsed.deliveryId);
+        if (!d) {
+          finalized = true;
+          break;
+        }
         const patch: Partial<DeliveryRecord> = {};
         const trimmed = truncatePayload(d.payload);
         if (trimmed !== d.payload) patch.payload = trimmed;
@@ -1185,10 +1209,16 @@ export function createEngine(config: EngineConfig): Engine {
           patch.status = 'failed';
           if (opts.error) patch.reason = opts.error;
         }
-        if (Object.keys(patch).length > 0) {
-          await storage.updateDelivery(d.id, { expect: d.status, patch });
+        if (Object.keys(patch).length === 0) {
+          finalized = true;
+          break;
+        }
+        if (await storage.updateDelivery(d.id, { expect: d.status, patch })) {
+          finalized = true;
+          break;
         }
       }
+      if (!finalized) fire({ type: 'error', message: `derived slot ${schedule.id}: finalize CAS lost 3 times` });
     }
     if (opts.retire) await storage.deleteSchedule(schedule.id);
   }
@@ -1266,7 +1296,7 @@ export function createEngine(config: EngineConfig): Engine {
     // Webhook derived-slot dispatch transition (K7, task:5554): CAS
     // scheduled→dispatched before the run is created; no-op without a delivery.
     if (schedule.id.startsWith('wh:')) {
-      await markDerivedSlotDispatched(schedule.id);
+      if (!(await markDerivedSlotDispatched(schedule.id))) return;
     }
 
     // missed-slot: a schedule with history dispatching way past its slot means
@@ -1543,10 +1573,15 @@ export function createEngine(config: EngineConfig): Engine {
         if (page.length < 100) break;
       }
       for (const d of stale) {
-        if (await storage.getSchedule(d.scheduleId!)) continue;
-        const webhook = await storage.getWebhook(d.webhookId);
-        if (!webhook) continue; // orphan delivery (webhook gone) — pruneDerivedSlots will handle leftovers
-        await storage.createDerivedSlot(buildDerivedSlot(webhook, d.deliveryId, d.data, now));
+        try {
+          if (await storage.getSchedule(d.scheduleId!)) continue;
+          const webhook = await storage.getWebhook(d.webhookId);
+          if (!webhook) continue; // orphan delivery (webhook gone) — pruneDerivedSlots will handle leftovers
+          await storage.createDerivedSlot(buildDerivedSlot(webhook, d.deliveryId, d.data, now));
+        } catch (err) {
+          // one failing delivery must not abort the rest of the recovery batch
+          fire({ type: 'error', message: err instanceof Error ? err.message : String(err) });
+        }
       }
     } catch (err) {
       fire({ type: 'error', message: err instanceof Error ? err.message : String(err) });
@@ -1965,14 +2000,20 @@ export async function expirePreviousSecrets(storage: Storage, now: Date): Promis
     }
     if (page.length < 100) break;
   }
+  let cleared = 0;
   for (const id of expiredIds) {
+    // Re-read before clearing: a concurrent rotation may have written a fresh
+    // previousSecret + future expiry between the collect pass and the clear.
+    const fresh = await storage.getWebhook(id);
+    if (!fresh || fresh.previousSecretExpiresAt === null || fresh.previousSecretExpiresAt > now) continue;
     await storage.updateWebhook(id, {
       previousSecret: null,
       previousSecretExpiresAt: null,
       updatedAt: now,
     });
+    cleared += 1;
   }
-  return expiredIds.length;
+  return cleared;
 }
 
 /**
@@ -2050,7 +2091,7 @@ export function parseDerivedSlotId(scheduleId: string): { webhookId: string; del
 export async function mirrorWebhookState(
   storage: Storage,
   webhook: WebhookRecord,
-  reasonCode: 'webhook-disabled' | 'slot-deleted' = 'webhook-disabled',
+  reasonCode?: 'webhook-disabled' | 'slot-deleted',
 ): Promise<void> {
   const deliveries: DeliveryRecord[] = [];
   for (let offset = 0; ; offset += 100) {
@@ -2076,6 +2117,8 @@ export async function mirrorWebhookState(
           },
         });
       }
+      // deleteSchedule is idempotent; completeScheduleRun still finalizes the
+      // delivery from its schedule snapshot even if the slot row is gone.
       await storage.deleteSchedule(d.scheduleId);
     }
     return;

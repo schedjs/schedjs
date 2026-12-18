@@ -170,6 +170,25 @@ describe('syncTasks webhooks (task:5553)', () => {
     expect((await storage.getWebhook(id))!.disabledBy).toBe('sync');
   });
 
+  it('an empty env var fails fast naming the variable (empty HMAC key is never accepted)', async () => {
+    await expect(
+      syncTasks(new MemoryStorage(), [taskWithWebhook([decl({ secret: '${EMPTY_VAR}' })])], NOW, {
+        EMPTY_VAR: '',
+      } as NodeJS.ProcessEnv),
+    ).rejects.toThrow(/EMPTY_VAR/);
+  });
+
+  it('sync rotates a changed file secret: old value becomes previousSecret with a 24h expiry', async () => {
+    const storage = new MemoryStorage();
+    const id = webhookIdFor('deploy', 'repo-push');
+    await syncTasks(storage, [taskWithWebhook([decl({ secret: 'old-secret' })])], NOW, {});
+    await syncTasks(storage, [taskWithWebhook([decl({ secret: 'new-secret' })])], NOW, {});
+    const w = (await storage.getWebhook(id))!;
+    expect(w.secret).toBe('new-secret');
+    expect(w.previousSecret).toBe('old-secret');
+    expect(w.previousSecretExpiresAt).toEqual(new Date(NOW.getTime() + 24 * 60 * 60 * 1000));
+  });
+
   it('env failure on a present webhook: rejects naming var, present state unchanged', async () => {
     const storage = new MemoryStorage();
     const id = webhookIdFor('deploy', 'repo-push');

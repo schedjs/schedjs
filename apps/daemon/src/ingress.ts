@@ -144,13 +144,13 @@ export function createIngressServer(options: IngressServerOptions): IngressServe
     try {
       for await (const chunk of req) {
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
-        total += buf.length;
-        if (total > maxBodyBytes) {
-          // streaming cap: stop buffering, refuse, drop the rest of the stream
+        // check BEFORE buffering: a chunk must not be pushed past the cap
+        if (total + buf.length > maxBodyBytes) {
           sendJson(res, 413, { error: 'payload too large' }, { connection: 'close' });
           req.resume();
           return null;
         }
+        total += buf.length;
         chunks.push(buf);
       }
     } catch {
@@ -172,7 +172,8 @@ export function createIngressServer(options: IngressServerOptions): IngressServe
 
     const match = method === 'POST' ? /^\/hooks\/([^/]+)$/.exec(pathname) : null;
     if (!match) {
-      sendJson(res, 404, { error: 'not found' });
+      sendJson(res, 404, { error: 'not found' }, { connection: 'close' });
+      req.resume(); // drain any body so keep-alive sockets stay in sync
       return;
     }
     let hookId: string;

@@ -61,6 +61,21 @@ export async function ingestWebhook(
   req: IngestRequest,
   options: IngestOptions = {},
 ): Promise<IngestResponse> {
+  try {
+    return await ingestWebhookUnsafe(storage, req, options);
+  } catch (err) {
+    // K19/K20: a storage failure on ingest is a 503 (never a 500 with driver
+    // text); a client retry is idempotent. Log only the message — no secrets.
+    console.warn('[sched] webhook ingest storage error:', err instanceof Error ? err.message : String(err));
+    return { status: 503, body: { error: 'storage error' } };
+  }
+}
+
+async function ingestWebhookUnsafe(
+  storage: Storage,
+  req: IngestRequest,
+  options: IngestOptions,
+): Promise<IngestResponse> {
   const now = req.now ?? options.now?.() ?? new Date();
   const webhook = await storage.getWebhook(req.hookId);
 
@@ -176,7 +191,8 @@ export async function ingestWebhook(
   // stays scheduled with reasonCode 'storage-error' (CAS patch) — retry/reaper recover.
   try {
     await storage.createDerivedSlot(buildDerivedSlot(webhook, deliveryId, data ?? null, now));
-  } catch {
+  } catch (err) {
+    console.warn('[sched] webhook slot creation failed:', err instanceof Error ? err.message : String(err));
     await storage.updateDelivery(delivery.id, {
       expect: 'scheduled',
       patch: { reasonCode: 'storage-error', reason: 'storage error' },

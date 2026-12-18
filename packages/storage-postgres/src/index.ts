@@ -625,7 +625,7 @@ const MIGRATIONS: Array<{ version: number; up: Array<string | ((pool: Pool) => P
         template_json             TEXT,
         priority                  INT          NOT NULL DEFAULT 0,
         retry_json                TEXT,
-        dedup_key                 VARCHAR(255) UNIQUE,
+        dedup_key                 VARCHAR(255) CONSTRAINT uq_webhooks_dedup_key UNIQUE,
         paused                    BOOLEAN      NOT NULL DEFAULT false,
         disabled                  BOOLEAN      NOT NULL DEFAULT false,
         disabled_by               VARCHAR(16),
@@ -724,6 +724,53 @@ export async function createPostgresStorage(pool: Pool): Promise<Storage> {
     const res = await pool.query(`SELECT * FROM webhooks WHERE id = $1`, [id]);
     const row = res.rows[0] as WebhookRow | undefined;
     return row ? rowToWebhook(row) : null;
+  }
+
+  const WEBHOOK_COLUMNS: Record<string, { col: string; val: (v: unknown) => string | number | boolean | null }> = {
+    taskName: { col: 'task_name', val: (v) => v as string },
+    provider: { col: 'provider', val: (v) => v as string },
+    providerConfig: { col: 'provider_config', val: (v) => JSON.stringify(v ?? {}) },
+    secret: { col: 'secret', val: (v) => v as string },
+    previousSecret: { col: 'previous_secret', val: (v) => (v as string | null) ?? null },
+    previousSecretExpiresAt: { col: 'previous_secret_expires_at', val: (v) => epoch(v as Date | null) },
+    filter: { col: 'filter_json', val: (v) => jsonString(v) },
+    template: { col: 'template_json', val: (v) => jsonString(v) },
+    priority: { col: 'priority', val: (v) => v as number },
+    retry: { col: 'retry_json', val: (v) => (v === null || v === undefined ? null : JSON.stringify(v)) },
+    dedupKey: { col: 'dedup_key', val: (v) => (v as string | null) ?? null },
+    paused: { col: 'paused', val: (v) => Boolean(v) },
+    disabled: { col: 'disabled', val: (v) => Boolean(v) },
+    disabledBy: { col: 'disabled_by', val: (v) => (v as string | null) ?? null },
+    fileManaged: { col: 'file_managed', val: (v) => Boolean(v) },
+    updatedAt: { col: 'updated_at', val: (v) => (v as Date).getTime() },
+  };
+  const DELIVERY_COLUMNS: Record<string, { col: string; val: (v: unknown) => string | number | null }> = {
+    webhookId: { col: 'webhook_id', val: (v) => v as string },
+    deliveryId: { col: 'delivery_id', val: (v) => v as string },
+    receivedAt: { col: 'received_at', val: (v) => (v as Date).getTime() },
+    status: { col: 'status', val: (v) => v as string },
+    reason: { col: 'reason', val: (v) => (v as string | null) ?? null },
+    reasonCode: { col: 'reason_code', val: (v) => (v as string | null) ?? null },
+    payloadDigest: { col: 'payload_digest', val: (v) => v as string },
+    payloadSize: { col: 'payload_size', val: (v) => v as number },
+    payload: { col: 'payload', val: (v) => v as string },
+    scheduleId: { col: 'schedule_id', val: (v) => (v as string | null) ?? null },
+    data: { col: 'data', val: (v) => jsonString(v) },
+  };
+  function buildSets(
+    map: Record<string, { col: string; val: (v: unknown) => string | number | boolean | null }>,
+    patch: Record<string, unknown>,
+  ): { sets: string[]; params: Array<string | number | boolean | null> } {
+    const sets: string[] = [];
+    const params: Array<string | number | boolean | null> = [];
+    for (const [key, value] of Object.entries(patch)) {
+      if (key === 'id' || value === undefined) continue;
+      const spec = map[key];
+      if (!spec) continue;
+      params.push(spec.val(value));
+      sets.push(`${spec.col} = $${params.length}`);
+    }
+    return { sets, params };
   }
 
   async function upsertWebhookRow(w: WebhookRecord): Promise<void> {
@@ -1127,13 +1174,8 @@ export async function createPostgresStorage(pool: Pool): Promise<Storage> {
 
     // --- incoming webhooks ---
     async createWebhook(webhook) {
-      if (webhook.dedupKey !== null) {
-        const res = await pool.query(`SELECT id FROM webhooks WHERE dedup_key = $1`, [webhook.dedupKey]);
-        const conflict = res.rows[0] as { id: string } | undefined;
-        if (conflict && conflict.id !== webhook.id) {
-          throw new Error(`duplicate webhook dedupKey: ${webhook.dedupKey}`);
-        }
-      }
+      // ON CONFLICT (id) only handles the primary key; a dedupKey held by another
+      // id trips UNIQUE(dedup_key) and rejects (no pre-scan race, no merge).
       await upsertWebhookRow(webhook);
     },
 
@@ -1142,18 +1184,10 @@ export async function createPostgresStorage(pool: Pool): Promise<Storage> {
     },
 
     async updateWebhook(id, patch) {
-      const row = await loadWebhook(id);
-      if (!row) return; // idempotent no-op
-      const { id: _id, ...rest } = patch; // id is the identity, never patchable
-      const merged = { ...row, ...rest, id };
-      if (merged.dedupKey !== null && merged.dedupKey !== row.dedupKey) {
-        const res = await pool.query(`SELECT id FROM webhooks WHERE dedup_key = $1`, [merged.dedupKey]);
-        const conflict = res.rows[0] as { id: string } | undefined;
-        if (conflict && conflict.id !== id) {
-          throw new Error(`duplicate webhook dedupKey: ${merged.dedupKey}`);
-        }
-      }
-      await upsertWebhookRow(merged);
+      const { sets, params } = buildSets(WEBHOOK_COLUMNS, patch as Record<string, unknown>);
+      if (sets.length === 0) return;
+      params.push(id);
+      await pool.query(`UPDATE webhooks SET ${sets.join(', ')} WHERE id = $${params.length}`, params);
     },
 
     async deleteWebhook(id) {
@@ -1215,16 +1249,15 @@ export async function createPostgresStorage(pool: Pool): Promise<Storage> {
     },
 
     async updateDelivery(id, cas) {
-      const existing = await loadDelivery(id);
-      if (!existing) return false;
-      const { id: _id, ...rest } = cas.patch; // id is the identity, never patchable
-      const merged = { ...existing, ...rest, id };
+      const { sets, params } = buildSets(DELIVERY_COLUMNS, cas.patch as Record<string, unknown>);
+      if (sets.length === 0) {
+        const res = await pool.query(`SELECT 1 FROM deliveries WHERE id = $1 AND status = $2`, [id, cas.expect]);
+        return (res.rowCount ?? 0) > 0;
+      }
+      params.push(id, cas.expect);
       const res = await pool.query(
-        `UPDATE deliveries SET
-           webhook_id = $1, delivery_id = $2, received_at = $3, status = $4, reason = $5, reason_code = $6,
-           payload_digest = $7, payload_size = $8, payload = $9, schedule_id = $10, data = $11
-         WHERE id = $12 AND status = $13`,
-        [...deliveryValues(merged), id, cas.expect],
+        `UPDATE deliveries SET ${sets.join(', ')} WHERE id = $${params.length - 1} AND status = $${params.length}`,
+        params,
       );
       return res.rowCount === 1;
     },

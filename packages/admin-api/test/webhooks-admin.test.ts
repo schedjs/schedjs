@@ -148,6 +148,8 @@ describe('admin api — webhooks CRUD + deliveries (task:5563)', () => {
     expect(webhook.priority).toBe(5);
     const stored = (await storage.getWebhook('wh-1'))!;
     expect(stored.secret).toBe('new-secret');
+    expect(stored.previousSecret).toBe('old-secret'); // PATCH secret = K13 rotation
+    expect(stored.previousSecretExpiresAt).toEqual(new Date(NOW.getTime() + 24 * 60 * 60 * 1000));
     expect(stored.template).toEqual({ x: '$.y' });
 
     expect((await patch({ provider: 'nope' })).status).toBe(400);
@@ -238,6 +240,36 @@ describe('admin api — webhooks CRUD + deliveries (task:5563)', () => {
 
     expect((await fetch(`${base}/deliveries?status=bogus`)).status).toBe(400);
     expect((await fetch(`${base}/deliveries`, { method: 'POST' })).status).toBe(405);
+  });
+
+  it('PATCH /webhooks/:id rejects secret fields for a file-managed webhook (400 file-managed)', async () => {
+    const storage = new MemoryStorage();
+    await storage.createWebhook(makeWebhook({ id: 'wh-file', secret: 'file-secret', fileManaged: true }));
+    const { base } = await startApi(storage);
+    const res = await fetch(`${base}/webhooks/wh-file`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ secret: 'hijack' }),
+    });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toBe('file-managed');
+    expect((await storage.getWebhook('wh-file'))!.secret).toBe('file-secret');
+  });
+
+  it('POST /webhooks with previousSecret gives it the 24h expiry window', async () => {
+    const storage = new MemoryStorage();
+    const { base } = await startApi(storage);
+    const res = await post(base, '/webhooks', {
+      taskName: 'deploy',
+      provider: 'generic',
+      secret: 'new',
+      previousSecret: 'old',
+    });
+    expect(res.status).toBe(201);
+    const body = (await res.json()) as { webhook: { previousSecretExpiresAt: string } };
+    expect(body.webhook.previousSecretExpiresAt).toBe(
+      new Date(NOW.getTime() + 24 * 60 * 60 * 1000).toISOString(),
+    );
   });
 
   it('admin API has no ingress route: POST /hooks/:id → 404', async () => {

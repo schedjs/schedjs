@@ -88,12 +88,16 @@ function verifyHexHmac(headerName: string, input: WebhookVerifyInput, now: Date)
   const value = hdr.value!;
   if (!value.startsWith('sha256=')) return { ok: false, reason: 'bad-format' };
   const provided = value.slice('sha256='.length);
+  if (!/^[0-9a-f]{64}$/i.test(provided)) return { ok: false, reason: 'bad-format' };
   const raw = Buffer.from(input.rawBody);
+  // Evaluate every candidate (current + previous) before deciding, so a timing
+  // observer cannot tell which secret matched.
+  let matched = false;
   for (const secret of candidateSecrets(input, now)) {
     const expected = createHmac('sha256', secret).update(raw).digest();
-    if (hexEquals(expected, provided)) return { ok: true };
+    if (hexEquals(expected, provided)) matched = true;
   }
-  return { ok: false, reason: 'bad-signature' };
+  return matched ? { ok: true } : { ok: false, reason: 'bad-signature' };
 }
 
 function verifyStripe(input: WebhookVerifyInput, now: Date): WebhookVerifyResult {
@@ -114,7 +118,7 @@ function verifyStripe(input: WebhookVerifyInput, now: Date): WebhookVerifyResult
       v1s.push(v);
     }
   }
-  if (t === null || v1s.length === 0 || !/^\d+$/.test(t)) return { ok: false, reason: 'bad-format' };
+  if (t === null || v1s.length === 0 || !/^\d{1,12}$/.test(t)) return { ok: false, reason: 'bad-format' };
   const tolerance = input.providerConfig?.toleranceSeconds ?? DEFAULT_STRIPE_TOLERANCE_SECONDS;
   if (Math.abs(Math.floor(now.getTime() / 1000) - Number(t)) > tolerance) {
     return { ok: false, reason: 'stale-timestamp' };
@@ -134,10 +138,11 @@ function verifyTelegram(input: WebhookVerifyInput, now: Date): WebhookVerifyResu
   if (hdr.kind === 'missing') return { ok: false, reason: 'missing-header' };
   if (hdr.kind === 'duplicate') return { ok: false, reason: 'duplicate-header' };
   const provided = hdr.value!;
+  let matched = false;
   for (const secret of candidateSecrets(input, now)) {
-    if (stringEquals(provided, secret)) return { ok: true };
+    if (stringEquals(provided, secret)) matched = true;
   }
-  return { ok: false, reason: 'bad-signature' };
+  return matched ? { ok: true } : { ok: false, reason: 'bad-signature' };
 }
 
 type ProviderVerifier = (input: WebhookVerifyInput, now: Date) => WebhookVerifyResult;

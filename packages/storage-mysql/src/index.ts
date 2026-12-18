@@ -644,17 +644,18 @@ const MIGRATIONS: Array<{ version: number; up: MigrationStep[] }> = [
         secret                    TEXT         NOT NULL,
         previous_secret           TEXT,
         previous_secret_expires_at BIGINT,
-        filter_json               TEXT,
-        template_json             TEXT,
+        filter_json               MEDIUMTEXT,
+        template_json             MEDIUMTEXT,
         priority                  INT          NOT NULL DEFAULT 0,
         retry_json                TEXT,
-        dedup_key                 VARCHAR(255) UNIQUE,
+        dedup_key                 VARCHAR(255),
         paused                    TINYINT(1)   NOT NULL DEFAULT 0,
         disabled                  TINYINT(1)   NOT NULL DEFAULT 0,
         disabled_by               VARCHAR(16),
         file_managed              TINYINT(1)   NOT NULL DEFAULT 1,
         created_at                BIGINT       NOT NULL,
         updated_at                BIGINT       NOT NULL,
+        UNIQUE KEY uq_webhooks_dedup_key (dedup_key),
         KEY idx_webhooks_task_name (task_name)
       )`,
       `CREATE TABLE IF NOT EXISTS deliveries (
@@ -669,7 +670,7 @@ const MIGRATIONS: Array<{ version: number; up: MigrationStep[] }> = [
         payload_size   INT          NOT NULL,
         payload        MEDIUMTEXT   NOT NULL,
         schedule_id    VARCHAR(255),
-        data           TEXT,
+        data           MEDIUMTEXT,
         UNIQUE KEY uq_deliveries_webhook_delivery (webhook_id, delivery_id),
         KEY idx_deliveries_webhook_received (webhook_id, received_at),
         KEY idx_deliveries_schedule (schedule_id)
@@ -769,30 +770,74 @@ export async function createMysqlStorage(pool: Pool): Promise<Storage> {
     return row ? rowToWebhook(row) : null;
   }
 
-  async function upsertWebhookRow(w: WebhookRecord): Promise<void> {
+  /** Column map for patch-only UPDATEs (webhooks). */
+  const WEBHOOK_COLUMNS: Record<string, { col: string; val: (v: unknown) => string | number | null }> = {
+    taskName: { col: 'task_name', val: (v) => v as string },
+    provider: { col: 'provider', val: (v) => v as string },
+    providerConfig: { col: 'provider_config', val: (v) => JSON.stringify(v ?? {}) },
+    secret: { col: 'secret', val: (v) => v as string },
+    previousSecret: { col: 'previous_secret', val: (v) => (v as string | null) ?? null },
+    previousSecretExpiresAt: { col: 'previous_secret_expires_at', val: (v) => epoch(v as Date | null) },
+    filter: { col: 'filter_json', val: (v) => jsonString(v) },
+    template: { col: 'template_json', val: (v) => jsonString(v) },
+    priority: { col: 'priority', val: (v) => v as number },
+    retry: { col: 'retry_json', val: (v) => (v === null || v === undefined ? null : JSON.stringify(v)) },
+    dedupKey: { col: 'dedup_key', val: (v) => (v as string | null) ?? null },
+    paused: { col: 'paused', val: (v) => (v ? 1 : 0) },
+    disabled: { col: 'disabled', val: (v) => (v ? 1 : 0) },
+    disabledBy: { col: 'disabled_by', val: (v) => (v as string | null) ?? null },
+    fileManaged: { col: 'file_managed', val: (v) => (v ? 1 : 0) },
+    updatedAt: { col: 'updated_at', val: (v) => (v as Date).getTime() },
+  };
+  const DELIVERY_COLUMNS: Record<string, { col: string; val: (v: unknown) => string | number | null }> = {
+    webhookId: { col: 'webhook_id', val: (v) => v as string },
+    deliveryId: { col: 'delivery_id', val: (v) => v as string },
+    receivedAt: { col: 'received_at', val: (v) => (v as Date).getTime() },
+    status: { col: 'status', val: (v) => v as string },
+    reason: { col: 'reason', val: (v) => (v as string | null) ?? null },
+    reasonCode: { col: 'reason_code', val: (v) => (v as string | null) ?? null },
+    payloadDigest: { col: 'payload_digest', val: (v) => v as string },
+    payloadSize: { col: 'payload_size', val: (v) => v as number },
+    payload: { col: 'payload', val: (v) => v as string },
+    scheduleId: { col: 'schedule_id', val: (v) => (v as string | null) ?? null },
+    data: { col: 'data', val: (v) => jsonString(v) },
+  };
+  function buildSets(
+    map: Record<string, { col: string; val: (v: unknown) => string | number | null }>,
+    patch: Record<string, unknown>,
+  ): { sets: string[]; params: Array<string | number | null> } {
+    const sets: string[] = [];
+    const params: Array<string | number | null> = [];
+    for (const [key, value] of Object.entries(patch)) {
+      if (key === 'id' || value === undefined) continue;
+      const spec = map[key];
+      if (!spec) continue;
+      sets.push(`${spec.col} = ?`);
+      params.push(spec.val(value));
+    }
+    return { sets, params };
+  }
+  function dupDedupKey(webhook: { dedupKey?: string | null }): Error {
+    return new Error(`duplicate webhook dedupKey: ${webhook.dedupKey ?? ''}`);
+  }
+  async function insertWebhookRow(w: WebhookRecord): Promise<void> {
     await pool.query(
       `INSERT INTO webhooks
         (id, task_name, provider, provider_config, secret, previous_secret, previous_secret_expires_at, filter_json, template_json, priority, retry_json, dedup_key, paused, disabled, disabled_by, file_managed, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON DUPLICATE KEY UPDATE
-         task_name = VALUES(task_name),
-         provider = VALUES(provider),
-         provider_config = VALUES(provider_config),
-         secret = VALUES(secret),
-         previous_secret = VALUES(previous_secret),
-         previous_secret_expires_at = VALUES(previous_secret_expires_at),
-         filter_json = VALUES(filter_json),
-         template_json = VALUES(template_json),
-         priority = VALUES(priority),
-         retry_json = VALUES(retry_json),
-         dedup_key = VALUES(dedup_key),
-         paused = VALUES(paused),
-         disabled = VALUES(disabled),
-         disabled_by = VALUES(disabled_by),
-         file_managed = VALUES(file_managed),
-         updated_at = VALUES(updated_at)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       webhookValues(w),
     );
+  }
+  async function updateWebhookAll(w: WebhookRecord): Promise<void> {
+    const { sets, params } = buildSets(WEBHOOK_COLUMNS, w as unknown as Record<string, unknown>);
+    if (sets.length === 0) return;
+    params.push(w.id);
+    try {
+      await pool.query(`UPDATE webhooks SET ${sets.join(', ')} WHERE id = ?`, params);
+    } catch (err) {
+      if (isDuplicateKey(err)) throw dupDedupKey(w);
+      throw err;
+    }
   }
 
   async function loadDelivery(id: string): Promise<DeliveryRecord | null> {
@@ -1169,14 +1214,26 @@ export async function createMysqlStorage(pool: Pool): Promise<Storage> {
 
     // --- incoming webhooks ---
     async createWebhook(webhook) {
-      if (webhook.dedupKey !== null) {
-        const [rows] = await pool.query(`SELECT id FROM webhooks WHERE dedup_key = ?`, [webhook.dedupKey]);
-        const conflict = (rows as Array<{ id: string }>)[0];
-        if (conflict && conflict.id !== webhook.id) {
-          throw new Error(`duplicate webhook dedupKey: ${webhook.dedupKey}`);
+      // Insert, then classify a unique violation by what actually exists: same id
+      // → upsert by id (K16); dedupKey held by another id → duplicate error. The
+      // DB constraint is the arbiter, so concurrent creates cannot silently merge.
+      try {
+        await insertWebhookRow(webhook);
+      } catch (err) {
+        if (!isDuplicateKey(err)) throw err;
+        // Classify by the constraint the driver names: PRIMARY means same-id
+        // upsert (K16); the named dedupKey unique means a real duplicate.
+        const msg = String((err as { message?: string } | null)?.message ?? '');
+        if (/PRIMARY/i.test(msg)) {
+          await updateWebhookAll(webhook);
+          return;
         }
+        if (/uq_webhooks_dedup_key|dedup_key/i.test(msg)) throw dupDedupKey(webhook);
+        // Unknown driver wording: fall back to what exists now.
+        const existing = await loadWebhook(webhook.id);
+        if (!existing) throw dupDedupKey(webhook);
+        await updateWebhookAll(webhook);
       }
-      await upsertWebhookRow(webhook);
     },
 
     async getWebhook(id) {
@@ -1184,16 +1241,15 @@ export async function createMysqlStorage(pool: Pool): Promise<Storage> {
     },
 
     async updateWebhook(id, patch) {
-      const row = await loadWebhook(id);
-      if (!row) return; // idempotent no-op
-      const { id: _id, ...rest } = patch; // id is the identity, never patchable
-      const merged = { ...row, ...rest, id };
-      if (merged.dedupKey !== null && merged.dedupKey !== row.dedupKey) {
-        const [rows] = await pool.query(`SELECT id FROM webhooks WHERE dedup_key = ?`, [merged.dedupKey]);
-        const conflict = (rows as Array<{ id: string }>)[0];
-        if (conflict && conflict.id !== id) throw new Error(`duplicate webhook dedupKey: ${merged.dedupKey}`);
+      const { sets, params } = buildSets(WEBHOOK_COLUMNS, patch as Record<string, unknown>);
+      if (sets.length === 0) return;
+      params.push(id);
+      try {
+        await pool.query(`UPDATE webhooks SET ${sets.join(', ')} WHERE id = ?`, params);
+      } catch (err) {
+        if (isDuplicateKey(err)) throw dupDedupKey(patch);
+        throw err;
       }
-      await upsertWebhookRow(merged);
     },
 
     async deleteWebhook(id) {
@@ -1258,16 +1314,15 @@ export async function createMysqlStorage(pool: Pool): Promise<Storage> {
     },
 
     async updateDelivery(id, cas) {
-      const existing = await loadDelivery(id);
-      if (!existing) return false;
-      const { id: _id, ...rest } = cas.patch; // id is the identity, never patchable
-      const merged = { ...existing, ...rest, id };
+      const { sets, params } = buildSets(DELIVERY_COLUMNS, cas.patch as Record<string, unknown>);
+      if (sets.length === 0) {
+        const [rows] = await pool.query(`SELECT 1 FROM deliveries WHERE id = ? AND status = ?`, [id, cas.expect]);
+        return (rows as unknown[]).length > 0;
+      }
+      params.push(id, cas.expect);
       const [res] = await pool.query(
-        `UPDATE deliveries SET
-           webhook_id = ?, delivery_id = ?, received_at = ?, status = ?, reason = ?, reason_code = ?,
-           payload_digest = ?, payload_size = ?, payload = ?, schedule_id = ?, data = ?
-         WHERE id = ? AND status = ?`,
-        [...deliveryValues(merged), id, cas.expect],
+        `UPDATE deliveries SET ${sets.join(', ')} WHERE id = ? AND status = ?`,
+        params,
       );
       return (res as ResultSetHeader).affectedRows === 1;
     },

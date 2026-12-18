@@ -849,12 +849,39 @@ export function createSqliteStorage(db: DatabaseSync): Storage {
   `);
   const getDeliveryStmt = db.prepare('SELECT * FROM deliveries WHERE id = ?');
   const getDeliveryByKeyStmt = db.prepare('SELECT * FROM deliveries WHERE webhook_id = ? AND delivery_id = ?');
-  const updateDeliveryStmt = db.prepare(`
-    UPDATE deliveries SET
-      webhook_id = ?, delivery_id = ?, received_at = ?, status = ?, reason = ?, reason_code = ?,
-      payload_digest = ?, payload_size = ?, payload = ?, schedule_id = ?, data = ?
-    WHERE id = ? AND status = ?
-  `);
+  // CAS / patch updates write ONLY the patched columns (K22): a read-merge-write
+  // snapshot could clobber a concurrent writer's fields between SELECT and UPDATE.
+  const DELIVERY_COLUMNS: Record<string, { col: string; val: (v: unknown) => string | number | null }> = {
+    webhookId: { col: 'webhook_id', val: (v) => v as string },
+    deliveryId: { col: 'delivery_id', val: (v) => v as string },
+    receivedAt: { col: 'received_at', val: (v) => (v as Date).getTime() },
+    status: { col: 'status', val: (v) => v as string },
+    reason: { col: 'reason', val: (v) => (v as string | null) ?? null },
+    reasonCode: { col: 'reason_code', val: (v) => (v as string | null) ?? null },
+    payloadDigest: { col: 'payload_digest', val: (v) => v as string },
+    payloadSize: { col: 'payload_size', val: (v) => v as number },
+    payload: { col: 'payload', val: (v) => v as string },
+    scheduleId: { col: 'schedule_id', val: (v) => (v as string | null) ?? null },
+    data: { col: 'data', val: (v) => jsonString(v) },
+  };
+  const WEBHOOK_COLUMNS: Record<string, { col: string; val: (v: unknown) => string | number | null }> = {
+    taskName: { col: 'task_name', val: (v) => v as string },
+    provider: { col: 'provider', val: (v) => v as string },
+    providerConfig: { col: 'provider_config', val: (v) => JSON.stringify(v ?? {}) },
+    secret: { col: 'secret', val: (v) => v as string },
+    previousSecret: { col: 'previous_secret', val: (v) => (v as string | null) ?? null },
+    previousSecretExpiresAt: { col: 'previous_secret_expires_at', val: (v) => epoch(v as Date | null) },
+    filter: { col: 'filter_json', val: (v) => jsonString(v) },
+    template: { col: 'template_json', val: (v) => jsonString(v) },
+    priority: { col: 'priority', val: (v) => v as number },
+    retry: { col: 'retry_json', val: (v) => (v === null || v === undefined ? null : JSON.stringify(v)) },
+    dedupKey: { col: 'dedup_key', val: (v) => (v as string | null) ?? null },
+    paused: { col: 'paused', val: (v) => (v ? 1 : 0) },
+    disabled: { col: 'disabled', val: (v) => (v ? 1 : 0) },
+    disabledBy: { col: 'disabled_by', val: (v) => (v as string | null) ?? null },
+    fileManaged: { col: 'file_managed', val: (v) => (v ? 1 : 0) },
+    updatedAt: { col: 'updated_at', val: (v) => (v as Date).getTime() },
+  };
   const deliveryValues = (d: DeliveryRecord): Array<string | number | null> => [
     d.webhookId,
     d.deliveryId,
@@ -1098,10 +1125,20 @@ export function createSqliteStorage(db: DatabaseSync): Storage {
     },
 
     async updateWebhook(id, patch) {
-      const row = getWebhookStmt.get(id) as WebhookRow | undefined;
-      if (!row) return; // idempotent no-op
-      const { id: _id, ...rest } = patch; // id is the identity, never patchable
-      upsertWebhook.run(...webhookValues({ ...rowToWebhook(row), ...rest, id }));
+      // Plain UPDATE of the given fields only: no upsert (a concurrent delete
+      // must not be resurrected) and no stale read-merge-write of other columns.
+      const sets: string[] = [];
+      const params: Array<string | number | null> = [];
+      for (const [key, value] of Object.entries(patch)) {
+        if (key === 'id' || value === undefined) continue;
+        const spec = WEBHOOK_COLUMNS[key];
+        if (!spec) continue;
+        sets.push(`${spec.col} = ?`);
+        params.push(spec.val(value));
+      }
+      if (sets.length === 0) return;
+      params.push(id);
+      db.prepare(`UPDATE webhooks SET ${sets.join(', ')} WHERE id = ?`).run(...params);
     },
 
     async deleteWebhook(id) {
@@ -1151,11 +1188,20 @@ export function createSqliteStorage(db: DatabaseSync): Storage {
     },
 
     async updateDelivery(id, cas) {
-      const row = getDeliveryStmt.get(id) as DeliveryRow | undefined;
-      if (!row) return false;
-      const { id: _id, ...rest } = cas.patch; // id is the identity, never patchable
-      const merged = { ...rowToDelivery(row), ...rest, id };
-      const res = updateDeliveryStmt.run(...deliveryValues(merged), id, cas.expect);
+      const sets: string[] = [];
+      const params: Array<string | number | null> = [];
+      for (const [key, value] of Object.entries(cas.patch)) {
+        if (key === 'id' || value === undefined) continue;
+        const spec = DELIVERY_COLUMNS[key];
+        if (!spec) continue;
+        sets.push(`${spec.col} = ?`);
+        params.push(spec.val(value));
+      }
+      if (sets.length === 0) {
+        return db.prepare('SELECT 1 FROM deliveries WHERE id = ? AND status = ?').get(id, cas.expect) !== undefined;
+      }
+      params.push(id, cas.expect);
+      const res = db.prepare(`UPDATE deliveries SET ${sets.join(', ')} WHERE id = ? AND status = ?`).run(...params);
       return Number(res.changes) === 1;
     },
 

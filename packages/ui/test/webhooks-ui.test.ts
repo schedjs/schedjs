@@ -230,6 +230,20 @@ describe('sched-webhooks (task:5565)', () => {
     expect(denied.rotateId).toBe('wh-file');
   });
 
+  it('a /webhooks failure still refreshes the deliveries journal and clears the rotate secret on disconnect', async () => {
+    const fetchMock = globalThis.fetch as ReturnType<typeof vi.fn>;
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url.includes('/webhooks')) return jsonResponse({ error: 'boom' }, 500);
+      return jsonResponse({ deliveries: [] });
+    });
+    const el = stateful<SchedWebhooks>(SchedWebhooks.prototype, { ...baseState, rotateId: 'wh-1', rotateSecret: 's3' });
+    await el.load();
+    expect(fetchMock.mock.calls.some(([u]) => String(u).includes('/deliveries'))).toBe(true);
+    el.disconnectedCallback();
+    expect(el.rotateSecret).toBe('');
+    expect(el.rotateId).toBeNull();
+  });
+
   it('renders the rotate panel when rotateId is set', () => {
     const out = renderInto(SchedWebhooks.prototype, { ...baseState, rotateId: 'wh-1', rotateSecret: 's' });
     const panel = out.querySelector('.rotate-panel');

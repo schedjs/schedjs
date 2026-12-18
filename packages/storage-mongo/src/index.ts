@@ -557,7 +557,13 @@ export async function createMongoStorage(db: Db, options: MongoStorageOptions = 
         })
         .map((c) => c._id);
       if (toDelete.length === 0) return 0;
-      const res = await deliveries.deleteMany({ _id: { $in: toDelete } } as Record<string, unknown>);
+      // Re-assert the K10 predicate in the delete itself (narrows the window
+      // against a concurrent delivery transition / slot creation).
+      const res = await deliveries.deleteMany({
+        _id: { $in: toDelete },
+        status: { $in: TERMINAL_DELIVERY },
+        receivedAt: { $lt: olderThan },
+      } as Record<string, unknown>);
       return res.deletedCount;
     },
 
@@ -603,7 +609,11 @@ export async function createMongoStorage(db: Db, options: MongoStorageOptions = 
         })
         .map((s) => s._id);
       if (toDelete.length === 0) return 0;
-      const res = await schedules.deleteMany({ _id: { $in: toDelete } } as Record<string, unknown>);
+      // Re-assert lockedAt: null in the delete so a slot locked in between is kept.
+      const res = await schedules.deleteMany({
+        _id: { $in: toDelete },
+        lockedAt: null,
+      } as Record<string, unknown>);
       return res.deletedCount;
     },
 

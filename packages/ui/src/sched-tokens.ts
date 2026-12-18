@@ -45,6 +45,7 @@ export class SchedTokens extends LitElement {
   declare error: string;
 
   private timer: ReturnType<typeof setInterval> | null = null;
+  private loadSeq = 0;
 
   constructor() {
     super();
@@ -69,14 +70,18 @@ export class SchedTokens extends LitElement {
     super.disconnectedCallback();
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    this.createdPlaintext = null;
   }
 
   async load(): Promise<void> {
+    const seq = (this.loadSeq = (this.loadSeq ?? 0) + 1);
     try {
       const body = (await apiGet(this.base, '/tokens?limit=100', this.token)) as { tokens: TokenRow[] };
+      if (seq !== this.loadSeq) return; // stale response
       this.tokens = body.tokens ?? [];
       this.error = '';
     } catch (e) {
+      if (seq !== this.loadSeq) return;
       this.error = e instanceof Error ? e.message : String(e);
     }
   }
@@ -104,6 +109,7 @@ export class SchedTokens extends LitElement {
   async revoke(id: string): Promise<void> {
     try {
       await apiPost(this.base, `/tokens/${encodeURIComponent(id)}/revoke`, this.token, {});
+      this.createdPlaintext = null; // a managed secret should not linger after a revoke
       await this.load();
     } catch (e) {
       this.error = e instanceof Error ? e.message : String(e);

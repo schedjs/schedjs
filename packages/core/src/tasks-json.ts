@@ -377,6 +377,9 @@ function validateOneWebhookDeclaration(taskName: string, raw: unknown, where: st
   }
   if (raw.providerConfig !== undefined) {
     if (!isPlainObject(raw.providerConfig)) fail(taskName, `${where}.providerConfig must be an object`);
+    for (const key of Object.keys(raw.providerConfig)) {
+      if (key !== 'toleranceSeconds') fail(taskName, `${where}.providerConfig: unknown field "${key}"`);
+    }
     const tol = raw.providerConfig.toleranceSeconds;
     if (tol !== undefined && (typeof tol !== 'number' || !Number.isFinite(tol) || tol <= 0)) {
       fail(taskName, `${where}.providerConfig.toleranceSeconds must be a positive number`);
@@ -386,8 +389,12 @@ function validateOneWebhookDeclaration(taskName: string, raw: unknown, where: st
   if (typeof raw.secret !== 'string' || raw.secret.length === 0) {
     fail(taskName, `${where}.secret must be a non-empty string`);
   }
-  if (raw.previousSecret !== undefined && raw.previousSecret !== null && typeof raw.previousSecret !== 'string') {
-    fail(taskName, `${where}.previousSecret must be a string`);
+  if (
+    raw.previousSecret !== undefined &&
+    raw.previousSecret !== null &&
+    (typeof raw.previousSecret !== 'string' || raw.previousSecret.length === 0)
+  ) {
+    fail(taskName, `${where}.previousSecret must be a non-empty string`);
   }
   if (raw.priority !== undefined && raw.priority !== 0 && !isPositiveInt(raw.priority)) {
     fail(taskName, `${where}.priority must be a non-negative integer`);
@@ -427,6 +434,10 @@ function resolveSecretEnv(taskName: string, where: string, value: string, env: N
     const v = env[name];
     if (v === undefined) {
       fail(taskName, `${where} references unset environment variable "${name}"`);
+    }
+    if (v === '') {
+      // An empty env var would silently become an empty HMAC key.
+      fail(taskName, `${where} references empty environment variable "${name}"`);
     }
     return v;
   });
@@ -606,6 +617,9 @@ function parseTask(def: TaskDefinition, now: Date): ParsedTask {
  */
 export function toTasks(defs: TaskDefinition[], now: Date): TaskRecord[] {
   const parsed = defs.map((def) => parseTask(def, now));
+  // File-wide webhook declaration validation (incl. cross-task dedupKey
+  // uniqueness) is part of whole-file validation — toTasks alone must catch it.
+  collectWebhookDecls(defs);
   // file-wide dedupKey uniqueness (fail-fast): two schedules claiming the same
   // upsert key would silently fight on write (UNIQUE constraint).
   const dedupKeys = new Map<string, string>();
@@ -979,7 +993,11 @@ export async function upsertTaskDefinition(storage: Storage, def: TaskDefinition
 export async function syncTasks(storage: Storage, defs: TaskDefinition[], now: Date, env: NodeJS.ProcessEnv = process.env): Promise<void> {
   const tasks = toTasks(defs, now); // eager validation of the whole file (fail-fast)
   const schedules = toSchedules(defs, now);
-  const decls = collectWebhookDecls(defs); // validate + dedupKey uniqueness; NO env resolution yet
+  const decls = collectWebhookDecls(defs); // validate + dedupKey uniqueness
+  // Resolve env for the present declarations BEFORE any DB mutation (AC4: an
+  // env error on a present webhook leaves the stored state untouched). Removed
+  // declarations are not in `decls`, so their missing env never fails sync.
+  const desiredWebhooks = toWebhooks(defs, now, env);
   const desiredWebhookIds = new Set(decls.map(({ taskName, decl }) => webhookIdFor(taskName, decl.dedupKey)));
   const desired = new Set(tasks.map((t) => t.name));
   for (const task of tasks) {
@@ -1008,22 +1026,29 @@ export async function syncTasks(storage: Storage, defs: TaskDefinition[], now: D
       await storage.updateSchedule(s.id, { disabled: true, disabledBy: 'sync' });
     }
   }
-  // webhooks — ORDER (task:5553 AC4): mark removed first (no env lookup), then
-  // resolve env only for the present declarations. A removed webhook whose env
-  // var is gone therefore never breaks sync; an env error on a present webhook
-  // throws before any present row is touched.
+  // webhooks — collect all pages first, then mark removed (a removed webhook
+  // whose env var is gone still gets its sync-disable; env was resolved only
+  // for present declarations above). A webhook sync already disabled is
+  // re-mirrored so a previously failed slot sweep is retried (idempotent).
+  const existingWebhooks: WebhookRecord[] = [];
   for (let offset = 0; ; offset += 100) {
     const page = await storage.listWebhooks({ limit: 100, offset });
-    for (const w of page) {
-      if (w.fileManaged === false) continue; // runtime webhook — sync never touches it
-      if (!desiredWebhookIds.has(w.id) && !w.disabled) {
-        await storage.updateWebhook(w.id, { disabled: true, disabledBy: 'sync', updatedAt: now });
-        await mirrorWebhookState(storage, { ...w, disabled: true, disabledBy: 'sync', updatedAt: now }, 'webhook-disabled');
-      }
-    }
+    existingWebhooks.push(...page);
     if (page.length < 100) break;
   }
-  const desiredWebhooks = toWebhooks(defs, now, env);
+  for (const w of existingWebhooks) {
+    if (w.fileManaged === false) continue; // runtime webhook — sync never touches it
+    if (desiredWebhookIds.has(w.id)) continue;
+    if (!w.disabled) {
+      const marked: WebhookRecord = { ...w, disabled: true, disabledBy: 'sync', updatedAt: now };
+      await storage.updateWebhook(w.id, { disabled: true, disabledBy: 'sync', updatedAt: now });
+      await mirrorWebhookState(storage, marked, 'webhook-disabled');
+    } else {
+      // operator-disabled or already sync-disabled: mirror is idempotent and
+      // retires any still-scheduled deliveries/slots of a removed webhook.
+      await mirrorWebhookState(storage, w, 'webhook-disabled');
+    }
+  }
   for (const wh of desiredWebhooks) {
     const existingWh = await storage.getWebhook(wh.id);
     if (!existingWh) {
@@ -1032,15 +1057,26 @@ export async function syncTasks(storage: Storage, defs: TaskDefinition[], now: D
       continue;
     }
     const disabled = disabledPatch(existingWh);
+    // A changed file secret is a rotation (§K13): keep the old secret as
+    // previousSecret for the 24 h grace window unless the file declares its own.
+    const secretChanged = existingWh.secret !== wh.secret;
+    let previousSecret = secretChanged && wh.previousSecret === null ? existingWh.secret : wh.previousSecret;
+    if (previousSecret === wh.secret) previousSecret = null; // A→B→A revert: never grace the current key
+    const previousChanged = existingWh.previousSecret !== previousSecret;
+    const previousSecretExpiresAt =
+      secretChanged || previousChanged
+        ? previousSecret === null
+          ? null
+          : new Date(now.getTime() + 24 * 60 * 60 * 1000)
+        : existingWh.previousSecretExpiresAt;
     const merged: WebhookRecord = {
       ...existingWh,
       taskName: wh.taskName,
       provider: wh.provider,
       providerConfig: wh.providerConfig,
       secret: wh.secret,
-      previousSecret: wh.previousSecret,
-      previousSecretExpiresAt:
-        existingWh.previousSecret === wh.previousSecret ? existingWh.previousSecretExpiresAt : null,
+      previousSecret,
+      previousSecretExpiresAt,
       filter: wh.filter,
       template: wh.template,
       priority: wh.priority,

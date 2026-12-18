@@ -70,6 +70,14 @@ describe('mapping — applyTemplate (task:5559)', () => {
   it('applyTemplate throws on invalid template', () => {
     expect(() => applyTemplate({ a: '$.x..y' }, event)).toThrow(MappingValidationError);
   });
+
+  it('template key __proto__ becomes an own property without polluting the prototype', () => {
+    const template = JSON.parse('{"__proto__":{"isAdmin":true},"ok":"$.ref"}') as Record<string, unknown>;
+    const out = applyTemplate(template, event) as Record<string, unknown>;
+    expect(Object.getPrototypeOf(out)).toBe(Object.prototype);
+    expect(Object.prototype.hasOwnProperty.call(out, '__proto__')).toBe(true);
+    expect(({} as Record<string, unknown>).isAdmin).toBeUndefined();
+  });
 });
 
 describe('mapping — filter (task:5559)', () => {
