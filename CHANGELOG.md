@@ -3,6 +3,18 @@
 All notable changes to sched. The format follows [Keep a Changelog](https://keepachangelog.com/);
 versioning is per-package (monorepo), so every release lists the versions it shipped.
 
+## [0.61.3] — 2026-12-18
+
+mcp 0.7.1 (core 0.61.2 · storage-mongo 0.7.1 · storage-mysql 0.7.1 · storage-postgres 0.7.1 ·
+admin-api 0.7.1 · mcp 0.7.1 · ui 0.5.2 · daemon 0.15.1 · cli 0.3.4)
+
+### Fixed
+
+- **`@schedjs/mcp@0.7.0` pinned the previous core.** Its packed manifest depends
+  on `@schedjs/core@0.61.0`, so installs kept a nested copy of the old core and
+  did not receive the 0.61.2 hardening fixes. 0.7.1 repacks against core 0.61.2;
+  no code change.
+
 ## [0.61.2] — 2026-12-18
 
 core 0.61.2 · storage-mongo 0.7.1 · storage-mysql 0.7.1 · storage-postgres 0.7.1 ·
