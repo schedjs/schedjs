@@ -3,6 +3,51 @@
 All notable changes to sched. The format follows [Keep a Changelog](https://keepachangelog.com/);
 versioning is per-package (monorepo), so every release lists the versions it shipped.
 
+## [0.61.2] — 2026-12-18
+
+core 0.61.2 · storage-mongo 0.7.1 · storage-mysql 0.7.1 · storage-postgres 0.7.1 ·
+admin-api 0.7.1 · mcp 0.7.0 · ui 0.5.2 · daemon 0.15.1 · cli 0.3.4
+
+Hardening patch for the inbound-webhooks wave: four review rounds across nine
+axes, no new surface.
+
+### Fixed
+
+- **Storage**: `updateWebhook` / `updateDelivery` are patch-only atomic updates
+  (sqlite, postgres, mysql) and no longer resurrect a deleted webhook; mysql
+  `createWebhook` uses the `uq_webhooks_dedup_key` constraint as arbiter and
+  `filter`/`template`/`data` are `MEDIUMTEXT` in v11; mongo prune deletes
+  re-assert their predicate.
+- **tasks.json sync**: env is resolved before any mutation (a bad `${VAR}` fails
+  naming the variable and leaves state untouched); empty `previousSecret` is
+  rejected; an empty secret from a file fails naming the variable; cross-task
+  `dedupKey` is validated; rotating a file secret moves the old value into
+  `previousSecret` with a 24 h window that restarts on any change; removed
+  operator-disabled webhooks are mirrored; unknown `providerConfig` keys are
+  rejected.
+- **Ingestion and engine**: storage failure returns 503; a CAS result drives
+  dispatch and fail (a skipped delivery starts no run); finalize retries a lost
+  CAS and reports exhaustion; an orphan derived slot (missing delivery) does not
+  fire; the reaper isolates per-delivery errors; expire sweep re-reads before
+  clearing; the unknown-id path always computes one HMAC over the raw body
+  (timing baseline); both candidate secrets are evaluated before the verdict.
+- **Admin API and auth**: PATCH on a file-managed webhook is 400; runtime PATCH
+  of a secret rotates through `previousSecret` + 24 h; rotate is serialized per
+  id; mirror happens before delete; dedup unique violations map to 400;
+  deliveries `runId` projection is bounded; fixed-length digest compare and a
+  case-insensitive `Bearer` scheme; empty `apiKey` rejected.
+- **Ingress and daemon lifecycle**: 413 is checked before buffering a chunk and
+  404 drains the body; ingress listens after tasks.json sync; `close()` marks
+  closing and a pending listen rejects; daemon `stop()` is async and drains
+  ingress before closing sqlite; `start()` failure cleanup awaits `stop()` and
+  the entry shutdown waits for it.
+- **UI**: sequence guards on list and journal
+  loads; `payloadDigest` / `deliveryId` rendering; enable is hidden for
+  file-managed rows; plaintext is cleared on revoke; rotate secret clears on
+  disconnect; the journal refreshes when the webhooks fetch fails.
+- **Release tooling**: the install-smoke core probe runs only when core is in
+  the wave (a `--only=ui` run no longer fails on a healthy publish).
+
 ## [0.61.1] — 2026-12-18
 
 ui 0.5.1 (core 0.61.0 · storage-mongo 0.7.0 · storage-mysql 0.7.0 · storage-postgres 0.7.0 ·
