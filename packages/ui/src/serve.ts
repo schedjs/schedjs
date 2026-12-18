@@ -9,10 +9,10 @@
  *
  *   sched-ui serve --proxy http://127.0.0.1:8080 --port 8081
  */
-import { createReadStream, existsSync } from 'node:fs';
+import { createReadStream, existsSync, realpathSync } from 'node:fs';
 import { createServer, request } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { DEFAULT_UI_BUNDLE, mordaHtml } from './morda.js';
 
 export interface ServeOptions {
@@ -150,6 +150,20 @@ Usage:
   });
 }
 
-// run as a bin (`node dist/serve.js …` or the `sched-ui` bin)
-const invokedAsMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+/**
+ * True when this module is the executed entry point. Compares REAL paths:
+ * npm's POSIX `.bin` symlink keeps the link path in `process.argv[1]` while
+ * `import.meta.url` is the real path — a naive URL comparison skipped main()
+ * and `sched-ui --help` exited 0 with no output (same fix as schedd).
+ */
+export function isCliMain(argv1: string | undefined, metaUrl: string): boolean {
+  if (argv1 === undefined) return false;
+  try {
+    return realpathSync(fileURLToPath(metaUrl)) === realpathSync(argv1);
+  } catch {
+    return false;
+  }
+}
+
+const invokedAsMain = isCliMain(process.argv[1], import.meta.url);
 if (invokedAsMain) main(process.argv.slice(2));

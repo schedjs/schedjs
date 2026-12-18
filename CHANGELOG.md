@@ -3,6 +3,20 @@
 All notable changes to sched. The format follows [Keep a Changelog](https://keepachangelog.com/);
 versioning is per-package (monorepo), so every release lists the versions it shipped.
 
+## [0.61.1] — 2026-12-18
+
+ui 0.5.1 (core 0.61.0 · storage-mongo 0.7.0 · storage-mysql 0.7.0 · storage-postgres 0.7.0 ·
+admin-api 0.7.0 · mcp 0.7.0 · ui 0.5.1 · daemon 0.15.0 · cli 0.3.4)
+
+### Fixed
+
+- **`sched-ui` bin did nothing on Linux.** The entry-point check compared
+  `import.meta.url` to `pathToFileURL(process.argv[1])` literally; npm's POSIX
+  `.bin` symlink keeps the link path in `argv[1]` while the ESM URL is the real
+  path, so `main()` was skipped and `sched-ui --help` exited 0 with no output.
+  The check now compares real paths (same as `schedd`). `@schedjs/ui@0.5.0` is
+  the affected version; **0.5.1** is the fix. Wave 0.61.0 is otherwise unchanged.
+
 ## [0.61.0] — 2026-12-18
 
 core 0.61.0 · storage-mongo 0.7.0 · storage-mysql 0.7.0 · storage-postgres 0.7.0 ·
