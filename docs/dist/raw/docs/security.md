@@ -190,3 +190,28 @@ behaviour; the ceiling, when set, still applies at run time.
 silent skip.
 - The allowlist protects the daemon host / remote boxes / tool surface from a
 task whose config came from an untrusted source (agents authoring tasks).
+
+## Incoming webhooks
+
+- **Off by default** — the ingress listener exists only with `--ingress-port`
+(default host `127.0.0.1`), serves only `POST /hooks/:id` + `GET /health`, and
+the admin API has no `/hooks/:id` route.
+- **Raw-body HMAC** — signatures (`generic`, `github`, `stripe`, `telegram`) are
+verified over the exact received bytes with constant-time comparison; an
+unknown or bad-signature webhook answers the same `401` in comparable time
+(one HMAC always computed for unknown ids). Stripe timestamps outside the
+tolerance window (`providerConfig.toleranceSeconds`, default 300 s) are
+rejected; duplicate signature headers are rejected.
+- **Write-only secrets** — webhook secrets never appear in any response
+(`hasSecret` + `previousSecretExpiresAt` only), are stored only in storage,
+and rotate with a 24 h overlap (`previousSecret` accepted until it expires).
+`tasks.json` secrets use `${ENV}` placeholders resolved on the file path only;
+an unset variable fails fast naming the variable, never the value.
+- **Abuse limits** — 1 MB body cap enforced before buffering, per-IP token
+bucket (429 + `Retry-After`) checked before lookup/body read, delivery
+journal capped and pruned (terminal deliveries 7 days by default) with the
+journal payload trimmed to 64 KB on terminal writes.
+- **Trigger tokens** — scoped to `POST /tasks/{name}/run` of their own task;
+only a sha256 hash is stored and the plaintext is shown once at creation.
+- `X-Forwarded-For` is not trusted for rate-limit keys — the socket address is
+used; `/health` is intentionally outside the limiter.

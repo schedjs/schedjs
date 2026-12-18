@@ -4,28 +4,43 @@ Version history for sched, newest first. Versioning is **per-package** (monorepo
 so each wave lists the version matrix it shipped. The full, commit-level history
 lives in the repository [`CHANGELOG.md`](https://github.com/schedjs/schedjs/blob/main/CHANGELOG.md).
 
-## 0.61.0 — inbound webhooks (2026-12-18) (core 0.61.0 / storage-mongo 0.7.0 / storage-mysql 0.7.0 / storage-postgres 0.7.0 / admin-api 0.7.0 / mcp 0.7.0 / ui 0.5.0 / daemon 0.15.0)
+## 2026-12-18 — 0.61.4 follow-up fixes (core 0.61.2 / storage-mongo 0.7.1 / storage-mysql 0.7.2 / storage-postgres 0.7.1 / admin-api 0.7.2 / mcp 0.7.1 / ui 0.5.3 / daemon 0.15.2 / cli 0.3.4)
+
+- **GET /deliveries says when its run list is clipped** — rows carry `runIdsTruncated: true` past the 10 000-run cap.
+- **MySQL v11 migration runs online** — widening `task_runs.schedule_id` avoids a table copy where the server supports it.
+- **Ingress 413** drains at most 5 seconds, then cuts off a client that keeps streaming.
+- **Dashboard** shows delivery run ids as copyable text (no dead `#run=` link).
+
+## 2026-12-18 — 0.61.3 mcp repack (mcp 0.7.1)
+
+`@schedjs/mcp@0.7.1` repacks against `@schedjs/core@0.61.2` so installs share one core copy.
+
+## 2026-12-18 — 0.61.2 webhook hardening (core 0.61.2 / storage-mongo 0.7.1 / storage-mysql 0.7.1 / storage-postgres 0.7.1 / admin-api 0.7.1 / mcp 0.7.0 / ui 0.5.2 / daemon 0.15.1 / cli 0.3.4)
+
+- **Storage** — webhook and delivery updates are atomic patch-only writes and never resurrect deleted rows; MySQL index and column-type fixes.
+- **tasks.json sync** — `webhooks[]` env is resolved before any change; secret rotation keeps the 24 h overlap; invalid config keys are rejected.
+- **Delivery engine** — a skipped delivery starts no run; failed completion/expiry paths retry or report; storage errors answer `503`.
+- **Admin API and auth** — `PATCH` on file-managed webhooks is `400`; secret rotation is serialized; unknown-id requests always compute one HMAC baseline; `Bearer` is case-insensitive.
+- **Ingress and daemon** — `413` checked before buffering; shutdown closes ingress before the database.
+- **Dashboard** — journal/list load guards; secret plaintext cleared on revoke.
+
+## 2026-12-18 — 0.61.1 sched-ui bin fix (core 0.61.0 / storage-* 0.7.0 / admin-api 0.7.0 / mcp 0.7.0 / ui 0.5.1 / daemon 0.15.0 / cli 0.3.4)
+
+`sched-ui` did nothing on Linux when started through the npm `.bin` symlink; the entry check now compares real paths. `@schedjs/ui@0.5.0` is affected, 0.5.1 is the fix.
+
+## 2026-12-18 — 0.61.0 inbound webhooks (core 0.61.0 / storage-mongo 0.7.0 / storage-mysql 0.7.0 / storage-postgres 0.7.0 / admin-api 0.7.0 / mcp 0.7.0 / ui 0.5.0 / daemon 0.15.0)
 
 External events now drive tasks: a verified ingress listener turns a provider
-webhook into a one-shot `wh:` run, with a delivery journal to see what happened.
+webhook into a one-shot `wh:` run, with a delivery journal.
 
-- **Ingress listener** — `--ingress-port` / `--ingress-host` (off by default)
-serves only `POST /hooks/:id` + `GET /health`; per-IP rate limit, 1 MB body
-cap. Signatures: generic, GitHub, Stripe (timestamp tolerance), Telegram.
-- **Delivery journal** — duplicate → 200, filter miss → 202, schema mismatch →
-422, accepted → 202 + scheduled derived slot. Deliveries are kept 7 days by
-default (`deliveryRetentionMs`).
-- **tasks.json webhooks** — provider, required unique `dedupKey` (id is
-derived), `${ENV}` secrets resolved on the file path only; `syncTasks`
-reconciles and mirrors pause/resume/disable/delete to pending deliveries.
-- **Mapping** — `applyTemplate` over the event body, `matchesFilter`
-(`equals|in|exists|prefix`) over body or headers, validators.
-- **Trigger tokens** — scoped to `POST /tasks/:name/run` of one task; webhook
-secrets are write-only and rotate without downtime (24 h overlap window).
-- **Surfaces** — admin API `/webhooks`, `/tokens`, `/deliveries`; MCP tools;
-dashboard pages; OpenAPI 30 paths.
+- **Ingress listener** — `--ingress-port` / `--ingress-host` (off by default) serves only `POST /hooks/:id` + `GET /health`; per-IP rate limit, 1 MB cap; generic/GitHub/Stripe/Telegram signatures.
+- **Delivery journal** — duplicate → 200, filter miss → 202, schema mismatch → 422, accepted → 202 + scheduled run; kept 7 days (`deliveryRetentionMs`).
+- **tasks.json webhooks** — provider, unique `dedupKey`, `${ENV}` secrets on the file path only; sync reconciles and mirrors pause/resume/disable/delete.
+- **Mapping** — `applyTemplate` over the event body, `matchesFilter` (`equals|in|exists|prefix`) over body or headers.
+- **Trigger tokens** — scoped to `POST /tasks/:name/run` of one task; webhook secrets are write-only and rotate with a 24 h overlap.
+- **Surfaces** — admin API `/webhooks`, `/tokens`, `/deliveries`; MCP tools; UI pages; OpenAPI.
 
-## 0.60.0 — no silent dead task (2026-12-11) (core 0.60.0 / storage-mongo 0.6.5 / storage-mysql 0.6.4 / storage-postgres 0.6.4 / admin-api 0.6.2 / mcp 0.6.5 / daemon 0.14.2)
+## 2026-12-11 — 0.60.0 no silent dead task (core 0.60.0 / storage-mongo 0.6.5 / storage-mysql 0.6.4 / storage-postgres 0.6.4 / admin-api 0.6.2 / mcp 0.6.5 / daemon 0.14.2)
 
 Three silent stalls on one prod tenant (7 days, Ozon postings never written) had
 one shape: **nothing failed, nothing ran, nothing said so**.
@@ -45,6 +60,13 @@ sync worker used to hang the tick loop indefinitely.
 past, so the task read «active» and never ran. A resume now skips a missed
 recurring window to the next future slot (same rule as a queue resume);
 `once` slots and pending retries still play once.
+
+## 2026-11-21 — 0.59.1 async run deadline wave (core 0.59.1 / storage-mongo 0.6.4 / storage-mysql 0.6.3 / storage-postgres 0.6.3 / admin-api 0.6.1 / mcp 0.6.4 / ui 0.4.2 / daemon 0.14.1 / cli 0.3.4)
+
+An async run's deadline is now armed at acceptance and owned by the run itself,
+independent of the worker and of the poll loop: a worker container recreated
+mid-run (404 on `statusUrl`) no longer leaves the run `running` past
+`timeoutMs`. `timeoutMs: -1` still disables the ceiling.
 
 ## 2026-11-19 — overlap policy, boot grace, lock truth (core 0.59.0 / storage-mongo 0.6.3 / storage-mysql 0.6.2 / storage-postgres 0.6.2 / admin-api 0.6.0 / mcp 0.6.3 / ui 0.4.2 / daemon 0.14.0 / cli 0.3.3)
 
@@ -165,16 +187,12 @@ cast through unchecked): `onStreak` must be an integer ≥ 1, `onSyncFailed` a
 boolean, `on`/`onMissed`/`webhook` as before — a typo fails at load instead of
 silently changing what alerts.
 
-## In development — inputSchema (core)
+## 2026-09-19 — 0.54.0 first public npm release (core 0.54.0 / admin-api 0.3.2 / mcp 0.5.1 / storage-mongo 0.5.1 / storage-mysql 0.4.2 / storage-postgres 0.4.2 / ui 0.3.1 / daemon 0.13.1 / cli 0.1.2)
 
-- **inputSchema in TaskDefinition** — declare the shape of run `data`
-(tenant parameters) as a JSON Schema subset: types, `min`/`max`, `minLength`/
-`maxLength`, `minItems`/`maxItems`, `enum`, `required`, `default` and
-`description`. The engine validates `data` at `create_schedule` /
-`update_schedule` / `run_once` (400 with detailed issues), applies defaults,
-and the admin UI / MCP render forms from the schema (trigger.dev model).
-`input_schema` is persisted on the task row (sqlite v0.9, mysql/pg v7; mongo
-is schemaless).
+First wave published to the public npm registry: MCP tool set grew to 18
+(schedule CRUD, run cancel/retry, delete_task) and `TaskDefinition.inputSchema`
+declares the shape of run `data` (validated, defaults applied, UI/MCP forms).
+Older npm versions with a leaked `workspace:*` dependency are broken there.
 
 ## 2026-08-26 — cancel-on-poll-timeout wave (core 0.53.0 / daemon 0.12.1)
 

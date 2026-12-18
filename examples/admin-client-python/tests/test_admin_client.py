@@ -1,5 +1,5 @@
 """
-sched admin API — client conformance suite (15 paths / 21 operations).
+sched admin API — client conformance suite (24 tests over the original 15 paths / 21 operations).
 
 The client under test is GENERATED from the published OpenAPI spec
 (`@schedjs/admin-api/openapi.json`, npm 0.2.0) with `openapi-generator`

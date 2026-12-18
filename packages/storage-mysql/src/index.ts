@@ -686,7 +686,25 @@ const MIGRATIONS: Array<{ version: number; up: MigrationStep[] }> = [
         last_used_at BIGINT
       )`,
       async (pool) => {
-        await pool.query(`ALTER TABLE task_runs MODIFY COLUMN schedule_id VARCHAR(255)`);
+        // Widening VARCHAR(64) -> VARCHAR(255) keeps the same 2-byte length
+        // prefix on utf8mb4, so MySQL 8 / MariaDB can do it INPLACE without a
+        // table copy; servers/versions that refuse the online ALTER fall back
+        // to the plain copy. Skip entirely when the column is already wide
+        // (a re-run after a partial migration).
+        const [colRows] = await pool.query(
+          `SELECT CHARACTER_MAXIMUM_LENGTH AS len FROM INFORMATION_SCHEMA.COLUMNS
+           WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'task_runs' AND COLUMN_NAME = 'schedule_id'`,
+        );
+        const currentLen = Number((colRows as Array<{ len?: number | string }>)[0]?.len ?? 0);
+        if (currentLen < 255) {
+          try {
+            await pool.query(
+              `ALTER TABLE task_runs MODIFY COLUMN schedule_id VARCHAR(255), ALGORITHM=INPLACE, LOCK=NONE`,
+            );
+          } catch {
+            await pool.query(`ALTER TABLE task_runs MODIFY COLUMN schedule_id VARCHAR(255)`);
+          }
+        }
         const rows = (await pool.query(
           `SELECT COUNT(*) AS c FROM INFORMATION_SCHEMA.STATISTICS
            WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'task_runs' AND INDEX_NAME = 'idx_runs_schedule'`,

@@ -17,6 +17,9 @@ retries, priority, and alerts.
   adapters. No SaaS required.
 - **Operable** — admin REST API, web UI, CLI, MCP server for AI tooling, status
   alerts via webhook.
+- **Inbound webhooks** — opt-in ingress listener (`--ingress-port`) verifies
+  provider signatures (generic, GitHub, Stripe, Telegram) and turns each event
+  into a scheduled run with a delivery journal and secret rotation.
 
 Full documentation: [sched docs](docs/content/docs/01.introduction.md) — quick
 start, task format, [comparison with BullMQ, Agenda, pg-boss and friends](docs/content/docs/02.comparison.md),

@@ -231,8 +231,11 @@ export class SchedWebhooks extends LitElement {
   private runLinks(d: DeliveryRow) {
     const ids = d.runIds ?? [];
     if (ids.length === 0) return html`<span class="muted">—</span>`;
+    // Run ids are shown as copyable text: the standalone dashboard has no
+    // run-detail route, so a `#run=` anchor was a dead link. Hosts that want
+    // deep links read the same runIds from GET /deliveries.
     return html`${ids.map(
-      (id, i) => html`${i > 0 ? ' ' : ''}<a class="run-link" href="#run=${id}" title="run ${id}">${id.slice(0, 8)}</a>`,
+      (id, i) => html`${i > 0 ? ' ' : ''}<code class="run-id" title="run ${id}">${id.slice(0, 8)}</code>`,
     )}`;
   }
 

@@ -112,7 +112,7 @@ describe('sched-webhooks (task:5565)', () => {
     expect(runtimeOnly.querySelectorAll('.rotate-btn')).toHaveLength(1);
   });
 
-  it('renders the delivery journal: verdict, reason/reasonCode, digest and run link from runIds', () => {
+  it('renders the delivery journal: verdict, reason/reasonCode, digest and copyable run ids from runIds', () => {
     const out = renderInto(SchedWebhooks.prototype, {
       ...baseState,
       deliveries: [
@@ -135,10 +135,11 @@ describe('sched-webhooks (task:5565)', () => {
     expect(text).toContain('sha256:abcdef0123456');
     expect(text).toContain('42B');
     expect(text).toContain('filtered');
-    const link = out.querySelector('a.run-link') as HTMLAnchorElement | null;
-    expect(link).not.toBeNull();
-    expect(link!.getAttribute('href')).toBe('#run=run-1234567890abcdef');
-    expect(link!.textContent).toContain('run-1234');
+    expect(out.querySelector('a.run-link')).toBeNull();
+    const id = out.querySelector('.run-id') as HTMLElement | null;
+    expect(id).not.toBeNull();
+    expect(id!.getAttribute('title')).toBe('run run-1234567890abcdef');
+    expect(id!.textContent).toContain('run-1234');
   });
 
   it('deliveriesQuery encodes limit/webhookId/status and drops empty filters', () => {

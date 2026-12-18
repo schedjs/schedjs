@@ -1,6 +1,6 @@
 """
 Live smoke of the sched admin API through the generated python client —
-one F&F row per documented path (15 paths / 21 operations).
+one F&F row per path — 19 rows over the original 15 paths / 21 operations.
 
     python smoke.py [--url http://127.0.0.1:8127/api]
 

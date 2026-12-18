@@ -17,6 +17,8 @@ runner, or use the standalone [`@schedjs/daemon`](https://www.npmjs.com/package/
 - Pluggable storage: SQLite (default), MariaDB/MySQL, PostgreSQL, MongoDB.
 - Runners: in-process functions, child processes, HTTP workers, Docker, SSH.
 - Run history with progress, stdout/stderr capture, and result artifacts.
+- Inbound webhooks: provider verifiers, delivery pipeline, payload mapping
+  (`applyTemplate`, `matchesFilter`) and trigger tokens.
 - Lock + heartbeat with live-sync recovery.
 - ESM-only, TypeScript types included.
 

@@ -4,28 +4,43 @@ Version history for sched, newest first. Versioning is **per-package** (monorepo
 so each wave lists the version matrix it shipped. The full, commit-level history
 lives in the repository [`CHANGELOG.md`](https://github.com/schedjs/schedjs/blob/main/CHANGELOG.md){rel="&#x22;nofollow&#x22;"}.
 
-## 0.61.0 — inbound webhooks (2026-12-18) (core 0.61.0 / storage-mongo 0.7.0 / storage-mysql 0.7.0 / storage-postgres 0.7.0 / admin-api 0.7.0 / mcp 0.7.0 / ui 0.5.0 / daemon 0.15.0)
+## 2026-12-18 — 0.61.4 follow-up fixes (core 0.61.2 / storage-mongo 0.7.1 / storage-mysql 0.7.2 / storage-postgres 0.7.1 / admin-api 0.7.2 / mcp 0.7.1 / ui 0.5.3 / daemon 0.15.2 / cli 0.3.4)
+
+- **`GET /deliveries` says when its run list is clipped** — rows carry `runIdsTruncated: true` past the 10 000-run cap.
+- **MySQL v11 migration runs online** — widening `task_runs.schedule_id` avoids a table copy where the server supports it.
+- **Ingress `413`** drains at most 5 seconds, then cuts off a client that keeps streaming.
+- **Dashboard** shows delivery run ids as copyable text (no dead `#run=` link).
+
+## 2026-12-18 — 0.61.3 mcp repack (mcp 0.7.1)
+
+`@schedjs/mcp@0.7.1` repacks against `@schedjs/core@0.61.2` so installs share one core copy.
+
+## 2026-12-18 — 0.61.2 webhook hardening (core 0.61.2 / storage-mongo 0.7.1 / storage-mysql 0.7.1 / storage-postgres 0.7.1 / admin-api 0.7.1 / mcp 0.7.0 / ui 0.5.2 / daemon 0.15.1 / cli 0.3.4)
+
+- **Storage** — webhook and delivery updates are atomic patch-only writes and never resurrect deleted rows; MySQL index and column-type fixes.
+- **tasks.json sync** — `webhooks[]` env is resolved before any change; secret rotation keeps the 24 h overlap; invalid config keys are rejected.
+- **Delivery engine** — a skipped delivery starts no run; failed completion/expiry paths retry or report; storage errors answer `503`.
+- **Admin API and auth** — `PATCH` on file-managed webhooks is `400`; secret rotation is serialized; unknown-id requests always compute one HMAC baseline; `Bearer` is case-insensitive.
+- **Ingress and daemon** — `413` checked before buffering; shutdown closes ingress before the database.
+- **Dashboard** — journal/list load guards; secret plaintext cleared on revoke.
+
+## 2026-12-18 — 0.61.1 sched-ui bin fix (core 0.61.0 / storage-\* 0.7.0 / admin-api 0.7.0 / mcp 0.7.0 / ui 0.5.1 / daemon 0.15.0 / cli 0.3.4)
+
+`sched-ui` did nothing on Linux when started through the npm `.bin` symlink; the entry check now compares real paths. `@schedjs/ui@0.5.0` is affected, 0.5.1 is the fix.
+
+## 2026-12-18 — 0.61.0 inbound webhooks (core 0.61.0 / storage-mongo 0.7.0 / storage-mysql 0.7.0 / storage-postgres 0.7.0 / admin-api 0.7.0 / mcp 0.7.0 / ui 0.5.0 / daemon 0.15.0)
 
 External events now drive tasks: a verified ingress listener turns a provider
-webhook into a one-shot `wh:` run, with a delivery journal to see what happened.
+webhook into a one-shot `wh:` run, with a delivery journal.
 
-- **Ingress listener** — `--ingress-port` / `--ingress-host` (off by default)
-  serves only `POST /hooks/:id` + `GET /health`; per-IP rate limit, 1 MB body
-  cap. Signatures: generic, GitHub, Stripe (timestamp tolerance), Telegram.
-- **Delivery journal** — duplicate → 200, filter miss → 202, schema mismatch →
-  422, accepted → 202 + scheduled derived slot. Deliveries are kept 7 days by
-  default (`deliveryRetentionMs`).
-- **`tasks.json` webhooks []** — provider, required unique `dedupKey` (id is
-  derived), `${ENV}` secrets resolved on the file path only; `syncTasks`
-  reconciles and mirrors pause/resume/disable/delete to pending deliveries.
-- **Mapping** — `applyTemplate` over the event body, `matchesFilter`
-  (`equals|in|exists|prefix`) over body or headers, validators.
-- **Trigger tokens** — scoped to `POST /tasks/:name/run` of one task; webhook
-  secrets are write-only and rotate without downtime (24 h overlap window).
-- **Surfaces** — admin API `/webhooks`, `/tokens`, `/deliveries`; MCP tools;
-  dashboard pages; OpenAPI 30 paths.
+- **Ingress listener** — `--ingress-port` / `--ingress-host` (off by default) serves only `POST /hooks/:id` + `GET /health`; per-IP rate limit, 1 MB cap; generic/GitHub/Stripe/Telegram signatures.
+- **Delivery journal** — duplicate → 200, filter miss → 202, schema mismatch → 422, accepted → 202 + scheduled run; kept 7 days (`deliveryRetentionMs`).
+- **`tasks.json` webhooks []** — provider, unique `dedupKey`, `${ENV}` secrets on the file path only; sync reconciles and mirrors pause/resume/disable/delete.
+- **Mapping** — `applyTemplate` over the event body, `matchesFilter` (`equals|in|exists|prefix`) over body or headers.
+- **Trigger tokens** — scoped to `POST /tasks/:name/run` of one task; webhook secrets are write-only and rotate with a 24 h overlap.
+- **Surfaces** — admin API `/webhooks`, `/tokens`, `/deliveries`; MCP tools; UI pages; OpenAPI.
 
-## 0.60.0 — no silent dead task (2026-12-11) (core 0.60.0 / storage-mongo 0.6.5 / storage-mysql 0.6.4 / storage-postgres 0.6.4 / admin-api 0.6.2 / mcp 0.6.5 / daemon 0.14.2)
+## 2026-12-11 — 0.60.0 no silent dead task (core 0.60.0 / storage-mongo 0.6.5 / storage-mysql 0.6.4 / storage-postgres 0.6.4 / admin-api 0.6.2 / mcp 0.6.5 / daemon 0.14.2)
 
 Three silent stalls on one prod tenant (7 days, Ozon postings never written) had
 one shape: **nothing failed, nothing ran, nothing said so**.
@@ -45,6 +60,13 @@ one shape: **nothing failed, nothing ran, nothing said so**.
   past, so the task read «active» and never ran. A resume now skips a missed
   recurring window to the next future slot (same rule as a queue resume);
   `once` slots and pending retries still play once.
+
+## 2026-11-21 — 0.59.1 async run deadline wave (core 0.59.1 / storage-mongo 0.6.4 / storage-mysql 0.6.3 / storage-postgres 0.6.3 / admin-api 0.6.1 / mcp 0.6.4 / ui 0.4.2 / daemon 0.14.1 / cli 0.3.4)
+
+An async run's deadline is now armed at acceptance and owned by the run itself,
+independent of the worker and of the poll loop: a worker container recreated
+mid-run (404 on `statusUrl`) no longer leaves the run `running` past
+`timeoutMs`. `timeoutMs: -1` still disables the ceiling.
 
 ## 2026-11-19 — overlap policy, boot grace, lock truth (core 0.59.0 / storage-mongo 0.6.3 / storage-mysql 0.6.2 / storage-postgres 0.6.2 / admin-api 0.6.0 / mcp 0.6.3 / ui 0.4.2 / daemon 0.14.0 / cli 0.3.3)
 
@@ -165,16 +187,12 @@ one shape: **nothing failed, nothing ran, nothing said so**.
   boolean, `on`/`onMissed`/`webhook` as before — a typo fails at load instead of
   silently changing what alerts.
 
-## In development — inputSchema (core)
+## 2026-09-19 — 0.54.0 first public npm release (core 0.54.0 / admin-api 0.3.2 / mcp 0.5.1 / storage-mongo 0.5.1 / storage-mysql 0.4.2 / storage-postgres 0.4.2 / ui 0.3.1 / daemon 0.13.1 / cli 0.1.2)
 
-- **`inputSchema` in `TaskDefinition`** — declare the shape of run `data`
-  (tenant parameters) as a JSON Schema subset: types, `min`/`max`, `minLength`/
-  `maxLength`, `minItems`/`maxItems`, `enum`, `required`, `default` and
-  `description`. The engine validates `data` at `create_schedule` /
-  `update_schedule` / `run_once` (400 with detailed issues), applies defaults,
-  and the admin UI / MCP render forms from the schema (trigger.dev model).
-  `input_schema` is persisted on the task row (sqlite v0.9, mysql/pg v7; mongo
-  is schemaless).
+First wave published to the public npm registry: MCP tool set grew to 18
+(schedule CRUD, run cancel/retry, delete\_task) and `TaskDefinition.inputSchema`
+declares the shape of run `data` (validated, defaults applied, UI/MCP forms).
+Older npm versions with a leaked `workspace:*` dependency are broken there.
 
 ## 2026-08-26 — cancel-on-poll-timeout wave (core 0.53.0 / daemon 0.12.1)
 
@@ -4157,7 +4175,9 @@ best-effort.
 `GET /deliveries?webhookId=&status=&limit=&offset=` — read-only journal of
 accepted webhooks, newest first. `status` ∈ `scheduled|dispatched|filtered|rejected|skipped|failed`
 (bad value → 400). Each row is a `DeliveryRecord` plus `runIds` — the projection
-`listRuns({ scheduleId })` computed on read (never stored). Typical verdicts:
+`listRuns({ scheduleId })` computed on read (never stored) — and
+`runIdsTruncated`: `true` when the projection hit its 10 000-run cap and more
+runs exist for that derived slot. Typical verdicts:
 `filtered` (filter not matched, 202), `rejected` (`bad-schema` inputSchema
 mismatch, 422), `skipped` (`webhook-disabled` / `slot-deleted`), `failed`
 (`task-missing` / `task-disabled`), `scheduled` → `dispatched`. Terminal
@@ -4172,7 +4192,14 @@ it is a **separate HTTP listener**, not part of the admin API (the admin API has
 no `/hooks/:id` route and answers 404 there). It serves exactly:
 
 - `POST /hooks/:id` — incoming provider webhook
-- `GET /health` — liveness
+- `GET /health` — liveness; answered before the rate limiter (probes are never
+  throttled)
+
+The rate limiter keys on the socket's `remoteAddress`; `X-Forwarded-For` is
+deliberately **not** trusted (put a reverse proxy in front and rate-limit /
+forward at the edge if you need client-IP buckets). A `413` answers and drains the
+upload for at most 5 seconds (enough for the client to read the response; a
+client that keeps streaming forever is cut off).
 
 Request handling order and codes:
 
@@ -4382,9 +4409,10 @@ shown only for runtime webhooks — file-managed ones are rotated in tasks.json
 (the API answers `400 file-managed`). The **deliveries journal** below the list
 shows, per delivery: received time, delivery id, verdict (`scheduled` /
 `dispatched` / `filtered` / `rejected` / `skipped` / `failed`), reason and
-reason code, payload digest + size, and run links built from the delivery's
+reason code, payload digest + size, and the run ids built from the delivery's
 `runIds` projection (`listRuns({scheduleId})`, computed by the admin API — never
-stored on the delivery). Clicking a webhook id filters the journal to that
+stored on the delivery). Run ids are shown as copyable text (short id, full id
+in the title): the standalone dashboard has no run-detail route. Clicking a webhook id filters the journal to that
 webhook; the status select narrows it by verdict.
 
 `<sched-tokens>` lists trigger tokens with state (active / expired / revoked)
@@ -4479,35 +4507,44 @@ on a shared connection. Unknown session ids are rejected with `404`.
 
 ## Tools
 
-| Tool              | Args                                                 | Description                                                                                                                                                                   |
-| ----------------- | ---------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `list_tasks`      | —                                                    | All tasks: name, runner, schedule, paused, next run                                                                                                                           |
-| `get_task`        | `name`                                               | One task, full config                                                                                                                                                         |
-| `list_schedules`  | —                                                    | Schedules: taskName, schedule (cron/interval/once), tz, nextRunAt, lastRunAt, paused, disabled, disabledBy, effectiveStatus (`disabled` when the row or its task is disabled) |
-| `get_schedule`    | `scheduleId`                                         | One schedule: rule, tz, data, effectiveStatus                                                                                                                                 |
-| `create_schedule` | `taskName schedule tz?`                              | Create (or upsert by `dedupKey`) a schedule (mutation); `data` validated against the task `inputSchema`                                                                       |
-| `update_schedule` | `scheduleId schedule? tz?`                           | Edit a schedule in place (mutation, partial merge)                                                                                                                            |
-| `pause_schedule`  | `scheduleId`                                         | Pause one schedule instance (mutation)                                                                                                                                        |
-| `resume_schedule` | `scheduleId`                                         | Resume a paused schedule (mutation)                                                                                                                                           |
-| `delete_schedule` | `scheduleId`                                         | Delete a schedule; runs keep history (mutation)                                                                                                                               |
-| `list_runs`       | `task? status? since? until? runner? limit? offset?` | Runs, newest first; filter by task/status/runner and the `startedAt` window (`since`/`until`, ISO-8601, inclusive)                                                            |
-| `get_run`         | `runId`                                              | One run: status, error, log, result, artifacts                                                                                                                                |
-| `trigger_task`    | `name data?`                                         | Run a task immediately (mutation); `data` validated against the task `inputSchema`                                                                                            |
-| `cancel_run`      | `runId`                                              | Cancel a running/queued run (mutation); a terminal run → 409                                                                                                                  |
-| `retry_run`       | `runId triggeredBy?`                                 | Re-execute a finished run with its original data (mutation)                                                                                                                   |
-| `pause_task`      | `name`                                               | Stop scheduling a task (mutation)                                                                                                                                             |
-| `resume_task`     | `name`                                               | Resume a paused task (mutation)                                                                                                                                               |
-| `pause_queue`     | —                                                    | Pause the whole queue (mutation, idempotent): recurring schedules skip the window, `once`/retries are deferred                                                                |
-| `resume_queue`    | —                                                    | Resume a paused queue (mutation, idempotent); deferred runs play out once                                                                                                     |
-| `delete_task`     | `name`                                               | Delete a task; runs keep history (mutation)                                                                                                                                   |
-| `delete_run`      | `runId`                                              | Delete a run from history (mutation)                                                                                                                                          |
+| Tool              | Args                                                                                                    | Description                                                                                                                                                                   |
+| ----------------- | ------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `list_tasks`      | —                                                                                                       | All tasks: name, runner, schedule, paused, next run                                                                                                                           |
+| `get_task`        | `name`                                                                                                  | One task, full config                                                                                                                                                         |
+| `list_schedules`  | —                                                                                                       | Schedules: taskName, schedule (cron/interval/once), tz, nextRunAt, lastRunAt, paused, disabled, disabledBy, effectiveStatus (`disabled` when the row or its task is disabled) |
+| `get_schedule`    | `scheduleId`                                                                                            | One schedule: rule, tz, data, effectiveStatus                                                                                                                                 |
+| `create_schedule` | `taskName schedule tz?`                                                                                 | Create (or upsert by `dedupKey`) a schedule (mutation); `data` validated against the task `inputSchema`                                                                       |
+| `update_schedule` | `scheduleId schedule? tz?`                                                                              | Edit a schedule in place (mutation, partial merge)                                                                                                                            |
+| `pause_schedule`  | `scheduleId`                                                                                            | Pause one schedule instance (mutation)                                                                                                                                        |
+| `resume_schedule` | `scheduleId`                                                                                            | Resume a paused schedule (mutation)                                                                                                                                           |
+| `delete_schedule` | `scheduleId`                                                                                            | Delete a schedule; runs keep history (mutation)                                                                                                                               |
+| `list_runs`       | `task? status? since? until? runner? limit? offset?`                                                    | Runs, newest first; filter by task/status/runner and the `startedAt` window (`since`/`until`, ISO-8601, inclusive)                                                            |
+| `get_run`         | `runId`                                                                                                 | One run: status, error, log, result, artifacts                                                                                                                                |
+| `trigger_task`    | `name data?`                                                                                            | Run a task immediately (mutation); `data` validated against the task `inputSchema`                                                                                            |
+| `cancel_run`      | `runId`                                                                                                 | Cancel a running/queued run (mutation); a terminal run → 409                                                                                                                  |
+| `retry_run`       | `runId triggeredBy?`                                                                                    | Re-execute a finished run with its original data (mutation)                                                                                                                   |
+| `pause_task`      | `name`                                                                                                  | Stop scheduling a task (mutation)                                                                                                                                             |
+| `resume_task`     | `name`                                                                                                  | Resume a paused task (mutation)                                                                                                                                               |
+| `pause_queue`     | —                                                                                                       | Pause the whole queue (mutation, idempotent): recurring schedules skip the window, `once`/retries are deferred                                                                |
+| `resume_queue`    | —                                                                                                       | Resume a paused queue (mutation, idempotent); deferred runs play out once                                                                                                     |
+| `delete_task`     | `name`                                                                                                  | Delete a task; runs keep history (mutation)                                                                                                                                   |
+| `delete_run`      | `runId`                                                                                                 | Delete a run from history (mutation)                                                                                                                                          |
+| `list_webhooks`   | `limit? offset?`                                                                                        | Incoming webhooks; secrets are never returned (`hasSecret` + `previousSecretExpiresAt` only)                                                                                  |
+| `get_webhook`     | `webhookId`                                                                                             | One incoming webhook by id (secret values are write-only)                                                                                                                     |
+| `create_webhook`  | `taskName provider secret providerConfig? filter? template? previousSecret? priority? retry? dedupKey?` | Create a runtime webhook (mutation); `provider` ∈ \`generic                                                                                                                   |
+| `update_webhook`  | `webhookId` + any declarative field                                                                     | Edit a webhook in place (mutation, partial merge) — only fields present change                                                                                                |
+| `delete_webhook`  | `webhookId`                                                                                             | Delete a webhook (mutation); pending slots are retired as `slot-deleted`                                                                                                      |
+| `list_tokens`     | `limit? offset?`                                                                                        | Trigger tokens metadata only (never the plaintext or hash)                                                                                                                    |
+| `create_token`    | `taskName label expiresAt?`                                                                             | Create a trigger token for one task (mutation) — plaintext is returned exactly once                                                                                           |
+| `revoke_token`    | `tokenId`                                                                                               | Revoke a trigger token (mutation) — takes effect immediately                                                                                                                  |
+| `list_deliveries` | `webhookId? status? limit? offset?`                                                                     | Webhook delivery journal, newest first, with the `runIds` projection; `status` ∈ \`scheduled                                                                                  |
 
 `pause_queue`/`resume_queue` are **mutations** — gated by `--readonly` like the
 rest. There are deliberately **no bulk run tools**: a batch cancel/retry is an
 operator action (CLI `sched cancel <id...>` / admin API); an agent makes an
 explicit loop of `cancel_run`/`retry_run` calls.
 
-Mutations (`trigger_task`, `pause_task`, `resume_task`, `pause_queue`, `resume_queue`, `delete_run`, `cancel_run`, `retry_run`, `delete_task`, `create_schedule`, `update_schedule`, `pause_schedule`, `resume_schedule`, `delete_schedule`) are disabled in `--readonly` mode.
+Mutations (`trigger_task`, `pause_task`, `resume_task`, `pause_queue`, `resume_queue`, `delete_run`, `cancel_run`, `retry_run`, `delete_task`, `create_schedule`, `update_schedule`, `pause_schedule`, `resume_schedule`, `delete_schedule`, `create_webhook`, `update_webhook`, `delete_webhook`, `create_token`, `revoke_token`) are disabled in `--readonly` mode.
 
 ## Safety model
 
@@ -5323,3 +5360,28 @@ Embedded hosts set ceilings directly:
   silent skip.
 - The allowlist protects the daemon host / remote boxes / tool surface from a
   task whose config came from an untrusted source (agents authoring tasks).
+
+## Incoming webhooks
+
+- **Off by default** — the ingress listener exists only with `--ingress-port`
+  (default host `127.0.0.1`), serves only `POST /hooks/:id` + `GET /health`, and
+  the admin API has no `/hooks/:id` route.
+- **Raw-body HMAC** — signatures (`generic`, `github`, `stripe`, `telegram`) are
+  verified over the exact received bytes with constant-time comparison; an
+  unknown or bad-signature webhook answers the same `401` in comparable time
+  (one HMAC always computed for unknown ids). Stripe timestamps outside the
+  tolerance window (`providerConfig.toleranceSeconds`, default 300 s) are
+  rejected; duplicate signature headers are rejected.
+- **Write-only secrets** — webhook secrets never appear in any response
+  (`hasSecret` + `previousSecretExpiresAt` only), are stored only in storage,
+  and rotate with a 24 h overlap (`previousSecret` accepted until it expires).
+  `tasks.json` secrets use `${ENV}` placeholders resolved on the file path only;
+  an unset variable fails fast naming the variable, never the value.
+- **Abuse limits** — 1 MB body cap enforced before buffering, per-IP token
+  bucket (429 + `Retry-After`) checked before lookup/body read, delivery
+  journal capped and pruned (terminal deliveries 7 days by default) with the
+  journal payload trimmed to 64 KB on terminal writes.
+- **Trigger tokens** — scoped to `POST /tasks/{name}/run` of their own task;
+  only a sha256 hash is stored and the plaintext is shown once at creation.
+- `X-Forwarded-For` is not trusted for rate-limit keys — the socket address is
+  used; `/health` is intentionally outside the limiter.

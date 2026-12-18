@@ -11,6 +11,8 @@ dashboard (`sched-ui serve`).
 
 - Task / run status at a glance.
 - Trigger, pause, resume from the browser.
+- Incoming webhooks page (state badges, rotation, delivery journal) and trigger
+  tokens page (`<sched-webhooks>`, `<sched-tokens>`).
 - Embeddable as web components in any app.
 
 ## Install

@@ -5,13 +5,14 @@
 [![MCP](https://img.shields.io/badge/MCP-server-blue)](https://modelcontextprotocol.io)
 
 Model Context Protocol server for the [`@schedjs/core`](https://www.npmjs.com/package/@schedjs/core)
-cron scheduler — an **AI control plane**: list & get tasks and runs, trigger /
-pause / resume, delete. Lets LLM tooling operate your scheduler over stdio or
-Streamable HTTP.
+cron scheduler — an **AI control plane**: tasks, runs, schedules, queue, incoming
+webhooks, trigger tokens and the delivery journal. Lets LLM tooling operate your
+scheduler over stdio or Streamable HTTP.
 
 ## Features
 
-- 9 MCP tools over the admin API.
+- 29 MCP tools over the admin API (tasks, runs, schedules, queue, webhooks,
+  trigger tokens, deliveries).
 - stdio + Streamable HTTP transports.
 - `--readonly` guard for read-only deployments.
 

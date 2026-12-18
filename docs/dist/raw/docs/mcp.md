@@ -561,6 +561,192 @@ on a shared connection. Unknown session ids are rejected with `404`.
       Delete a run from history (mutation)
     </td>
   </tr>
+  
+  <tr>
+    <td>
+      <code>
+        list_webhooks
+      </code>
+    </td>
+    
+    <td>
+      <code>
+        limit? offset?
+      </code>
+    </td>
+    
+    <td>
+      Incoming webhooks; secrets are never returned (<code>
+        hasSecret
+      </code>
+      
+       + <code>
+        previousSecretExpiresAt
+      </code>
+      
+       only)
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        get_webhook
+      </code>
+    </td>
+    
+    <td>
+      <code>
+        webhookId
+      </code>
+    </td>
+    
+    <td>
+      One incoming webhook by id (secret values are write-only)
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        create_webhook
+      </code>
+    </td>
+    
+    <td>
+      <code>
+        taskName provider secret providerConfig? filter? template? previousSecret? priority? retry? dedupKey?
+      </code>
+    </td>
+    
+    <td>
+      Create a runtime webhook (mutation); <code>
+        provider
+      </code>
+      
+       ∈ `generic
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        update_webhook
+      </code>
+    </td>
+    
+    <td>
+      <code>
+        webhookId
+      </code>
+      
+       + any declarative field
+    </td>
+    
+    <td>
+      Edit a webhook in place (mutation, partial merge) — only fields present change
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        delete_webhook
+      </code>
+    </td>
+    
+    <td>
+      <code>
+        webhookId
+      </code>
+    </td>
+    
+    <td>
+      Delete a webhook (mutation); pending slots are retired as <code>
+        slot-deleted
+      </code>
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        list_tokens
+      </code>
+    </td>
+    
+    <td>
+      <code>
+        limit? offset?
+      </code>
+    </td>
+    
+    <td>
+      Trigger tokens metadata only (never the plaintext or hash)
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        create_token
+      </code>
+    </td>
+    
+    <td>
+      <code>
+        taskName label expiresAt?
+      </code>
+    </td>
+    
+    <td>
+      Create a trigger token for one task (mutation) — plaintext is returned exactly once
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        revoke_token
+      </code>
+    </td>
+    
+    <td>
+      <code>
+        tokenId
+      </code>
+    </td>
+    
+    <td>
+      Revoke a trigger token (mutation) — takes effect immediately
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        list_deliveries
+      </code>
+    </td>
+    
+    <td>
+      <code>
+        webhookId? status? limit? offset?
+      </code>
+    </td>
+    
+    <td>
+      Webhook delivery journal, newest first, with the <code>
+        runIds
+      </code>
+      
+       projection; <code>
+        status
+      </code>
+      
+       ∈ `scheduled
+    </td>
+  </tr>
 </tbody>
 </table>
 
@@ -569,7 +755,7 @@ rest. There are deliberately **no bulk run tools**: a batch cancel/retry is an
 operator action (CLI `sched cancel <id...>` / admin API); an agent makes an
 explicit loop of `cancel_run`/`retry_run` calls.
 
-Mutations (`trigger_task`, `pause_task`, `resume_task`, `pause_queue`, `resume_queue`, `delete_run`, `cancel_run`, `retry_run`, `delete_task`, `create_schedule`, `update_schedule`, `pause_schedule`, `resume_schedule`, `delete_schedule`) are disabled in `--readonly` mode.
+Mutations (`trigger_task`, `pause_task`, `resume_task`, `pause_queue`, `resume_queue`, `delete_run`, `cancel_run`, `retry_run`, `delete_task`, `create_schedule`, `update_schedule`, `pause_schedule`, `resume_schedule`, `delete_schedule`, `create_webhook`, `update_webhook`, `delete_webhook`, `create_token`, `revoke_token`) are disabled in `--readonly` mode.
 
 ## Safety model
 

@@ -771,18 +771,25 @@ export function createAdminApi(options: AdminApiOptions): AdminApi {
         const offset = num(url.searchParams.get('offset'));
         if (offset !== undefined) filter.offset = offset;
         const deliveries = await storage.listDeliveries(filter);
+        const MAX_RUN_IDS = 10_000;
         const out = [];
         for (const d of deliveries) {
           const runIds: string[] = [];
+          let runIdsTruncated = false;
           if (d.scheduleId !== null) {
-            // bounded projection: 20 pages × 500 = 10k runs per delivery is plenty
+            // bounded projection: 20 pages × 500 = 10k runs per delivery is plenty;
+            // past the cap we say so instead of silently clipping the list
             for (let pageNo = 0, off = 0; pageNo < 20; pageNo++, off += 500) {
               const page = await storage.listRuns({ scheduleId: d.scheduleId, limit: 500, offset: off });
               for (const run of page) runIds.push(run.id);
               if (page.length < 500) break;
             }
+            if (runIds.length === MAX_RUN_IDS) {
+              const probe = await storage.listRuns({ scheduleId: d.scheduleId, limit: 1, offset: MAX_RUN_IDS });
+              runIdsTruncated = probe.length > 0;
+            }
           }
-          out.push({ ...d, runIds });
+          out.push({ ...d, runIds, runIdsTruncated });
         }
         json(res, 200, { deliveries: out });
         return;

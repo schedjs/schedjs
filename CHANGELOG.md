@@ -3,6 +3,37 @@
 All notable changes to sched. The format follows [Keep a Changelog](https://keepachangelog.com/);
 versioning is per-package (monorepo), so every release lists the versions it shipped.
 
+## [0.61.4] — 2026-12-18
+
+core 0.61.2 · storage-mongo 0.7.1 · storage-mysql 0.7.2 · storage-postgres 0.7.1 ·
+admin-api 0.7.2 · mcp 0.7.1 · ui 0.5.3 · daemon 0.15.2 · cli 0.3.4
+
+Follow-up fixes and documentation.
+
+### Changed
+
+- **`GET /deliveries` flags a clipped projection.** The `runIds` list is capped at
+  10 000 runs per delivery; rows now carry `runIdsTruncated: true` when more runs
+  exist instead of silently clipping. Additive field, also in `openapi.json`.
+- **MySQL v11 migration widens `task_runs.schedule_id` online.** The column check
+  runs first (skipped when already `VARCHAR(255)`), and the ALTER asks for
+  `ALGORITHM=INPLACE, LOCK=NONE` (same 2-byte length prefix on utf8mb4), falling
+  back to the plain copy only when the server refuses.
+- **Ingress 413 drains for at most 5 s** (enough for the client to read the
+  response); a client that keeps streaming forever has its socket destroyed.
+- **UI delivery journal** shows run ids as copyable text (short id, full id in
+  the title); the dead `#run=` anchor is gone because the standalone dashboard
+  has no run-detail route.
+
+### Docs
+
+- MCP docs list all 29 tools and every `--readonly` mutation; package READMEs,
+  security docs, admin API notes and example client notes describe the
+  inbound-webhook surface; What's new covers waves 0.61.1–0.61.4 in one format;
+  the OpenAPI `info.version` tracks `@schedjs/admin-api`.
+- Docs parity is gated by the unit suite: MCP tools table ↔ registered tools,
+  OpenAPI `info.version` ↔ package version, What's new ↔ newest CHANGELOG wave.
+
 ## [0.61.3] — 2026-12-18
 
 mcp 0.7.1 (core 0.61.2 · storage-mongo 0.7.1 · storage-mysql 0.7.1 · storage-postgres 0.7.1 ·

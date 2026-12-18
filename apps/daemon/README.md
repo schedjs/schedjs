@@ -46,6 +46,12 @@ Example `tasks.json`:
 Runs survive restarts, locks are reaped, and every run is recorded in SQLite
 (switchable to MySQL/MariaDB, Postgres, or Mongo via storage adapters).
 
+Incoming provider webhooks: pass `--ingress-port <port>` (bind host
+`--ingress-host`, default `127.0.0.1`) to serve `POST /hooks/:id` +
+`GET /health` on a separate listener and declare webhooks in `tasks.json`
+(`webhooks[]`). See the [Admin API](https://schedjs.github.io/schedjs/docs/admin-api)
+and [tasks](https://schedjs.github.io/schedjs/docs/tasks) docs.
+
 ## Docs
 
 - [Self-hosting](https://schedjs.github.io/schedjs/docs/self-hosting)

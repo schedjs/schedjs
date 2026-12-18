@@ -129,14 +129,27 @@ export function createIngressServer(options: IngressServerOptions): IngressServe
     });
   });
 
+  // Answer 413 and drain briefly so the client can finish sending and read the
+  // response (a hard close makes undici report ECONNRESET and lose the 413).
+  // The socket stays usable after the drain; a client that keeps streaming
+  // forever loses its socket after the grace.
+  function rejectTooLarge(req: IncomingMessage, res: ServerResponse): void {
+    sendJson(res, 413, { error: 'payload too large' });
+    const timer = setTimeout(() => req.socket?.destroy(), 5_000);
+    timer.unref?.();
+    const clear = () => clearTimeout(timer);
+    req.once('end', clear);
+    req.once('close', clear);
+    req.resume();
+  }
+
   async function readBody(req: IncomingMessage, res: ServerResponse): Promise<Buffer | null> {
     // Content-Length fast path: refuse before reading a single byte.
     const cl = req.headers['content-length'];
     if (cl !== undefined) {
       const n = Number(cl);
       if (Number.isFinite(n) && n > maxBodyBytes) {
-        sendJson(res, 413, { error: 'payload too large' }, { connection: 'close' });
-        req.resume();
+        rejectTooLarge(req, res);
         return null;
       }
     }
@@ -147,8 +160,7 @@ export function createIngressServer(options: IngressServerOptions): IngressServe
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
         // check BEFORE buffering: a chunk must not be pushed past the cap
         if (total + buf.length > maxBodyBytes) {
-          sendJson(res, 413, { error: 'payload too large' }, { connection: 'close' });
-          req.resume();
+          rejectTooLarge(req, res);
           return null;
         }
         total += buf.length;

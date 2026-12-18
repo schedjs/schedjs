@@ -858,7 +858,9 @@ best-effort.
 `GET /deliveries?webhookId=&status=&limit=&offset=` — read-only journal of
 accepted webhooks, newest first. `status` ∈ `scheduled|dispatched|filtered|rejected|skipped|failed`
 (bad value → 400). Each row is a `DeliveryRecord` plus `runIds` — the projection
-`listRuns({ scheduleId })` computed on read (never stored). Typical verdicts:
+`listRuns({ scheduleId })` computed on read (never stored) — and
+`runIdsTruncated`: `true` when the projection hit its 10 000-run cap and more
+runs exist for that derived slot. Typical verdicts:
 `filtered` (filter not matched, 202), `rejected` (`bad-schema` inputSchema
 mismatch, 422), `skipped` (`webhook-disabled` / `slot-deleted`), `failed`
 (`task-missing` / `task-disabled`), `scheduled` → `dispatched`. Terminal
@@ -873,7 +875,14 @@ it is a **separate HTTP listener**, not part of the admin API (the admin API has
 no `/hooks/:id` route and answers 404 there). It serves exactly:
 
 - `POST /hooks/:id` — incoming provider webhook
-- `GET /health` — liveness
+- `GET /health` — liveness; answered before the rate limiter (probes are never
+throttled)
+
+The rate limiter keys on the socket's `remoteAddress`; `X-Forwarded-For` is
+deliberately **not** trusted (put a reverse proxy in front and rate-limit /
+forward at the edge if you need client-IP buckets). A `413` answers and drains the
+upload for at most 5 seconds (enough for the client to read the response; a
+client that keeps streaming forever is cut off).
 
 Request handling order and codes:
 

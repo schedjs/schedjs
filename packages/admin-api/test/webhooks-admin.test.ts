@@ -242,6 +242,31 @@ describe('admin api — webhooks CRUD + deliveries (task:5563)', () => {
     expect((await fetch(`${base}/deliveries`, { method: 'POST' })).status).toBe(405);
   });
 
+  it('GET /deliveries caps runIds at 10k and flags truncation instead of clipping silently', async () => {
+    const storage = new MemoryStorage();
+    await storage.recordDelivery(makeDelivery({ id: 'd1', webhookId: 'wh-a', deliveryId: 'a1', status: 'scheduled', scheduleId: 'wh:wh-a:a1' }));
+    let total = 10_001;
+    storage.listRuns = (async (filter?: { limit?: number; offset?: number }) => {
+      const limit = filter?.limit ?? 100;
+      const offset = filter?.offset ?? 0;
+      const n = Math.max(0, Math.min(limit, total - offset));
+      return Array.from({ length: n }, (_, i) => ({ id: `run-${offset + i}` })) as unknown as RunRecord[];
+    }) as typeof storage.listRuns;
+    const { base } = await startApi(storage);
+    const res = (await (await fetch(`${base}/deliveries`)).json()) as {
+      deliveries: Array<{ runIds: string[]; runIdsTruncated: boolean }>;
+    };
+    expect(res.deliveries[0]!.runIds).toHaveLength(10_000);
+    expect(res.deliveries[0]!.runIdsTruncated).toBe(true);
+
+    total = 3;
+    const small = (await (await fetch(`${base}/deliveries`)).json()) as {
+      deliveries: Array<{ runIds: string[]; runIdsTruncated: boolean }>;
+    };
+    expect(small.deliveries[0]!.runIds).toHaveLength(3);
+    expect(small.deliveries[0]!.runIdsTruncated).toBe(false);
+  });
+
   it('PATCH /webhooks/:id rejects secret fields for a file-managed webhook (400 file-managed)', async () => {
     const storage = new MemoryStorage();
     await storage.createWebhook(makeWebhook({ id: 'wh-file', secret: 'file-secret', fileManaged: true }));
