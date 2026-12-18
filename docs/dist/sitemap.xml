@@ -16,6 +16,9 @@
     <loc>/docs/tasks</loc>
   </url>
   <url>
+    <loc>/docs/webhooks</loc>
+  </url>
+  <url>
     <loc>/docs/runs</loc>
   </url>
   <url>

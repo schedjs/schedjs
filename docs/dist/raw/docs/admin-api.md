@@ -1,6 +1,6 @@
 # Admin API
 
-> REST reference — health, runs, tasks, schedules
+> REST reference — health, runs, tasks, schedules, queue, webhooks, trigger tokens and deliveries
 
 The daemon serves a small JSON API under `--admin-port` (mount point `/api`). Bearer auth
 is required when `SCHED_ADMIN_KEY` is set:

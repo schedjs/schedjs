@@ -13,6 +13,7 @@
 - [Comparison](https://schedjs.github.io/schedjs/raw/docs/comparison.md): sched next to the Node.js job schedulers and queues it is usually weighed against — BullMQ (and its commercial BullMQ-Pro), Bull, Kue, Bee, pg-boss and Agenda
 - [Quick start](https://schedjs.github.io/schedjs/raw/docs/quick-start.md): Three ways to run sched — pick your scale
 - [Tasks](https://schedjs.github.io/schedjs/raw/docs/tasks.md): The tasks.json format — schedules, runners, config
+- [Incoming webhooks](https://schedjs.github.io/schedjs/raw/docs/webhooks.md): Turn provider webhook events into scheduled runs — ingress listener, tasks.json webhooks[], signature verification, filter/template mapping, delivery journal and secret rotation
 - [Runs](https://schedjs.github.io/schedjs/raw/docs/runs.md): The run lifecycle and RunRecord
 - [Runner protocol](https://schedjs.github.io/schedjs/raw/docs/protocol.md): The wire contract between sched and workers
 - [HTTP runner](https://schedjs.github.io/schedjs/raw/docs/runners/http.md): Run tasks over HTTP — request/response, sync or accepted + poll
@@ -31,9 +32,9 @@
 - [Memory storage](https://schedjs.github.io/schedjs/raw/docs/storage/custom/memory-storage.md): A complete in-memory storage adapter — the reference implementation for the build-your-own storage story
 - [Storage](https://schedjs.github.io/schedjs/raw/docs/storage.md): The pluggable storage contract — SQLite, MySQL/MariaDB, Postgres, Mongo, or build-your-own
 - [Logging & observability](https://schedjs.github.io/schedjs/raw/docs/logging.md): Run logs, terminal events, engine events — what sched logs and how to wire your own
-- [Admin API](https://schedjs.github.io/schedjs/raw/docs/admin-api.md): REST reference — health, runs, tasks, schedules
+- [Admin API](https://schedjs.github.io/schedjs/raw/docs/admin-api.md): REST reference — health, runs, tasks, schedules, queue, webhooks, trigger tokens and deliveries
 - [Admin UI](https://schedjs.github.io/schedjs/raw/docs/ui.md): Four ways to consume the sched admin UI — standalone, embedded at a path, components, or your own on the admin api
-- [MCP server](https://schedjs.github.io/schedjs/raw/docs/mcp.md): Product MCP — AI control plane over the admin API (list/get tasks & runs, trigger/pause/resume, delete)
+- [MCP server](https://schedjs.github.io/schedjs/raw/docs/mcp.md): [object Object]
 - [CLI & daemon](https://schedjs.github.io/schedjs/raw/docs/cli.md): schedd (daemon) flags, env vars, config + sched (operator CLI) commands, exit codes
 - [Self-hosting](https://schedjs.github.io/schedjs/raw/docs/self-hosting.md): Docker stack, security, deployment
 - [Security (allowedTools)](https://schedjs.github.io/schedjs/raw/docs/security.md): The unified sandbox model — what a task may do, enforced before anything spawns
