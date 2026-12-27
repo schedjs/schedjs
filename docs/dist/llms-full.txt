@@ -4,6 +4,14 @@ Version history for sched, newest first. Versioning is **per-package** (monorepo
 so each wave lists the version matrix it shipped. The full, commit-level history
 lives in the repository [`CHANGELOG.md`](https://github.com/schedjs/schedjs/blob/main/CHANGELOG.md){rel="&#x22;nofollow&#x22;"}.
 
+## 2026-12-27 — 0.63.1 table names for shared databases (core 0.63.1 / storage-\* 0.9.1 / admin-api 0.9.1 / mcp 0.8.1 / daemon 0.16.4 / cli 0.4.2)
+
+Keep sched's tables out of your own database namespace.
+
+- **`tablePrefix`** on `createSqliteStorage`, `createPostgresStorage` and `createMysqlStorage` — every sched table and index name gets the prefix (`sched_secrets`, `sched_scheduled_tasks`), so your own `secrets` or `sessions` table no longer collides.
+- **`schema`** on `createPostgresStorage` — put all sched tables in a dedicated PostgreSQL schema.
+- Defaults unchanged: without these options sched uses the same table names as before.
+
 ## 2026-12-27 — 0.63.0 real run totals and clean sign-in (core 0.63.0 / storage-\* 0.9.0 / admin-api 0.9.0 / daemon 0.16.3 / ui 1.2.0)
 
 Honest pagination for run history and a sign-in form that always asks.
@@ -3057,6 +3065,8 @@ const storage = createSqliteStorage(new DatabaseSync('sched.db'));
 One file, no server, migrations applied on open. Right choice for a single daemon.
 SQLite lives in `@schedjs/core` — nothing extra to install.
 
+Shared database with your own tables? `createSqliteStorage(db, { tablePrefix: 'sched_' })` prefixes every sched table/index name (see [Storage → Table names in a shared database](https://schedjs.github.io/schedjs/../storage#table-names-in-a-shared-database)).
+
 ## Locking
 
 Claim is a conditional `UPDATE … WHERE locked_at IS NULL` with a `changes`-count
@@ -3082,6 +3092,9 @@ One driver (`mysql2`) covers both dialects — the same contract suite runs agai
 MariaDB 11 **and** MySQL 8, so neither dialect drifts. Right choice when sched must
 write into an existing MySQL-family database (e.g. a shared prod DB) instead of a
 SQLite file or a Mongo replica.
+
+Shared DB with your own `secrets`/`sessions` tables? Pass `tablePrefix: 'sched_'` to
+`createMysqlStorage(pool, opts)` (see [Storage → Table names in a shared database](https://schedjs.github.io/schedjs/../storage#table-names-in-a-shared-database)).
 
 ## Known gotchas
 
@@ -3110,6 +3123,10 @@ import { createPostgresStorage } from '@schedjs/storage-postgres';
 const pool = new Pool({ connectionString: 'postgres://user:pass@db:5432/sched' });
 const storage = await createPostgresStorage(pool);
 ```
+
+Shared database with your own tables? Pass `schema: 'sched'` (and/or `tablePrefix`) to
+`createPostgresStorage(pool, opts)` — sched tables live in that schema (see
+[Storage → Table names in a shared database](https://schedjs.github.io/schedjs/../storage#table-names-in-a-shared-database)).
 
 Same pattern as MySQL/MariaDB: versioned migrations applied on open
 (`sched_schema_version`), atomic claim via conditional `UPDATE`, JSON-as-TEXT,
@@ -4171,6 +4188,36 @@ The same option exists on `createMysqlStorage(pool, opts)`, `createPostgresStora
 and `createMongoStorage(db, opts)`, resolved per write (not once at open). Existing
 scope-less statements are deliberately scope-agnostic in OSS; a commercial build supplies
 the resolver and its own enforcement layer on top.
+
+## Table names in a shared database
+
+sched's SQL tables have short generic names (`scheduled_tasks`, `task_runs`, `schedules`,
+`webhooks`, `deliveries`, `trigger_tokens`, `sources`, `source_tokens`, `secrets`, `policy`,
+`source_audit`, `source_task_drift`, `users`, `api_keys`, `sessions`) and its indexes are
+`idx_*`. An embedding host that shares one database with sched can have a table with the
+same name (e.g. its own `secrets`). Two opt-in options move sched out of the way — with
+neither set, names stay exactly as before:
+
+- `tablePrefix` (SQLite, Postgres, MySQL) — prepended to every sched table and index name,
+  e.g. `sched_` → `sched_secrets`, `sched_scheduled_tasks`. Invalid identifiers
+  (`[A-Za-z_][A-Za-z0-9_]*`) throw at open.
+- `schema` (Postgres only) — a dedicated PostgreSQL schema for all sched tables (created on
+  migrate). Index names are never schema-qualified (Postgres puts them in the table's schema).
+
+```ts
+// Postgres: dedicated schema + prefix — the host's public.secrets stays untouched
+const storage = await createPostgresStorage(pool, { schema: 'sched', tablePrefix: 'sched_' });
+// SQLite / MySQL: prefix only
+const storage = createSqliteStorage(db, { tablePrefix: 'sched_' });
+```
+
+The prefix rewrites executed SQL only; a host table whose name merely contains a sched
+name (`my_secrets`) is untouched. Existing databases stay on the default (unprefixed)
+names: pick the option on a fresh database, or rename the tables yourself before opening
+with a prefix (`ALTER TABLE secrets RENAME TO sched_secrets;` for every table listed above;
+on Postgres `ALTER TABLE public.secrets SET SCHEMA sched`). Mongo collections are already
+namespaced (`sched_tasks`, `sched_runs`, …) and can be renamed per collection with
+`createMongoStorage(db, { collections })`.
 
 ## Run-record schema
 

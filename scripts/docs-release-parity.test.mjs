@@ -94,7 +94,8 @@ describe("What's new — format", () => {
 });
 
 describe("What's new — newest wave parity", () => {
-  const first = CHANGELOG.match(/^## \[([^\]]+)\]/m);
+  // skip an [Unreleased] section: the parity is about the newest released wave.
+  const first = CHANGELOG.match(/^## \[(\d[^\]]*)\]/m);
   it('has a CHANGELOG release heading', () => {
     expect(first).not.toBeNull();
   });

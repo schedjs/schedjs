@@ -3,7 +3,7 @@
   "info": {
     "title": "sched admin API",
     "description": "REST control-plane of the sched scheduler (daemon `--admin-port`, mounted at `/api/*` by default). Plain HTTP + JSON. Auth modes (requirements:209/212): `users` (cookie sessions), `keys` (Bearer ApiKey + SCHED_ADMIN_KEY), `both`, `trusted-proxy`, `none` (explicit open). Default-deny role matrix: viewer < operator < admin; /auth/* only in users/both. Contract lives in `docs/content/docs/10.admin-api.md`; generate a client in any language from this spec (`openapi-generator`, `kiota`, …).",
-    "version": "0.9.0",
+    "version": "0.9.1",
     "contact": {
       "name": "sched",
       "url": "https://github.com/schedjs"

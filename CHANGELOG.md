@@ -3,6 +3,20 @@
 All notable changes to sched. The format follows [Keep a Changelog](https://keepachangelog.com/);
 versioning is per-package (monorepo), so every release lists the versions it shipped.
 
+## [0.63.1] — 2026-12-27
+
+core 0.63.1 · storage-mongo 0.9.1 · storage-mysql 0.9.1 · storage-postgres 0.9.1 · admin-api 0.9.1 · mcp 0.8.1 · daemon 0.16.4 · cli 0.4.2
+
+### Added
+
+- **Storage table naming for shared databases** — `tablePrefix` option on
+  `createSqliteStorage` / `createPostgresStorage` / `createMysqlStorage` and `schema` option
+  on `createPostgresStorage`: prepends a prefix to every sched table and index name (and,
+  for Postgres, puts sched tables in a dedicated schema) so an embedding host's own
+  `secrets` / `sessions` / `sources` tables no longer collide with sched's. Default is
+  unchanged (no prefix, no schema); Mongo collections were already `sched_*`.
+  `createTableNameRewriter` is exported from `@schedjs/core`.
+
 ## [0.63.0] — 2026-12-27
 
 core 0.63.0 · storage-mongo 0.9.0 · storage-mysql 0.9.0 · storage-postgres 0.9.0 · admin-api 0.9.0 · daemon 0.16.3 · ui 1.2.0

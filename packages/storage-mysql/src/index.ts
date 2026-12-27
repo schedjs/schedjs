@@ -1,7 +1,7 @@
 import type { Pool, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import { createPool } from 'mysql2/promise';
 import { randomUUID } from 'node:crypto';
-import { assertApiKeyInvariant, defaultScopeResolver, resolveScope } from '@schedjs/core';
+import { assertApiKeyInvariant, createTableNameRewriter, defaultScopeResolver, resolveScope } from '@schedjs/core';
 import type {
   ScopeResolver,
   ApiKeyLookup,
@@ -1002,15 +1002,16 @@ const MIGRATIONS: Array<{ version: number; up: MigrationStep[] }> = [
   },
 ];
 
-async function migrate(pool: Pool): Promise<void> {
+async function migrate(pool: Pool, rename: (sql: string) => string): Promise<void> {
   const conn = await pool.getConnection();
+  const query = (sql: string, params?: unknown[]) => conn.query(rename(sql), params);
   try {
     // Session-level advisory lock FIRST: MySQL DDL implicitly commits, which
     // would release a row lock mid-migration; GET_LOCK survives the implicit
     // commits for the whole session. The version row is also locked FOR UPDATE
     // inside the transaction (belt + braces, task:5827). Lock name is
     // per-database: one server hosts several sched DBs (tests, apps).
-    const [lockRows] = (await conn.query(
+    const [lockRows] = (await query(
       `SELECT GET_LOCK(CONCAT('sched_schema_migration:', DATABASE()), 300) AS got`,
     )) as unknown as [Array<{ got: number | string | null }>, unknown];
     if (Number(lockRows[0]?.got) !== 1) {
@@ -1019,13 +1020,13 @@ async function migrate(pool: Pool): Promise<void> {
       );
     }
     // Under the lock: create the version table + the single version row.
-    await conn.query(`CREATE TABLE IF NOT EXISTS sched_schema_version (version INT NOT NULL PRIMARY KEY)`);
-    await conn.query(
+    await query(`CREATE TABLE IF NOT EXISTS sched_schema_version (version INT NOT NULL PRIMARY KEY)`);
+    await query(
       `INSERT IGNORE INTO sched_schema_version (version)
        SELECT 0 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM sched_schema_version)`,
     );
     await conn.beginTransaction();
-    const rows = (await conn.query(`SELECT version FROM sched_schema_version LIMIT 1 FOR UPDATE`))[0] as RowDataPacket[];
+    const rows = (await query(`SELECT version FROM sched_schema_version LIMIT 1 FOR UPDATE`))[0] as RowDataPacket[];
     const current = Number(rows[0]!.version);
     let version = current;
     for (const m of MIGRATIONS) {
@@ -1033,24 +1034,24 @@ async function migrate(pool: Pool): Promise<void> {
       for (const step of m.up) {
         if (typeof step === 'function') {
           // pass the SAME locked connection (never a fresh pool connection)
-          await step(conn);
+          await step({ query: (sql: string, params?: unknown[]) => query(sql, params) } as unknown as MigrationDb);
           continue;
         }
         if (typeof step === 'string') {
-          await conn.query(step);
+          await query(step);
         } else {
-          const cols = (await conn.query(
+          const cols = (await query(
             `SELECT COUNT(*) AS c FROM INFORMATION_SCHEMA.COLUMNS
              WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?`,
-            [step.guard.table, step.guard.column],
+            [rename(step.guard.table), step.guard.column],
           ))[0] as RowDataPacket[];
-          if (Number((cols[0] as { c: number | string }).c) === 0) await conn.query(step.sql);
+          if (Number((cols[0] as { c: number | string }).c) === 0) await query(step.sql);
         }
       }
       version = m.version; // track within the loop — a single UPDATE below, never one per migration
     }
     if (version > current) {
-      await conn.query(`UPDATE sched_schema_version SET version = ?`, [version]);
+      await query(`UPDATE sched_schema_version SET version = ?`, [version]);
     }
     await conn.commit();
   } catch (err) {
@@ -1062,7 +1063,7 @@ async function migrate(pool: Pool): Promise<void> {
     throw err;
   } finally {
     try {
-      await conn.query(`SELECT RELEASE_LOCK(CONCAT('sched_schema_migration:', DATABASE()))`);
+      await query(`SELECT RELEASE_LOCK(CONCAT('sched_schema_migration:', DATABASE()))`);
     } catch {
       // connection already gone — the lock dies with the session
     }
@@ -1087,10 +1088,19 @@ async function migrate(pool: Pool): Promise<void> {
 export interface MysqlStorageOptions {
   /** Scope resolver for the scope seam; OSS default resolves the constant 'default'. */
   scopeResolver?: ScopeResolver;
+  /**
+   * Prefix for every sched table/index name (task:6035) — for hosts whose
+   * database already has tables named `secrets`/`sources`/`sessions`/….
+   * Default: no prefix (existing databases unchanged).
+   */
+  tablePrefix?: string;
 }
 
 export async function createMysqlStorage(pool: Pool, options: MysqlStorageOptions = {}): Promise<Storage> {
-  await migrate(pool);
+  // task:6035: table naming seam — identity unless tablePrefix is set.
+  const rename = createTableNameRewriter({ tablePrefix: options.tablePrefix });
+  const query = (sql: string, params?: unknown[]) => pool.query(rename(sql), params);
+  await migrate(pool, rename);
   const scopeResolver = options.scopeResolver ?? defaultScopeResolver;
   /** Resolved per write (a commercial resolver may vary per call). */
   const currentScope = (): string => resolveScope(scopeResolver);
@@ -1098,19 +1108,19 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
   const now = () => Date.now();
 
   async function loadRun(runId: string): Promise<RunRecord | null> {
-    const rows = (await pool.query(`SELECT * FROM task_runs WHERE id = ?`, [runId]))[0] as RowDataPacket[];
+    const rows = (await query(`SELECT * FROM task_runs WHERE id = ?`, [runId]))[0] as RowDataPacket[];
     const row = rows[0] as RunRow | undefined;
     return row ? rowToRun(row) : null;
   }
 
   async function loadSchedule(id: string): Promise<ScheduleRecord | null> {
-    const rows = (await pool.query(`SELECT * FROM schedules WHERE id = ?`, [id]))[0] as RowDataPacket[];
+    const rows = (await query(`SELECT * FROM schedules WHERE id = ?`, [id]))[0] as RowDataPacket[];
     const row = rows[0] as ScheduleRow | undefined;
     return row ? rowToSchedule(row) : null;
   }
 
   async function loadWebhook(id: string): Promise<WebhookRecord | null> {
-    const rows = (await pool.query(`SELECT * FROM webhooks WHERE id = ?`, [id]))[0] as RowDataPacket[];
+    const rows = (await query(`SELECT * FROM webhooks WHERE id = ?`, [id]))[0] as RowDataPacket[];
     const row = rows[0] as WebhookRow | undefined;
     return row ? rowToWebhook(row) : null;
   }
@@ -1167,7 +1177,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
     return new Error(`duplicate webhook dedupKey: ${webhook.dedupKey ?? ''}`);
   }
   async function insertWebhookRow(w: WebhookRecord): Promise<void> {
-    await pool.query(
+    await query(
       `INSERT INTO webhooks
         (id, task_name, provider, provider_config, secret, previous_secret, previous_secret_expires_at, filter_json, template_json, priority, retry_json, dedup_key, paused, disabled, disabled_by, file_managed, created_at, updated_at, scope)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -1179,7 +1189,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
     if (sets.length === 0) return;
     params.push(w.id);
     try {
-      await pool.query(`UPDATE webhooks SET ${sets.join(', ')} WHERE id = ?`, params);
+      await query(`UPDATE webhooks SET ${sets.join(', ')} WHERE id = ?`, params);
     } catch (err) {
       if (isDuplicateKey(err)) throw dupDedupKey(w);
       throw err;
@@ -1187,13 +1197,13 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
   }
 
   async function loadDelivery(id: string): Promise<DeliveryRecord | null> {
-    const rows = (await pool.query(`SELECT * FROM deliveries WHERE id = ?`, [id]))[0] as RowDataPacket[];
+    const rows = (await query(`SELECT * FROM deliveries WHERE id = ?`, [id]))[0] as RowDataPacket[];
     const row = rows[0] as DeliveryRow | undefined;
     return row ? rowToDelivery(row) : null;
   }
 
   async function upsertScheduleRow(s: ScheduleRecord): Promise<void> {
-    await pool.query(
+    await query(
       `INSERT INTO schedules
         (id, task_name, schedule_json, tz, data, external_id, dedup_key, next_run_at, last_run_at, locked_at, fail_count, priority, retry_json, on_overlap, retry_count, last_run_id, paused, disabled, disabled_by, file_managed, owner, created_at, updated_at, scope)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1224,7 +1234,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
   }
 
   async function updateRunRow(runId: string, merged: RunRecord): Promise<void> {
-    await pool.query(
+    await query(
       `UPDATE task_runs SET
         task_name = ?, runner = ?, started_at = ?, finished_at = ?, status = ?, data = ?, result = ?, error = ?,
         progress = ?, log = ?, artifacts = ?, worker_ref = ?, attempt = ?, \`trigger\` = ?, triggered_by = ?, schedule_id = ?, temporary = ?, retry_of = ?
@@ -1236,7 +1246,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
   return {
     // --- tasks ---
     async upsertTask(task) {
-      await pool.query(
+      await query(
         `INSERT INTO scheduled_tasks
           (name, runner, schedule_json, tz, config_json, input_schema, label, description, next_run_at, last_run_at, locked_at, fail_count, priority, retry_json, on_overlap, retry_count, last_run_id, timeout_ms, paused, disabled, disabled_by, file_managed, origin, meta_json, created_at, updated_at, scope)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1298,13 +1308,13 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
     },
 
     async getTask(name) {
-      const rows = (await pool.query(`SELECT * FROM scheduled_tasks WHERE name = ?`, [name]))[0] as RowDataPacket[];
+      const rows = (await query(`SELECT * FROM scheduled_tasks WHERE name = ?`, [name]))[0] as RowDataPacket[];
       const row = rows[0] as TaskRow | undefined;
       return row ? rowToTask(row) : null;
     },
 
     async listTasks(filter: TaskListFilter = {}) {
-      const rows = (await pool.query(`SELECT * FROM scheduled_tasks ORDER BY name LIMIT ? OFFSET ?`, [
+      const rows = (await query(`SELECT * FROM scheduled_tasks ORDER BY name LIMIT ? OFFSET ?`, [
         Math.min(filter.limit ?? 100, 1000),
         filter.offset ?? 0,
       ]))[0] as RowDataPacket[];
@@ -1312,7 +1322,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
     },
 
     async deleteTask(name) {
-      await pool.query(`DELETE FROM scheduled_tasks WHERE name = ?`, [name]);
+      await query(`DELETE FROM scheduled_tasks WHERE name = ?`, [name]);
     },
 
     // --- schedules ---
@@ -1320,7 +1330,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
       // dedupKey is the stable handle for imperative upserts: a create whose
       // dedupKey already exists updates that row (id preserved), never a dup.
       if (schedule.dedupKey !== null && schedule.dedupKey !== undefined) {
-        const rows = (await pool.query(`SELECT * FROM schedules WHERE dedup_key = ?`, [schedule.dedupKey]))[0] as RowDataPacket[];
+        const rows = (await query(`SELECT * FROM schedules WHERE dedup_key = ?`, [schedule.dedupKey]))[0] as RowDataPacket[];
         const existing = rows[0] as ScheduleRow | undefined;
         if (existing && existing.id !== schedule.id) {
           await upsertScheduleRow({ ...schedule, id: existing.id });
@@ -1343,7 +1353,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
     },
 
     async deleteSchedule(id) {
-      await pool.query(`DELETE FROM schedules WHERE id = ?`, [id]);
+      await query(`DELETE FROM schedules WHERE id = ?`, [id]);
     },
 
     async listSchedules(filter: ScheduleListFilter = {}) {
@@ -1357,13 +1367,13 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
         `SELECT * FROM schedules ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ` +
         `ORDER BY id LIMIT ? OFFSET ?`;
       params.push(Math.min(filter.limit ?? 100, 1000), filter.offset ?? 0);
-      const rows = (await pool.query(sql, params))[0] as RowDataPacket[];
+      const rows = (await query(sql, params))[0] as RowDataPacket[];
       return (rows as unknown as ScheduleRow[]).map(rowToSchedule);
     },
 
     // --- schedule tick loop ---
     async listDueSchedules(nowDate) {
-      const rows = (await pool.query(
+      const rows = (await query(
         `SELECT * FROM schedules
          WHERE next_run_at IS NOT NULL AND next_run_at <= ?
            AND locked_at IS NULL AND paused = 0 AND disabled = 0
@@ -1377,7 +1387,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
     },
 
     async claimSchedule(id, at) {
-      const res = (await pool.query(
+      const res = (await query(
         `UPDATE schedules SET locked_at = ?, updated_at = ?
          WHERE id = ? AND locked_at IS NULL AND paused = 0 AND disabled = 0
            AND NOT EXISTS (
@@ -1390,7 +1400,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
     },
 
     async completeSchedule(id, result) {
-      await pool.query(
+      await query(
         `UPDATE schedules
          SET next_run_at = ?, last_run_at = ?, locked_at = NULL,
              fail_count = fail_count + ?, retry_count = ?, last_run_id = ?, updated_at = ?
@@ -1400,7 +1410,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
     },
 
     async reapZombieScheduleLocks(olderThan) {
-      const res = (await pool.query(
+      const res = (await query(
         `UPDATE schedules
          SET locked_at = NULL, fail_count = fail_count + 1, updated_at = ?
          WHERE locked_at IS NOT NULL AND locked_at < ?`,
@@ -1410,7 +1420,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
     },
 
     async refreshScheduleLock(id, at) {
-      const [res] = await pool.query(
+      const [res] = await query(
         `UPDATE schedules SET locked_at = ?, updated_at = ?
          WHERE id = ? AND locked_at IS NOT NULL`,
         [at.getTime(), now(), id],
@@ -1421,7 +1431,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
     },
 
     async clearScheduleLocks() {
-      const res = (await pool.query(
+      const res = (await query(
         `UPDATE schedules SET locked_at = NULL, updated_at = ?
          WHERE locked_at IS NOT NULL`,
         [now()],
@@ -1431,7 +1441,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
 
     // --- tick loop ---
     async listDueTasks(nowDate) {
-      const rows = (await pool.query(
+      const rows = (await query(
         `SELECT * FROM scheduled_tasks
          WHERE next_run_at IS NOT NULL AND next_run_at <= ?
            AND locked_at IS NULL AND paused = 0 AND disabled = 0
@@ -1442,7 +1452,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
     },
 
     async claimTask(name, at) {
-      const res = (await pool.query(
+      const res = (await query(
         `UPDATE scheduled_tasks SET locked_at = ?, updated_at = ?
          WHERE name = ? AND locked_at IS NULL AND paused = 0 AND disabled = 0`,
         [at.getTime(), now(), name],
@@ -1451,7 +1461,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
     },
 
     async completeTask(name, result) {
-      await pool.query(
+      await query(
         `UPDATE scheduled_tasks
          SET next_run_at = ?, last_run_at = ?, locked_at = NULL,
              fail_count = fail_count + ?, retry_count = ?, last_run_id = ?, updated_at = ?
@@ -1461,7 +1471,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
     },
 
     async reapZombieLocks(olderThan) {
-      const res = (await pool.query(
+      const res = (await query(
         `UPDATE scheduled_tasks
          SET locked_at = NULL, fail_count = fail_count + 1, updated_at = ?
          WHERE locked_at IS NOT NULL AND locked_at < ?`,
@@ -1471,7 +1481,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
     },
 
     async refreshLock(name, at) {
-      await pool.query(
+      await query(
         `UPDATE scheduled_tasks SET locked_at = ?, updated_at = ?
          WHERE name = ? AND locked_at IS NOT NULL`,
         [at.getTime(), now(), name],
@@ -1479,7 +1489,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
     },
 
     async clearLocks() {
-      const res = (await pool.query(
+      const res = (await query(
         `UPDATE scheduled_tasks SET locked_at = NULL, updated_at = ?
          WHERE locked_at IS NOT NULL`,
         [now()],
@@ -1489,7 +1499,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
 
     // --- run history ---
     async createRun(run) {
-      await pool.query(
+      await query(
         `INSERT INTO task_runs
           (id, task_name, runner, started_at, finished_at, status, data, result, error, progress, log, artifacts, worker_ref, attempt, \`trigger\`, triggered_by, schedule_id, temporary, retry_of, scope)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -1502,11 +1512,11 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
     },
 
     async deleteRun(runId) {
-      await pool.query(`DELETE FROM task_runs WHERE id = ?`, [runId]);
+      await query(`DELETE FROM task_runs WHERE id = ?`, [runId]);
     },
 
     async pruneRuns({ olderThan, temporary }) {
-      const res = (await pool.query(
+      const res = (await query(
         `DELETE FROM task_runs
          WHERE finished_at IS NOT NULL AND finished_at < ?
            AND temporary = ? AND status IN ('succeeded', 'failed', 'cancelled')`,
@@ -1547,7 +1557,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
         `SELECT * FROM task_runs ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ` +
         `ORDER BY started_at DESC LIMIT ? OFFSET ?`;
       params.push(Math.min(filter.limit ?? 100, 1000), filter.offset ?? 0);
-      const rows = (await pool.query(sql, params))[0] as RowDataPacket[];
+      const rows = (await query(sql, params))[0] as RowDataPacket[];
       return (rows as unknown as RunRow[]).map(rowToRun);
     },
 
@@ -1579,7 +1589,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
         params.push(filter.until.getTime());
       }
       const sql = `SELECT COUNT(*) AS c FROM task_runs ${where.length ? 'WHERE ' + where.join(' AND ') : ''}`;
-      const rows = (await pool.query(sql, params))[0] as Array<{ c?: number | string }>;
+      const rows = (await query(sql, params))[0] as Array<{ c?: number | string }>;
       return Number(rows[0]?.c ?? 0);
     },
 
@@ -1629,7 +1639,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
       if (sets.length === 0) return;
       params.push(id);
       try {
-        await pool.query(`UPDATE webhooks SET ${sets.join(', ')} WHERE id = ?`, params);
+        await query(`UPDATE webhooks SET ${sets.join(', ')} WHERE id = ?`, params);
       } catch (err) {
         if (isDuplicateKey(err)) throw dupDedupKey(patch);
         throw err;
@@ -1637,20 +1647,20 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
     },
 
     async deleteWebhook(id) {
-      await pool.query(`DELETE FROM webhooks WHERE id = ?`, [id]);
+      await query(`DELETE FROM webhooks WHERE id = ?`, [id]);
     },
 
     async listWebhooks(filter = {}) {
       const limit = Math.min(filter.limit ?? 100, 1000);
       const offset = filter.offset ?? 0;
-      const [rows] = await pool.query(`SELECT * FROM webhooks ORDER BY id LIMIT ? OFFSET ?`, [limit, offset]);
+      const [rows] = await query(`SELECT * FROM webhooks ORDER BY id LIMIT ? OFFSET ?`, [limit, offset]);
       return (rows as unknown as WebhookRow[]).map(rowToWebhook);
     },
 
     // --- webhook deliveries ---
     async recordDelivery(delivery) {
       try {
-        await pool.query(
+        await query(
           `INSERT INTO deliveries
             (id, webhook_id, delivery_id, received_at, status, reason, reason_code, payload_digest, payload_size, payload, schedule_id, data, scope)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -1664,7 +1674,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
     },
 
     async getDeliveryByKey(webhookId, deliveryId) {
-      const [rows] = await pool.query(`SELECT * FROM deliveries WHERE webhook_id = ? AND delivery_id = ?`, [
+      const [rows] = await query(`SELECT * FROM deliveries WHERE webhook_id = ? AND delivery_id = ?`, [
         webhookId,
         deliveryId,
       ]);
@@ -1673,7 +1683,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
     },
 
     async getDelivery(id) {
-      const [rows] = await pool.query(`SELECT * FROM deliveries WHERE id = ?`, [id]);
+      const [rows] = await query(`SELECT * FROM deliveries WHERE id = ?`, [id]);
       const row = (rows as DeliveryRow[])[0];
       return row ? rowToDelivery(row) : null;
     },
@@ -1693,18 +1703,18 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
         `SELECT * FROM deliveries ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ` +
         `ORDER BY received_at DESC, id ASC LIMIT ? OFFSET ?`;
       params.push(Math.min(filter.limit ?? 100, 1000), filter.offset ?? 0);
-      const [rows] = await pool.query(sql, params);
+      const [rows] = await query(sql, params);
       return (rows as unknown as DeliveryRow[]).map(rowToDelivery);
     },
 
     async updateDelivery(id, cas) {
       const { sets, params } = buildSets(DELIVERY_COLUMNS, cas.patch as Record<string, unknown>);
       if (sets.length === 0) {
-        const [rows] = await pool.query(`SELECT 1 FROM deliveries WHERE id = ? AND status = ?`, [id, cas.expect]);
+        const [rows] = await query(`SELECT 1 FROM deliveries WHERE id = ? AND status = ?`, [id, cas.expect]);
         return (rows as unknown[]).length > 0;
       }
       params.push(id, cas.expect);
-      const [res] = await pool.query(
+      const [res] = await query(
         `UPDATE deliveries SET ${sets.join(', ')} WHERE id = ? AND status = ?`,
         params,
       );
@@ -1712,7 +1722,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
     },
 
     async pruneDeliveries({ olderThan }) {
-      const [res] = await pool.query(
+      const [res] = await query(
         `DELETE FROM deliveries
          WHERE status IN ('dispatched', 'filtered', 'rejected', 'skipped', 'failed')
            AND received_at < ?
@@ -1725,7 +1735,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
     // --- derived webhook slots ---
     async createDerivedSlot(schedule) {
       try {
-        await pool.query(
+        await query(
           `INSERT INTO schedules
             (id, task_name, schedule_json, tz, data, external_id, dedup_key, next_run_at, last_run_at, locked_at, fail_count, priority, retry_json, on_overlap, retry_count, last_run_id, paused, disabled, disabled_by, file_managed, owner, created_at, updated_at, scope)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -1739,7 +1749,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
     },
 
     async pruneDerivedSlots() {
-      const [res] = await pool.query(
+      const [res] = await query(
         `DELETE FROM schedules
          WHERE LEFT(id, 3) = 'wh:' AND locked_at IS NULL
            AND NOT (
@@ -1752,7 +1762,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
 
     // --- users (access, requirements:210) ---
     async createUser(user) {
-      await pool.query(
+      await query(
         `INSERT INTO users (id, scope, login, password_hash, role, created_at, disabled_at, last_login_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
         [
@@ -1769,13 +1779,13 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
     },
 
     async getUserById(id) {
-      const [rows] = await pool.query(`SELECT * FROM users WHERE id = ?`, [id]);
+      const [rows] = await query(`SELECT * FROM users WHERE id = ?`, [id]);
       const row = (rows as UserRow[])[0];
       return row ? rowToUser(row) : null;
     },
 
     async getUserByLogin(login) {
-      const [rows] = await pool.query(`SELECT * FROM users WHERE login = ?`, [login]);
+      const [rows] = await query(`SELECT * FROM users WHERE login = ?`, [login]);
       const row = (rows as UserRow[])[0];
       return row ? rowToUser(row) : null;
     },
@@ -1783,12 +1793,12 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
     async listUsers(filter = {}) {
       const limit = Math.min(filter.limit ?? 100, 1000);
       const offset = filter.offset ?? 0;
-      const [rows] = await pool.query(`SELECT * FROM users ORDER BY id LIMIT ? OFFSET ?`, [limit, offset]);
+      const [rows] = await query(`SELECT * FROM users ORDER BY id LIMIT ? OFFSET ?`, [limit, offset]);
       return (rows as unknown as UserRow[]).map(rowToUser);
     },
 
     async updateUser(user) {
-      await pool.query(
+      await query(
         `UPDATE users SET password_hash = ?, role = ?, disabled_at = ?, last_login_at = ? WHERE id = ?`,
         [user.passwordHash, user.role, epoch(user.disabledAt), epoch(user.lastLoginAt), user.id],
       );
@@ -1797,7 +1807,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
     // --- API keys (access, requirements:211; trigger tokens = scope=trigger) ---
     async createApiKey(key) {
       assertApiKeyInvariant(key);
-      await pool.query(
+      await query(
         `INSERT INTO api_keys (id, scope, label, key_hash, prefix, key_scope, task_name, subject_user_id, created_by, created_at, expires_at, revoked_at, last_used_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
@@ -1819,7 +1829,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
     },
 
     async getApiKeyByHash(keyHash) {
-      const [rows] = await pool.query(
+      const [rows] = await query(
         `SELECT k.*, CASE WHEN k.subject_user_id IS NULL THEN 0 ELSE COALESCE((SELECT CASE WHEN u.disabled_at IS NOT NULL THEN 1 ELSE 0 END FROM users u WHERE u.id = k.subject_user_id), 0) END AS subject_disabled
          FROM api_keys k WHERE k.key_hash = ?`,
         [keyHash],
@@ -1845,7 +1855,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
         where.push('subject_user_id = ?');
         params.push(filter.subjectUserId);
       }
-      const [rows] = await pool.query(
+      const [rows] = await query(
         `SELECT * FROM api_keys${where.length > 0 ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY id LIMIT ? OFFSET ?`,
         [...params, limit, filter.offset ?? 0],
       );
@@ -1853,19 +1863,19 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
     },
 
     async revokeApiKey(id, revokedAt = new Date()) {
-      await pool.query(`UPDATE api_keys SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`, [
+      await query(`UPDATE api_keys SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`, [
         revokedAt.getTime(),
         id,
       ]);
     },
 
     async touchApiKey(id, at) {
-      await pool.query(`UPDATE api_keys SET last_used_at = ? WHERE id = ?`, [at.getTime(), id]);
+      await query(`UPDATE api_keys SET last_used_at = ? WHERE id = ?`, [at.getTime(), id]);
     },
 
     // --- sessions (access, requirements:210) ---
     async createSession(session) {
-      await pool.query(
+      await query(
         `INSERT INTO sessions (id, scope, user_id, token_hash, created_at, last_seen_at, expires_at, revoked_at, ip, user_agent)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
@@ -1884,7 +1894,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
     },
 
     async getSessionByHash(tokenHash) {
-      const [rows] = await pool.query(
+      const [rows] = await query(
         `SELECT s.*, u.login AS u_login, u.role AS u_role, u.disabled_at AS u_disabled_at
          FROM sessions s LEFT JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?`,
         [tokenHash],
@@ -1900,7 +1910,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
     },
 
     async touchSession(id, at) {
-      await pool.query(`UPDATE sessions SET last_seen_at = ? WHERE id = ?`, [at.getTime(), id]);
+      await query(`UPDATE sessions SET last_seen_at = ? WHERE id = ?`, [at.getTime(), id]);
     },
 
     async listSessions(filter = {}) {
@@ -1911,7 +1921,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
         where.push('user_id = ?');
         params.push(filter.userId);
       }
-      const [rows] = await pool.query(
+      const [rows] = await query(
         `SELECT * FROM sessions${where.length > 0 ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY id LIMIT ? OFFSET ?`,
         [...params, limit, filter.offset ?? 0],
       );
@@ -1919,14 +1929,14 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
     },
 
     async revokeSession(id, revokedAt = new Date()) {
-      await pool.query(`UPDATE sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`, [
+      await query(`UPDATE sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`, [
         revokedAt.getTime(),
         id,
       ]);
     },
 
     async revokeUserSessions(userId, revokedAt = new Date()) {
-      const [res] = await pool.query(
+      const [res] = await query(
         `UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL`,
         [revokedAt.getTime(), userId],
       );
@@ -1937,7 +1947,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
     async createTriggerToken(token) {
       assertApiKeyInvariant({ scope: 'trigger', taskName: token.taskName });
       try {
-        await pool.query(
+        await query(
           `INSERT INTO api_keys (id, scope, label, key_hash, prefix, key_scope, task_name, subject_user_id, created_by, created_at, expires_at, revoked_at, last_used_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
@@ -1960,7 +1970,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
         // partial-failure retry (task:5827): the api_keys step may already have
         // landed for this exact token — continue to the trigger_tokens step.
         if (!isDuplicateKey(err)) throw err;
-        const [rows] = await pool.query(`SELECT id, key_scope, task_name FROM api_keys WHERE key_hash = ?`, [
+        const [rows] = await query(`SELECT id, key_scope, task_name FROM api_keys WHERE key_hash = ?`, [
           token.tokenHash,
         ]);
         const existing = (rows as Array<{ id: string; key_scope: string; task_name: string | null }>)[0];
@@ -1977,7 +1987,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
       }
       // upsert on id — an update never overwrites the stored token_hash;
       // a stale mirror hash is preserved (api_keys is the source of truth)
-      await pool.query(
+      await query(
         `INSERT INTO trigger_tokens (id, task_name, label, token_hash, created_at, expires_at, revoked_at, last_used_at, scope)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON DUPLICATE KEY UPDATE
@@ -2001,13 +2011,13 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
     },
 
     async getTriggerTokenByHash(tokenHash) {
-      const [keyRows] = await pool.query(
+      const [keyRows] = await query(
         `SELECT * FROM api_keys WHERE key_hash = ? AND key_scope = 'trigger'`,
         [tokenHash],
       );
       const keyRow = (keyRows as ApiKeyRow[])[0];
       if (keyRow) return apiKeyToTriggerToken(rowToApiKey(keyRow));
-      const [rows] = await pool.query(`SELECT * FROM trigger_tokens WHERE token_hash = ?`, [tokenHash]);
+      const [rows] = await query(`SELECT * FROM trigger_tokens WHERE token_hash = ?`, [tokenHash]);
       const row = (rows as TriggerTokenRow[])[0];
       return row ? rowToTriggerToken(row) : null;
     },
@@ -2015,41 +2025,41 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
     async listTriggerTokens(filter = {}) {
       const limit = Math.min(filter.limit ?? 100, 1000);
       const offset = filter.offset ?? 0;
-      const [keyRows] = await pool.query(`SELECT * FROM api_keys WHERE key_scope = 'trigger' ORDER BY id`);
+      const [keyRows] = await query(`SELECT * FROM api_keys WHERE key_scope = 'trigger' ORDER BY id`);
       const keys = (keyRows as ApiKeyRow[]).map((r) => apiKeyToTriggerToken(rowToApiKey(r)));
       const known = new Set(keys.map((k) => k.id));
-      const [legacyRows] = await pool.query(`SELECT * FROM trigger_tokens ORDER BY id`);
+      const [legacyRows] = await query(`SELECT * FROM trigger_tokens ORDER BY id`);
       const legacy = (legacyRows as unknown as TriggerTokenRow[]).map(rowToTriggerToken).filter((t) => !known.has(t.id));
       const all = [...keys, ...legacy].sort((a, b) => a.id.localeCompare(b.id));
       return all.slice(offset, offset + limit);
     },
 
     async revokeTriggerToken(id, revokedAt = new Date()) {
-      await pool.query(`UPDATE api_keys SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`, [
+      await query(`UPDATE api_keys SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`, [
         revokedAt.getTime(),
         id,
       ]);
-      await pool.query(`UPDATE trigger_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`, [
+      await query(`UPDATE trigger_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`, [
         revokedAt.getTime(),
         id,
       ]);
     },
 
     async touchTriggerToken(id, at) {
-      await pool.query(`UPDATE api_keys SET last_used_at = ? WHERE id = ?`, [at.getTime(), id]);
-      await pool.query(`UPDATE trigger_tokens SET last_used_at = ? WHERE id = ?`, [at.getTime(), id]);
+      await query(`UPDATE api_keys SET last_used_at = ? WHERE id = ?`, [at.getTime(), id]);
+      await query(`UPDATE trigger_tokens SET last_used_at = ? WHERE id = ?`, [at.getTime(), id]);
     },
 
     // --- runtime policy (task:5785) ---
     async getPolicy(id) {
-      const [rows] = await pool.query(`SELECT id, data, updated_at FROM policy WHERE id = ?`, [id]);
+      const [rows] = await query(`SELECT id, data, updated_at FROM policy WHERE id = ?`, [id]);
       const row = (rows as Array<{ id: string; data: string; updated_at: number }>)[0];
       if (!row) return null;
       return { id: row.id, data: json(row.data), updatedAt: new Date(Number(row.updated_at)) };
     },
 
     async putPolicy(policy) {
-      await pool.query(
+      await query(
         `INSERT INTO policy (id, data, updated_at, scope) VALUES (?, ?, ?, ?)
          ON DUPLICATE KEY UPDATE data = VALUES(data), updated_at = VALUES(updated_at)`,
         [policy.id, JSON.stringify(policy.data ?? null), Date.now(), currentScope()],
@@ -2058,7 +2068,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
 
     // --- secret store (task:5786) ---
     async putSecret(secret) {
-      await pool.query(
+      await query(
         `INSERT INTO secrets (name, scope, ciphertext, key_version, updated_by, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?)
          ON DUPLICATE KEY UPDATE ciphertext = VALUES(ciphertext), key_version = VALUES(key_version),
@@ -2076,7 +2086,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
     },
 
     async getSecret(name) {
-      const [rows] = await pool.query(
+      const [rows] = await query(
         `SELECT name, ciphertext, key_version, updated_by, created_at, updated_at FROM secrets WHERE name = ?`,
         [name],
       );
@@ -2100,7 +2110,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
     },
 
     async listSecrets() {
-      const [rows] = await pool.query(
+      const [rows] = await query(
         `SELECT name, ciphertext, key_version, updated_by, created_at, updated_at FROM secrets ORDER BY name`,
       );
       return (
@@ -2123,7 +2133,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
     },
 
     async deleteSecret(name) {
-      await pool.query(`DELETE FROM secrets WHERE name = ?`, [name]);
+      await query(`DELETE FROM secrets WHERE name = ?`, [name]);
     },
 
     // --- audit journal (task:5786) ---
@@ -2139,7 +2149,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
         digestTo: entry.digestTo ?? null,
         detail: entry.detail ?? null,
       };
-      await pool.query(
+      await query(
         `INSERT INTO source_audit (id, scope, at, actor, action, source_id, task_name, digest_from, digest_to, detail)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
@@ -2186,7 +2196,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
         where.push('at <= ?');
         params.push(filter.to.getTime());
       }
-      const [rows] = await pool.query(
+      const [rows] = await query(
         `SELECT id, at, actor, action, source_id, task_name, digest_from, digest_to, detail FROM source_audit${
           where.length > 0 ? ` WHERE ${where.join(' AND ')}` : ''
         } ORDER BY at DESC, id DESC LIMIT ?`,
@@ -2206,13 +2216,13 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
     },
 
     async pruneAudit(before) {
-      const [res] = await pool.query(`DELETE FROM source_audit WHERE at < ?`, [before.getTime()]);
+      const [res] = await query(`DELETE FROM source_audit WHERE at < ?`, [before.getTime()]);
       return Number((res as ResultSetHeader).affectedRows);
     },
 
     // --- sources (task:5788) ---
     async putSource(source) {
-      await pool.query(
+      await query(
         `INSERT INTO sources (id, scope, type, state, last_error, data, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
          ON DUPLICATE KEY UPDATE type = VALUES(type), state = VALUES(state),
@@ -2231,7 +2241,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
     },
 
     async getSource(id) {
-      const [rows] = await pool.query(
+      const [rows] = await query(
         `SELECT id, type, state, last_error, data, created_at, updated_at FROM sources WHERE id = ?`,
         [id],
       );
@@ -2240,19 +2250,19 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
     },
 
     async listSources() {
-      const [rows] = await pool.query(
+      const [rows] = await query(
         `SELECT id, type, state, last_error, data, created_at, updated_at FROM sources ORDER BY id`,
       );
       return (rows as Array<Record<string, unknown>>).map(rowToSource);
     },
 
     async deleteSource(id) {
-      await pool.query(`DELETE FROM sources WHERE id = ?`, [id]);
+      await query(`DELETE FROM sources WHERE id = ?`, [id]);
     },
 
     // --- source push tokens (task:5791) ---
     async putSourceToken(token) {
-      await pool.query(
+      await query(
         `INSERT INTO source_tokens (id, scope, source_id, label, token_hash, created_at, revoked_at)
          VALUES (?, ?, ?, ?, ?, ?, ?)
          ON DUPLICATE KEY UPDATE label = VALUES(label), revoked_at = VALUES(revoked_at)`,
@@ -2269,7 +2279,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
     },
 
     async getSourceTokenByHash(tokenHash) {
-      const [rows] = await pool.query(`SELECT * FROM source_tokens WHERE token_hash = ?`, [tokenHash]);
+      const [rows] = await query(`SELECT * FROM source_tokens WHERE token_hash = ?`, [tokenHash]);
       const row = (rows as Array<Record<string, unknown>>)[0];
       return row ? rowToSourceToken(row) : null;
     },
@@ -2277,13 +2287,13 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
     async listSourceTokens(sourceId) {
       const [rows] =
         sourceId === undefined
-          ? await pool.query(`SELECT * FROM source_tokens ORDER BY id`)
-          : await pool.query(`SELECT * FROM source_tokens WHERE source_id = ? ORDER BY id`, [sourceId]);
+          ? await query(`SELECT * FROM source_tokens ORDER BY id`)
+          : await query(`SELECT * FROM source_tokens WHERE source_id = ? ORDER BY id`, [sourceId]);
       return (rows as Array<Record<string, unknown>>).map(rowToSourceToken);
     },
 
     async revokeSourceToken(id, revokedAt = new Date()) {
-      await pool.query(`UPDATE source_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`, [
+      await query(`UPDATE source_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`, [
         revokedAt.getTime(),
         id,
       ]);
@@ -2291,7 +2301,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
 
     // --- source task drift ---
     async putSourceTaskDrift(record) {
-      await pool.query(
+      await query(
         `INSERT INTO source_task_drift (source_id, task_name, digest, scope, rejected_at, rejected_by)
          VALUES (?, ?, ?, ?, ?, ?)
          ON DUPLICATE KEY UPDATE rejected_at = VALUES(rejected_at), rejected_by = VALUES(rejected_by)`,
@@ -2311,7 +2321,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
         sourceId === undefined
           ? `SELECT source_id, task_name, digest, rejected_at, rejected_by FROM source_task_drift ORDER BY source_id, task_name, digest`
           : `SELECT source_id, task_name, digest, rejected_at, rejected_by FROM source_task_drift WHERE source_id = ? ORDER BY task_name, digest`;
-      const [rows] = await pool.query(sql, sourceId === undefined ? [] : [sourceId]);
+      const [rows] = await query(sql, sourceId === undefined ? [] : [sourceId]);
       return (rows as Array<Record<string, unknown>>).map((r) => ({
         sourceId: String(r.source_id),
         taskName: String(r.task_name),
@@ -2322,7 +2332,7 @@ export async function createMysqlStorage(pool: Pool, options: MysqlStorageOption
     },
 
     async deleteSourceTaskDrift(sourceId, taskName, digest) {
-      await pool.query(`DELETE FROM source_task_drift WHERE source_id = ? AND task_name = ? AND digest = ?`, [
+      await query(`DELETE FROM source_task_drift WHERE source_id = ? AND task_name = ? AND digest = ?`, [
         sourceId,
         taskName,
         digest,

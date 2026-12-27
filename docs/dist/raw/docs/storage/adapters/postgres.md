@@ -14,6 +14,10 @@ const pool = new Pool({ connectionString: 'postgres://user:pass@db:5432/sched' }
 const storage = await createPostgresStorage(pool);
 ```
 
+Shared database with your own tables? Pass `schema: 'sched'` (and/or `tablePrefix`) to
+`createPostgresStorage(pool, opts)` — sched tables live in that schema (see
+[Storage → Table names in a shared database](../storage#table-names-in-a-shared-database)).
+
 Same pattern as MySQL/MariaDB: versioned migrations applied on open
 (`sched_schema_version`), atomic claim via conditional `UPDATE`, JSON-as-TEXT,
 placeholder `$1..$n`, upsert `ON CONFLICT … DO UPDATE SET … EXCLUDED`. The

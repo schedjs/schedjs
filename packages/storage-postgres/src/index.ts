@@ -1,7 +1,7 @@
 import pg from 'pg';
 import type { Pool } from 'pg';
 import { randomUUID } from 'node:crypto';
-import { assertApiKeyInvariant, defaultScopeResolver, resolveScope } from '@schedjs/core';
+import { assertApiKeyInvariant, createTableNameRewriter, defaultScopeResolver, resolveScope } from '@schedjs/core';
 import type {
   ScopeResolver,
   ApiKeyRecord,
@@ -943,40 +943,42 @@ const MIGRATIONS: Array<{ version: number; up: Array<string | ((pool: Pool) => P
   },
 ];
 
-async function migrate(pool: Pool): Promise<void> {
+async function migrate(pool: Pool, rename: (sql: string) => string, schema?: string): Promise<void> {
   const client = await pool.connect();
+  const query = (sql: string, params?: unknown[]) => client.query<Record<string, any>>(rename(sql), params);
   try {
-    await client.query('BEGIN');
+    await query('BEGIN');
+    if (schema) await query(`CREATE SCHEMA IF NOT EXISTS "${schema}"`);
     // Coarse gate: serializes concurrent starts before any DDL (a concurrent
     // CREATE TABLE IF NOT EXISTS can race on pg_type); xact-scoped, released
     // on COMMIT/ROLLBACK.
-    await client.query(`SELECT pg_advisory_xact_lock(hashtext(current_database()), 5827)`);
-    await client.query(`CREATE TABLE IF NOT EXISTS sched_schema_version (version INT NOT NULL PRIMARY KEY)`);
+    await query(`SELECT pg_advisory_xact_lock(hashtext(current_database()), 5827)`);
+    await query(`CREATE TABLE IF NOT EXISTS sched_schema_version (version INT NOT NULL PRIMARY KEY)`);
     // Exactly one version row — it is the row lock every starter serializes on.
-    await client.query(
+    await query(
       `INSERT INTO sched_schema_version (version) SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM sched_schema_version)`,
     );
-    const res = await client.query(`SELECT version FROM sched_schema_version LIMIT 1 FOR UPDATE`);
+    const res = await query(`SELECT version FROM sched_schema_version LIMIT 1 FOR UPDATE`);
     const current = Number(res.rows[0]!.version);
     let version = current;
     for (const m of MIGRATIONS) {
       if (m.version <= version) continue;
       for (const step of m.up) {
         if (typeof step === 'function') {
-          await step(client as unknown as Pool);
+          await step({ query: (sql: string, params?: unknown[]) => query(sql, params) } as unknown as Pool);
         } else {
-          await client.query(step);
+          await query(step);
         }
       }
       version = m.version; // track within the loop — a single UPDATE below, never one per migration
     }
     if (version > current) {
-      await client.query(`UPDATE sched_schema_version SET version = $1`, [version]);
+      await query(`UPDATE sched_schema_version SET version = $1`, [version]);
     }
-    await client.query('COMMIT');
+    await query('COMMIT');
   } catch (err) {
     try {
-      await client.query('ROLLBACK');
+      await query('ROLLBACK');
     } catch {
       // connection may already be gone
     }
@@ -1000,10 +1002,21 @@ async function migrate(pool: Pool): Promise<void> {
 export interface PostgresStorageOptions {
   /** Scope resolver for the scope seam; OSS default resolves the constant 'default'. */
   scopeResolver?: ScopeResolver;
+  /**
+   * Prefix for every sched table/index name (task:6035) — for hosts whose
+   * database already has tables named `secrets`/`sources`/`sessions`/….
+   * Default: no prefix (existing databases unchanged).
+   */
+  tablePrefix?: string;
+  /** Postgres schema for sched's tables (created on migrate, task:6035). Default: search_path. */
+  schema?: string;
 }
 
 export async function createPostgresStorage(pool: Pool, options: PostgresStorageOptions = {}): Promise<Storage> {
-  await migrate(pool);
+  // task:6035: table naming seam — identity unless tablePrefix/schema is set.
+  const rename = createTableNameRewriter({ tablePrefix: options.tablePrefix, schema: options.schema });
+  const query = (sql: string, params?: unknown[]) => pool.query<Record<string, any>>(rename(sql), params);
+  await migrate(pool, rename, options.schema);
   const scopeResolver = options.scopeResolver ?? defaultScopeResolver;
   /** Resolved per write (a commercial resolver may vary per call). */
   const currentScope = (): string => resolveScope(scopeResolver);
@@ -1011,19 +1024,19 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
   const now = () => Date.now();
 
   async function loadRun(runId: string): Promise<RunRecord | null> {
-    const res = await pool.query(`SELECT * FROM task_runs WHERE id = $1`, [runId]);
+    const res = await query(`SELECT * FROM task_runs WHERE id = $1`, [runId]);
     const row = res.rows[0] as RunRow | undefined;
     return row ? rowToRun(row) : null;
   }
 
   async function loadSchedule(id: string): Promise<ScheduleRecord | null> {
-    const res = await pool.query(`SELECT * FROM schedules WHERE id = $1`, [id]);
+    const res = await query(`SELECT * FROM schedules WHERE id = $1`, [id]);
     const row = res.rows[0] as ScheduleRow | undefined;
     return row ? rowToSchedule(row) : null;
   }
 
   async function loadWebhook(id: string): Promise<WebhookRecord | null> {
-    const res = await pool.query(`SELECT * FROM webhooks WHERE id = $1`, [id]);
+    const res = await query(`SELECT * FROM webhooks WHERE id = $1`, [id]);
     const row = res.rows[0] as WebhookRow | undefined;
     return row ? rowToWebhook(row) : null;
   }
@@ -1076,7 +1089,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
   }
 
   async function upsertWebhookRow(w: WebhookRecord): Promise<void> {
-    await pool.query(
+    await query(
       `INSERT INTO webhooks
         (id, task_name, provider, provider_config, secret, previous_secret, previous_secret_expires_at, filter_json, template_json, priority, retry_json, dedup_key, paused, disabled, disabled_by, file_managed, created_at, updated_at, scope)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
@@ -1102,13 +1115,13 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
   }
 
   async function loadDelivery(id: string): Promise<DeliveryRecord | null> {
-    const res = await pool.query(`SELECT * FROM deliveries WHERE id = $1`, [id]);
+    const res = await query(`SELECT * FROM deliveries WHERE id = $1`, [id]);
     const row = res.rows[0] as DeliveryRow | undefined;
     return row ? rowToDelivery(row) : null;
   }
 
   async function upsertScheduleRow(s: ScheduleRecord): Promise<void> {
-    await pool.query(
+    await query(
       `INSERT INTO schedules
         (id, task_name, schedule_json, tz, data, external_id, dedup_key, next_run_at, last_run_at, locked_at, fail_count, priority, retry_json, on_overlap, retry_count, last_run_id, paused, disabled, disabled_by, file_managed, owner, created_at, updated_at, scope)
       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
@@ -1139,7 +1152,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
   }
 
   async function updateRunRow(runId: string, merged: RunRecord): Promise<void> {
-    await pool.query(
+    await query(
       `UPDATE task_runs SET
         task_name = $1, runner = $2, started_at = $3, finished_at = $4, status = $5, data = $6, result = $7, error = $8,
         progress = $9, log = $10, artifacts = $11, worker_ref = $12, attempt = $13, "trigger" = $14, triggered_by = $15, schedule_id = $16, temporary = $17, retry_of = $18
@@ -1151,7 +1164,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
   return {
     // --- tasks ---
     async upsertTask(task) {
-      await pool.query(
+      await query(
         `INSERT INTO scheduled_tasks
           (name, runner, schedule_json, tz, config_json, input_schema, label, description, next_run_at, last_run_at, locked_at, fail_count, priority, retry_json, on_overlap, retry_count, last_run_id, timeout_ms, paused, disabled, disabled_by, file_managed, origin, meta_json, created_at, updated_at, scope)
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27)
@@ -1213,13 +1226,13 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
     },
 
     async getTask(name) {
-      const res = await pool.query(`SELECT * FROM scheduled_tasks WHERE name = $1`, [name]);
+      const res = await query(`SELECT * FROM scheduled_tasks WHERE name = $1`, [name]);
       const row = res.rows[0] as TaskRow | undefined;
       return row ? rowToTask(row) : null;
     },
 
     async listTasks(filter: TaskListFilter = {}) {
-      const res = await pool.query(`SELECT * FROM scheduled_tasks ORDER BY name LIMIT $1 OFFSET $2`, [
+      const res = await query(`SELECT * FROM scheduled_tasks ORDER BY name LIMIT $1 OFFSET $2`, [
         Math.min(filter.limit ?? 100, 1000),
         filter.offset ?? 0,
       ]);
@@ -1227,7 +1240,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
     },
 
     async deleteTask(name) {
-      await pool.query(`DELETE FROM scheduled_tasks WHERE name = $1`, [name]);
+      await query(`DELETE FROM scheduled_tasks WHERE name = $1`, [name]);
     },
 
     // --- schedules ---
@@ -1235,7 +1248,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
       // dedupKey is the stable handle for imperative upserts: a create whose
       // dedupKey already exists updates that row (id preserved), never a dup.
       if (schedule.dedupKey !== null && schedule.dedupKey !== undefined) {
-        const res = await pool.query(`SELECT * FROM schedules WHERE dedup_key = $1`, [schedule.dedupKey]);
+        const res = await query(`SELECT * FROM schedules WHERE dedup_key = $1`, [schedule.dedupKey]);
         const existing = res.rows[0] as ScheduleRow | undefined;
         if (existing && existing.id !== schedule.id) {
           await upsertScheduleRow({ ...schedule, id: existing.id });
@@ -1258,7 +1271,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
     },
 
     async deleteSchedule(id) {
-      await pool.query(`DELETE FROM schedules WHERE id = $1`, [id]);
+      await query(`DELETE FROM schedules WHERE id = $1`, [id]);
     },
 
     async listSchedules(filter: ScheduleListFilter = {}) {
@@ -1274,13 +1287,13 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
         `SELECT * FROM schedules ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ` +
         `ORDER BY id LIMIT $${limitIdx} OFFSET $${offsetIdx}`;
       params.push(Math.min(filter.limit ?? 100, 1000), filter.offset ?? 0);
-      const res = await pool.query(sql, params);
+      const res = await query(sql, params);
       return (res.rows as unknown as ScheduleRow[]).map(rowToSchedule);
     },
 
     // --- schedule tick loop ---
     async listDueSchedules(nowDate) {
-      const res = await pool.query(
+      const res = await query(
         `SELECT * FROM schedules
          WHERE next_run_at IS NOT NULL AND next_run_at <= $1
            AND locked_at IS NULL AND paused = false AND disabled = false
@@ -1294,7 +1307,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
     },
 
     async claimSchedule(id, at) {
-      const res = await pool.query(
+      const res = await query(
         `UPDATE schedules SET locked_at = $1, updated_at = $2
          WHERE id = $3 AND locked_at IS NULL AND paused = false AND disabled = false
            AND NOT EXISTS (
@@ -1306,7 +1319,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
     },
 
     async completeSchedule(id, result) {
-      await pool.query(
+      await query(
         `UPDATE schedules
          SET next_run_at = $1, last_run_at = $2, locked_at = NULL,
              fail_count = fail_count + $3, retry_count = $4, last_run_id = $5, updated_at = $6
@@ -1316,7 +1329,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
     },
 
     async reapZombieScheduleLocks(olderThan) {
-      const res = await pool.query(
+      const res = await query(
         `UPDATE schedules
          SET locked_at = NULL, fail_count = fail_count + 1, updated_at = $1
          WHERE locked_at IS NOT NULL AND locked_at < $2`,
@@ -1326,7 +1339,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
     },
 
     async refreshScheduleLock(id, at) {
-      const res = await pool.query(
+      const res = await query(
         `UPDATE schedules SET locked_at = $1, updated_at = $2
          WHERE id = $3 AND locked_at IS NOT NULL`,
         [at.getTime(), now(), id],
@@ -1335,7 +1348,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
     },
 
     async clearScheduleLocks() {
-      const res = await pool.query(
+      const res = await query(
         `UPDATE schedules SET locked_at = NULL, updated_at = $1
          WHERE locked_at IS NOT NULL`,
         [now()],
@@ -1345,7 +1358,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
 
     // --- tick loop ---
     async listDueTasks(nowDate) {
-      const res = await pool.query(
+      const res = await query(
         `SELECT * FROM scheduled_tasks
          WHERE next_run_at IS NOT NULL AND next_run_at <= $1
            AND locked_at IS NULL AND paused = false AND disabled = false
@@ -1356,7 +1369,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
     },
 
     async claimTask(name, at) {
-      const res = await pool.query(
+      const res = await query(
         `UPDATE scheduled_tasks SET locked_at = $1, updated_at = $2
          WHERE name = $3 AND locked_at IS NULL AND paused = false AND disabled = false`,
         [at.getTime(), now(), name],
@@ -1365,7 +1378,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
     },
 
     async completeTask(name, result) {
-      await pool.query(
+      await query(
         `UPDATE scheduled_tasks
          SET next_run_at = $1, last_run_at = $2, locked_at = NULL,
              fail_count = fail_count + $3, retry_count = $4, last_run_id = $5, updated_at = $6
@@ -1375,7 +1388,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
     },
 
     async reapZombieLocks(olderThan) {
-      const res = await pool.query(
+      const res = await query(
         `UPDATE scheduled_tasks
          SET locked_at = NULL, fail_count = fail_count + 1, updated_at = $1
          WHERE locked_at IS NOT NULL AND locked_at < $2`,
@@ -1385,7 +1398,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
     },
 
     async refreshLock(name, at) {
-      await pool.query(
+      await query(
         `UPDATE scheduled_tasks SET locked_at = $1, updated_at = $2
          WHERE name = $3 AND locked_at IS NOT NULL`,
         [at.getTime(), now(), name],
@@ -1393,7 +1406,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
     },
 
     async clearLocks() {
-      const res = await pool.query(
+      const res = await query(
         `UPDATE scheduled_tasks SET locked_at = NULL, updated_at = $1
          WHERE locked_at IS NOT NULL`,
         [now()],
@@ -1403,7 +1416,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
 
     // --- run history ---
     async createRun(run) {
-      await pool.query(
+      await query(
         `INSERT INTO task_runs
           (id, task_name, runner, started_at, finished_at, status, data, result, error, progress, log, artifacts, worker_ref, attempt, "trigger", triggered_by, schedule_id, temporary, retry_of, scope)
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)`,
@@ -1416,11 +1429,11 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
     },
 
     async deleteRun(runId) {
-      await pool.query(`DELETE FROM task_runs WHERE id = $1`, [runId]);
+      await query(`DELETE FROM task_runs WHERE id = $1`, [runId]);
     },
 
     async pruneRuns({ olderThan, temporary }) {
-      const res = await pool.query(
+      const res = await query(
         `DELETE FROM task_runs
          WHERE finished_at IS NOT NULL AND finished_at < $1
            AND temporary = $2 AND status IN ('succeeded', 'failed', 'cancelled')`,
@@ -1463,7 +1476,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
         `SELECT * FROM task_runs ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ` +
         `ORDER BY started_at DESC LIMIT $${limitIdx} OFFSET $${offsetIdx}`;
       params.push(Math.min(filter.limit ?? 100, 1000), filter.offset ?? 0);
-      const res = await pool.query(sql, params);
+      const res = await query(sql, params);
       return (res.rows as unknown as RunRow[]).map(rowToRun);
     },
 
@@ -1527,15 +1540,15 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
       const { sets, params } = buildSets(WEBHOOK_COLUMNS, patch as Record<string, unknown>);
       if (sets.length === 0) return;
       params.push(id);
-      await pool.query(`UPDATE webhooks SET ${sets.join(', ')} WHERE id = $${params.length}`, params);
+      await query(`UPDATE webhooks SET ${sets.join(', ')} WHERE id = $${params.length}`, params);
     },
 
     async deleteWebhook(id) {
-      await pool.query(`DELETE FROM webhooks WHERE id = $1`, [id]);
+      await query(`DELETE FROM webhooks WHERE id = $1`, [id]);
     },
 
     async listWebhooks(filter = {}) {
-      const res = await pool.query(`SELECT * FROM webhooks ORDER BY id LIMIT $1 OFFSET $2`, [
+      const res = await query(`SELECT * FROM webhooks ORDER BY id LIMIT $1 OFFSET $2`, [
         Math.min(filter.limit ?? 100, 1000),
         filter.offset ?? 0,
       ]);
@@ -1544,7 +1557,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
 
     // --- webhook deliveries ---
     async recordDelivery(delivery) {
-      const res = await pool.query(
+      const res = await query(
         `INSERT INTO deliveries
           (id, webhook_id, delivery_id, received_at, status, reason, reason_code, payload_digest, payload_size, payload, schedule_id, data, scope)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
@@ -1555,7 +1568,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
     },
 
     async getDeliveryByKey(webhookId, deliveryId) {
-      const res = await pool.query(`SELECT * FROM deliveries WHERE webhook_id = $1 AND delivery_id = $2`, [
+      const res = await query(`SELECT * FROM deliveries WHERE webhook_id = $1 AND delivery_id = $2`, [
         webhookId,
         deliveryId,
       ]);
@@ -1584,18 +1597,18 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
         `SELECT * FROM deliveries ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ` +
         `ORDER BY received_at DESC, id ASC LIMIT $${limitIdx} OFFSET $${offsetIdx}`;
       params.push(Math.min(filter.limit ?? 100, 1000), filter.offset ?? 0);
-      const res = await pool.query(sql, params);
+      const res = await query(sql, params);
       return (res.rows as unknown as DeliveryRow[]).map(rowToDelivery);
     },
 
     async updateDelivery(id, cas) {
       const { sets, params } = buildSets(DELIVERY_COLUMNS, cas.patch as Record<string, unknown>);
       if (sets.length === 0) {
-        const res = await pool.query(`SELECT 1 FROM deliveries WHERE id = $1 AND status = $2`, [id, cas.expect]);
+        const res = await query(`SELECT 1 FROM deliveries WHERE id = $1 AND status = $2`, [id, cas.expect]);
         return (res.rowCount ?? 0) > 0;
       }
       params.push(id, cas.expect);
-      const res = await pool.query(
+      const res = await query(
         `UPDATE deliveries SET ${sets.join(', ')} WHERE id = $${params.length - 1} AND status = $${params.length}`,
         params,
       );
@@ -1603,7 +1616,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
     },
 
     async pruneDeliveries({ olderThan }) {
-      const res = await pool.query(
+      const res = await query(
         `DELETE FROM deliveries
          WHERE status IN ('dispatched', 'filtered', 'rejected', 'skipped', 'failed')
            AND received_at < $1
@@ -1615,7 +1628,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
 
     // --- derived webhook slots ---
     async createDerivedSlot(schedule) {
-      const res = await pool.query(
+      const res = await query(
         `INSERT INTO schedules
           (id, task_name, schedule_json, tz, data, external_id, dedup_key, next_run_at, last_run_at, locked_at, fail_count, priority, retry_json, on_overlap, retry_count, last_run_id, paused, disabled, disabled_by, file_managed, owner, created_at, updated_at, scope)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
@@ -1626,7 +1639,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
     },
 
     async pruneDerivedSlots() {
-      const res = await pool.query(
+      const res = await query(
         `DELETE FROM schedules
          WHERE id LIKE 'wh:%' AND locked_at IS NULL
            AND NOT (
@@ -1639,7 +1652,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
 
     // --- users (access, requirements:210) ---
     async createUser(user) {
-      await pool.query(
+      await query(
         `INSERT INTO users (id, scope, login, password_hash, role, created_at, disabled_at, last_login_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
         [
@@ -1656,13 +1669,13 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
     },
 
     async getUserById(id) {
-      const res = await pool.query(`SELECT * FROM users WHERE id = $1`, [id]);
+      const res = await query(`SELECT * FROM users WHERE id = $1`, [id]);
       const row = res.rows[0] as UserRow | undefined;
       return row ? rowToUser(row) : null;
     },
 
     async getUserByLogin(login) {
-      const res = await pool.query(`SELECT * FROM users WHERE login = $1`, [login]);
+      const res = await query(`SELECT * FROM users WHERE login = $1`, [login]);
       const row = res.rows[0] as UserRow | undefined;
       return row ? rowToUser(row) : null;
     },
@@ -1670,12 +1683,12 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
     async listUsers(filter = {}) {
       const limit = Math.min(filter.limit ?? 100, 1000);
       const offset = filter.offset ?? 0;
-      const res = await pool.query(`SELECT * FROM users ORDER BY id LIMIT $1 OFFSET $2`, [limit, offset]);
+      const res = await query(`SELECT * FROM users ORDER BY id LIMIT $1 OFFSET $2`, [limit, offset]);
       return (res.rows as unknown as UserRow[]).map(rowToUser);
     },
 
     async updateUser(user) {
-      await pool.query(
+      await query(
         `UPDATE users SET password_hash = $1, role = $2, disabled_at = $3, last_login_at = $4 WHERE id = $5`,
         [user.passwordHash, user.role, epoch(user.disabledAt), epoch(user.lastLoginAt), user.id],
       );
@@ -1684,7 +1697,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
     // --- API keys (access, requirements:211; trigger tokens = scope=trigger) ---
     async createApiKey(key) {
       assertApiKeyInvariant(key);
-      await pool.query(
+      await query(
         `INSERT INTO api_keys (id, scope, label, key_hash, prefix, key_scope, task_name, subject_user_id, created_by, created_at, expires_at, revoked_at, last_used_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
         [
@@ -1706,7 +1719,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
     },
 
     async getApiKeyByHash(keyHash) {
-      const res = await pool.query(
+      const res = await query(
         `SELECT k.*, CASE WHEN k.subject_user_id IS NULL THEN false ELSE COALESCE((SELECT u.disabled_at IS NOT NULL FROM users u WHERE u.id = k.subject_user_id), false) END AS subject_disabled
          FROM api_keys k WHERE k.key_hash = $1`,
         [keyHash],
@@ -1736,7 +1749,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
         where.push(`subject_user_id = $${params.length}`);
       }
       params.push(limit, filter.offset ?? 0);
-      const res = await pool.query(
+      const res = await query(
         `SELECT * FROM api_keys${where.length > 0 ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY id LIMIT $${params.length - 1} OFFSET $${params.length}`,
         params,
       );
@@ -1744,19 +1757,19 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
     },
 
     async revokeApiKey(id, revokedAt = new Date()) {
-      await pool.query(`UPDATE api_keys SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL`, [
+      await query(`UPDATE api_keys SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL`, [
         revokedAt.getTime(),
         id,
       ]);
     },
 
     async touchApiKey(id, at) {
-      await pool.query(`UPDATE api_keys SET last_used_at = $1 WHERE id = $2`, [at.getTime(), id]);
+      await query(`UPDATE api_keys SET last_used_at = $1 WHERE id = $2`, [at.getTime(), id]);
     },
 
     // --- sessions (access, requirements:210) ---
     async createSession(session) {
-      await pool.query(
+      await query(
         `INSERT INTO sessions (id, scope, user_id, token_hash, created_at, last_seen_at, expires_at, revoked_at, ip, user_agent)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
         [
@@ -1775,7 +1788,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
     },
 
     async getSessionByHash(tokenHash) {
-      const res = await pool.query(
+      const res = await query(
         `SELECT s.*, u.login AS u_login, u.role AS u_role, u.disabled_at AS u_disabled_at
          FROM sessions s LEFT JOIN users u ON u.id = s.user_id WHERE s.token_hash = $1`,
         [tokenHash],
@@ -1791,7 +1804,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
     },
 
     async touchSession(id, at) {
-      await pool.query(`UPDATE sessions SET last_seen_at = $1 WHERE id = $2`, [at.getTime(), id]);
+      await query(`UPDATE sessions SET last_seen_at = $1 WHERE id = $2`, [at.getTime(), id]);
     },
 
     async listSessions(filter = {}) {
@@ -1803,7 +1816,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
         where.push(`user_id = $${params.length}`);
       }
       params.push(limit, filter.offset ?? 0);
-      const res = await pool.query(
+      const res = await query(
         `SELECT * FROM sessions${where.length > 0 ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY id LIMIT $${params.length - 1} OFFSET $${params.length}`,
         params,
       );
@@ -1811,14 +1824,14 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
     },
 
     async revokeSession(id, revokedAt = new Date()) {
-      await pool.query(`UPDATE sessions SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL`, [
+      await query(`UPDATE sessions SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL`, [
         revokedAt.getTime(),
         id,
       ]);
     },
 
     async revokeUserSessions(userId, revokedAt = new Date()) {
-      const res = await pool.query(
+      const res = await query(
         `UPDATE sessions SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL`,
         [revokedAt.getTime(), userId],
       );
@@ -1829,7 +1842,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
     async createTriggerToken(token) {
       assertApiKeyInvariant({ scope: 'trigger', taskName: token.taskName });
       try {
-        await pool.query(
+        await query(
           `INSERT INTO api_keys (id, scope, label, key_hash, prefix, key_scope, task_name, subject_user_id, created_by, created_at, expires_at, revoked_at, last_used_at)
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
           [
@@ -1852,7 +1865,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
         // partial-failure retry (task:5827): the api_keys step may already have
         // landed for this exact token — continue to the trigger_tokens step.
         if ((err as { code?: string } | null)?.code !== '23505') throw err;
-        const res = await pool.query(`SELECT id, key_scope, task_name FROM api_keys WHERE key_hash = $1`, [
+        const res = await query(`SELECT id, key_scope, task_name FROM api_keys WHERE key_hash = $1`, [
           token.tokenHash,
         ]);
         const existing = res.rows[0] as { id: string; key_scope: string; task_name: string | null } | undefined;
@@ -1868,7 +1881,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
         }
       }
       // upsert on id — an update never overwrites the stored token_hash
-      await pool.query(
+      await query(
         `INSERT INTO trigger_tokens (id, task_name, label, token_hash, created_at, expires_at, revoked_at, last_used_at, scope)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
          ON CONFLICT (id) DO UPDATE SET
@@ -1892,13 +1905,13 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
     },
 
     async getTriggerTokenByHash(tokenHash) {
-      const keyRes = await pool.query(
+      const keyRes = await query(
         `SELECT * FROM api_keys WHERE key_hash = $1 AND key_scope = 'trigger'`,
         [tokenHash],
       );
       const keyRow = keyRes.rows[0] as ApiKeyRow | undefined;
       if (keyRow) return apiKeyToTriggerToken(rowToApiKey(keyRow));
-      const res = await pool.query(`SELECT * FROM trigger_tokens WHERE token_hash = $1`, [tokenHash]);
+      const res = await query(`SELECT * FROM trigger_tokens WHERE token_hash = $1`, [tokenHash]);
       const row = res.rows[0] as TriggerTokenRow | undefined;
       return row ? rowToTriggerToken(row) : null;
     },
@@ -1906,10 +1919,10 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
     async listTriggerTokens(filter = {}) {
       const limit = Math.min(filter.limit ?? 100, 1000);
       const offset = filter.offset ?? 0;
-      const keyRes = await pool.query(`SELECT * FROM api_keys WHERE key_scope = 'trigger' ORDER BY id`);
+      const keyRes = await query(`SELECT * FROM api_keys WHERE key_scope = 'trigger' ORDER BY id`);
       const keys = (keyRes.rows as unknown as ApiKeyRow[]).map((r) => apiKeyToTriggerToken(rowToApiKey(r)));
       const known = new Set(keys.map((k) => k.id));
-      const legacyRes = await pool.query(`SELECT * FROM trigger_tokens ORDER BY id`);
+      const legacyRes = await query(`SELECT * FROM trigger_tokens ORDER BY id`);
       const legacy = (legacyRes.rows as unknown as TriggerTokenRow[])
         .map(rowToTriggerToken)
         .filter((t) => !known.has(t.id));
@@ -1918,31 +1931,31 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
     },
 
     async revokeTriggerToken(id, revokedAt = new Date()) {
-      await pool.query(`UPDATE api_keys SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL`, [
+      await query(`UPDATE api_keys SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL`, [
         revokedAt.getTime(),
         id,
       ]);
-      await pool.query(`UPDATE trigger_tokens SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL`, [
+      await query(`UPDATE trigger_tokens SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL`, [
         revokedAt.getTime(),
         id,
       ]);
     },
 
     async touchTriggerToken(id, at) {
-      await pool.query(`UPDATE api_keys SET last_used_at = $1 WHERE id = $2`, [at.getTime(), id]);
-      await pool.query(`UPDATE trigger_tokens SET last_used_at = $1 WHERE id = $2`, [at.getTime(), id]);
+      await query(`UPDATE api_keys SET last_used_at = $1 WHERE id = $2`, [at.getTime(), id]);
+      await query(`UPDATE trigger_tokens SET last_used_at = $1 WHERE id = $2`, [at.getTime(), id]);
     },
 
     // --- runtime policy (task:5785) ---
     async getPolicy(id) {
-      const res = await pool.query(`SELECT id, data, updated_at FROM policy WHERE id = $1`, [id]);
+      const res = await query(`SELECT id, data, updated_at FROM policy WHERE id = $1`, [id]);
       const row = res.rows[0] as { id: string; data: string; updated_at: string | number } | undefined;
       if (!row) return null;
       return { id: row.id, data: json(row.data), updatedAt: new Date(Number(row.updated_at)) };
     },
 
     async putPolicy(policy) {
-      await pool.query(
+      await query(
         `INSERT INTO policy (id, data, updated_at, scope) VALUES ($1, $2, $3, $4)
          ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = EXCLUDED.updated_at`,
         [policy.id, JSON.stringify(policy.data ?? null), Date.now(), currentScope()],
@@ -1951,7 +1964,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
 
     // --- secret store (task:5786) ---
     async putSecret(secret) {
-      await pool.query(
+      await query(
         `INSERT INTO secrets (name, scope, ciphertext, key_version, updated_by, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7)
          ON CONFLICT (name) DO UPDATE SET ciphertext = EXCLUDED.ciphertext, key_version = EXCLUDED.key_version,
@@ -1969,7 +1982,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
     },
 
     async getSecret(name) {
-      const res = await pool.query(
+      const res = await query(
         `SELECT name, ciphertext, key_version, updated_by, created_at, updated_at FROM secrets WHERE name = $1`,
         [name],
       );
@@ -1995,7 +2008,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
     },
 
     async listSecrets() {
-      const res = await pool.query(
+      const res = await query(
         `SELECT name, ciphertext, key_version, updated_by, created_at, updated_at FROM secrets ORDER BY name`,
       );
       return (
@@ -2018,7 +2031,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
     },
 
     async deleteSecret(name) {
-      await pool.query(`DELETE FROM secrets WHERE name = $1`, [name]);
+      await query(`DELETE FROM secrets WHERE name = $1`, [name]);
     },
 
     // --- audit journal (task:5786) ---
@@ -2034,7 +2047,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
         digestTo: entry.digestTo ?? null,
         detail: entry.detail ?? null,
       };
-      await pool.query(
+      await query(
         `INSERT INTO source_audit (id, scope, at, actor, action, source_id, task_name, digest_from, digest_to, detail)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
         [
@@ -2082,7 +2095,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
         where.push(`at <= $${params.length}`);
       }
       params.push(limit);
-      const res = await pool.query(
+      const res = await query(
         `SELECT id, at, actor, action, source_id, task_name, digest_from, digest_to, detail FROM source_audit${
           where.length > 0 ? ` WHERE ${where.join(' AND ')}` : ''
         } ORDER BY at DESC, id DESC LIMIT $${params.length}`,
@@ -2102,13 +2115,13 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
     },
 
     async pruneAudit(before) {
-      const res = await pool.query(`DELETE FROM source_audit WHERE at < $1`, [before.getTime()]);
+      const res = await query(`DELETE FROM source_audit WHERE at < $1`, [before.getTime()]);
       return res.rowCount ?? 0;
     },
 
     // --- sources (task:5788) ---
     async putSource(source) {
-      await pool.query(
+      await query(
         `INSERT INTO sources (id, scope, type, state, last_error, data, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
          ON CONFLICT (id) DO UPDATE SET type = EXCLUDED.type, state = EXCLUDED.state,
@@ -2127,7 +2140,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
     },
 
     async getSource(id) {
-      const res = await pool.query(
+      const res = await query(
         `SELECT id, type, state, last_error, data, created_at, updated_at FROM sources WHERE id = $1`,
         [id],
       );
@@ -2136,19 +2149,19 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
     },
 
     async listSources() {
-      const res = await pool.query(
+      const res = await query(
         `SELECT id, type, state, last_error, data, created_at, updated_at FROM sources ORDER BY id`,
       );
       return (res.rows as Array<Record<string, unknown>>).map(rowToSource);
     },
 
     async deleteSource(id) {
-      await pool.query(`DELETE FROM sources WHERE id = $1`, [id]);
+      await query(`DELETE FROM sources WHERE id = $1`, [id]);
     },
 
     // --- source push tokens (task:5791) ---
     async putSourceToken(token) {
-      await pool.query(
+      await query(
         `INSERT INTO source_tokens (id, scope, source_id, label, token_hash, created_at, revoked_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7)
          ON CONFLICT (id) DO UPDATE SET label = EXCLUDED.label, revoked_at = EXCLUDED.revoked_at`,
@@ -2165,7 +2178,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
     },
 
     async getSourceTokenByHash(tokenHash) {
-      const res = await pool.query(`SELECT * FROM source_tokens WHERE token_hash = $1`, [tokenHash]);
+      const res = await query(`SELECT * FROM source_tokens WHERE token_hash = $1`, [tokenHash]);
       const row = res.rows[0] as Record<string, unknown> | undefined;
       return row ? rowToSourceToken(row) : null;
     },
@@ -2173,13 +2186,13 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
     async listSourceTokens(sourceId) {
       const res =
         sourceId === undefined
-          ? await pool.query(`SELECT * FROM source_tokens ORDER BY id`)
-          : await pool.query(`SELECT * FROM source_tokens WHERE source_id = $1 ORDER BY id`, [sourceId]);
+          ? await query(`SELECT * FROM source_tokens ORDER BY id`)
+          : await query(`SELECT * FROM source_tokens WHERE source_id = $1 ORDER BY id`, [sourceId]);
       return (res.rows as Array<Record<string, unknown>>).map(rowToSourceToken);
     },
 
     async revokeSourceToken(id, revokedAt = new Date()) {
-      await pool.query(`UPDATE source_tokens SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL`, [
+      await query(`UPDATE source_tokens SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL`, [
         revokedAt.getTime(),
         id,
       ]);
@@ -2187,7 +2200,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
 
     // --- source task drift ---
     async putSourceTaskDrift(record) {
-      await pool.query(
+      await query(
         `INSERT INTO source_task_drift (source_id, task_name, digest, scope, rejected_at, rejected_by)
          VALUES ($1, $2, $3, $4, $5, $6)
          ON CONFLICT (source_id, task_name, digest) DO UPDATE SET rejected_at = EXCLUDED.rejected_at,
@@ -2210,7 +2223,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
         params.push(sourceId);
         where = ` WHERE source_id = $1`;
       }
-      const res = await pool.query(
+      const res = await query(
         `SELECT source_id, task_name, digest, rejected_at, rejected_by FROM source_task_drift${where} ORDER BY source_id, task_name, digest`,
         params,
       );
@@ -2224,7 +2237,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
     },
 
     async deleteSourceTaskDrift(sourceId, taskName, digest) {
-      await pool.query(
+      await query(
         `DELETE FROM source_task_drift WHERE source_id = $1 AND task_name = $2 AND digest = $3`,
         [sourceId, taskName, digest],
       );

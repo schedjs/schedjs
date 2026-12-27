@@ -60,3 +60,7 @@ docs/.output/
 docs/.nuxt/
 docs/.data/
 sched-smoke.db
+
+# Ephemeral runtime state / crash dumps
+*.pid
+hs_err_pid*.log

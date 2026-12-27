@@ -100,6 +100,8 @@ export type { NextRunOptions } from './cron.js';
 export { parseSchedule, ScheduleParseError } from './human.js';
 export type { Schedule, ParseScheduleOptions } from './human.js';
 export { createSqliteStorage } from './sqlite.js';
+export { createTableNameRewriter } from './table-names.js';
+export type { TableNamingOptions } from './table-names.js';
 export type { SqliteStorageOptions } from './sqlite.js';
 export type {
   Storage,

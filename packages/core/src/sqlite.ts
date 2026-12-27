@@ -4,6 +4,7 @@ import type { Schedule } from './human.js';
 import { defaultScopeResolver, resolveScope } from './scope.js';
 import type { ScopeResolver } from './scope.js';
 import { assertApiKeyInvariant } from './storage.js';
+import { createTableNameRewriter } from './table-names.js';
 import type {
   CompleteResult,
   RunFilter,
@@ -540,6 +541,12 @@ function scheduleValues(s: ScheduleRecord, scope: string): Array<string | number
 export interface SqliteStorageOptions {
   /** Scope resolver for the scope seam; OSS default resolves the constant 'default'. */
   scopeResolver?: ScopeResolver;
+  /**
+   * Prefix for every sched table/index name (task:6035) — for hosts whose
+   * database already has tables named `secrets`/`sources`/`sessions`/….
+   * Default: no prefix (existing databases unchanged).
+   */
+  tablePrefix?: string;
 }
 
 /** Latest SQLite schema version (task:5827). */
@@ -554,17 +561,17 @@ const SQLITE_SCHEMA_VERSION = 16;
  * exist in api_keys are left untouched, a re-run makes 0 changes. The legacy
  * trigger_tokens table is NOT dropped (next-major decision).
  */
-function migrateAccessSchema(db: DatabaseSync): void {
-  db.exec(`CREATE TABLE IF NOT EXISTS sched_schema_version (version INTEGER NOT NULL PRIMARY KEY)`);
-  db.exec(
+function migrateAccessSchema(exec: (sql: string) => void, prepare: (sql: string) => ReturnType<DatabaseSync['prepare']>): void {
+  exec(`CREATE TABLE IF NOT EXISTS sched_schema_version (version INTEGER NOT NULL PRIMARY KEY)`);
+  exec(
     `INSERT INTO sched_schema_version (version) SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM sched_schema_version)`,
   );
-  const row = db.prepare(`SELECT version FROM sched_schema_version LIMIT 1`).get() as { version: number } | undefined;
+  const row = prepare(`SELECT version FROM sched_schema_version LIMIT 1`).get() as { version: number } | undefined;
   const parsed = Number(row?.version ?? 0);
   const current = Number.isFinite(parsed) ? parsed : 0;
   if (current >= SQLITE_SCHEMA_VERSION) return;
   if (current < 16) {
-    db.exec(`
+    exec(`
       INSERT INTO api_keys (id, scope, label, key_hash, prefix, key_scope, task_name, subject_user_id, created_by, created_at, expires_at, revoked_at, last_used_at)
       SELECT t.id, t.scope, t.label, t.token_hash, NULL, 'trigger', t.task_name, NULL, NULL, t.created_at, t.expires_at, t.revoked_at, t.last_used_at
       FROM trigger_tokens t
@@ -572,17 +579,21 @@ function migrateAccessSchema(db: DatabaseSync): void {
         AND NOT EXISTS (SELECT 1 FROM api_keys k WHERE k.id = t.id)
     `);
   }
-  db.prepare(`UPDATE sched_schema_version SET version = ?`).run(SQLITE_SCHEMA_VERSION);
+  prepare(`UPDATE sched_schema_version SET version = ?`).run(SQLITE_SCHEMA_VERSION);
 }
 
 export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOptions = {}): Storage {
   const scopeResolver = options.scopeResolver ?? defaultScopeResolver;
   /** Resolved per write (a commercial resolver may vary per call). */
   const currentScope = (): string => resolveScope(scopeResolver);
+  // task:6035: table naming seam — identity unless tablePrefix is set.
+  const rename = createTableNameRewriter({ tablePrefix: options.tablePrefix });
+  const exec = (sql: string) => db.exec(rename(sql));
+  const prepare = (sql: string) => db.prepare(rename(sql));
   // One BEGIN IMMEDIATE transaction for the whole schema step (task:5827):
   // concurrent opens of the same database file serialize on SQLite's write
   // lock, and the recorded schema_version makes the loser skip the migration.
-  db.exec('BEGIN IMMEDIATE');
+  exec('BEGIN IMMEDIATE');
   try {
     // v0.6 → v0.7 (schedule-as-entity, slice 1): schedules become first-class
     // rows. Detect whether the table exists BEFORE the CREATE below — the
@@ -590,9 +601,9 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
     // table is brand new), never on re-open of a v0.7 database. Detected inside
     // the lock so a concurrent first open cannot synthesize twice.
     const hadSchedules =
-      db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schedules'`).get() !== undefined;
+      prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schedules'`).get() !== undefined;
 
-    db.exec(`
+    exec(`
     CREATE TABLE IF NOT EXISTS scheduled_tasks (
       name          TEXT PRIMARY KEY,
       runner        TEXT NOT NULL DEFAULT 'http',
@@ -722,76 +733,76 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
   `);
 
   // v0.1 → v0.2 (format parity): add runner/label/description to existing DBs.
-  const cols = db.prepare(`PRAGMA table_info(scheduled_tasks)`).all() as Array<{ name: string }>;
+  const cols = prepare(`PRAGMA table_info(scheduled_tasks)`).all() as Array<{ name: string }>;
   const have = new Set(cols.map((c) => c.name));
-  if (!have.has('runner')) db.exec(`ALTER TABLE scheduled_tasks ADD COLUMN runner TEXT NOT NULL DEFAULT 'http'`);
-  if (!have.has('label')) db.exec(`ALTER TABLE scheduled_tasks ADD COLUMN label TEXT`);
-  if (!have.has('description')) db.exec(`ALTER TABLE scheduled_tasks ADD COLUMN description TEXT`);
+  if (!have.has('runner')) exec(`ALTER TABLE scheduled_tasks ADD COLUMN runner TEXT NOT NULL DEFAULT 'http'`);
+  if (!have.has('label')) exec(`ALTER TABLE scheduled_tasks ADD COLUMN label TEXT`);
+  if (!have.has('description')) exec(`ALTER TABLE scheduled_tasks ADD COLUMN description TEXT`);
 
   // v0.2 → v0.3 (runner protocol): add v2 run columns to existing DBs.
-  const runCols = db.prepare(`PRAGMA table_info(task_runs)`).all() as Array<{ name: string }>;
+  const runCols = prepare(`PRAGMA table_info(task_runs)`).all() as Array<{ name: string }>;
   const haveRun = new Set(runCols.map((c) => c.name));
-  if (!haveRun.has('runner')) db.exec(`ALTER TABLE task_runs ADD COLUMN runner TEXT NOT NULL DEFAULT 'http'`);
-  if (!haveRun.has('data')) db.exec(`ALTER TABLE task_runs ADD COLUMN data TEXT`);
-  if (!haveRun.has('result')) db.exec(`ALTER TABLE task_runs ADD COLUMN result TEXT`);
-  if (!haveRun.has('progress')) db.exec(`ALTER TABLE task_runs ADD COLUMN progress INTEGER`);
-  if (!haveRun.has('log')) db.exec(`ALTER TABLE task_runs ADD COLUMN log TEXT`);
-  if (!haveRun.has('artifacts')) db.exec(`ALTER TABLE task_runs ADD COLUMN artifacts TEXT`);
-  if (!haveRun.has('worker_ref')) db.exec(`ALTER TABLE task_runs ADD COLUMN worker_ref TEXT`);
+  if (!haveRun.has('runner')) exec(`ALTER TABLE task_runs ADD COLUMN runner TEXT NOT NULL DEFAULT 'http'`);
+  if (!haveRun.has('data')) exec(`ALTER TABLE task_runs ADD COLUMN data TEXT`);
+  if (!haveRun.has('result')) exec(`ALTER TABLE task_runs ADD COLUMN result TEXT`);
+  if (!haveRun.has('progress')) exec(`ALTER TABLE task_runs ADD COLUMN progress INTEGER`);
+  if (!haveRun.has('log')) exec(`ALTER TABLE task_runs ADD COLUMN log TEXT`);
+  if (!haveRun.has('artifacts')) exec(`ALTER TABLE task_runs ADD COLUMN artifacts TEXT`);
+  if (!haveRun.has('worker_ref')) exec(`ALTER TABLE task_runs ADD COLUMN worker_ref TEXT`);
 
   // v0.3 → v0.4 (embedded mode): priority/retry on tasks, attempt on runs.
-  if (!have.has('priority')) db.exec(`ALTER TABLE scheduled_tasks ADD COLUMN priority INTEGER NOT NULL DEFAULT 0`);
-  if (!have.has('retry_json')) db.exec(`ALTER TABLE scheduled_tasks ADD COLUMN retry_json TEXT`);
-  if (!have.has('retry_count')) db.exec(`ALTER TABLE scheduled_tasks ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0`);
-  if (!haveRun.has('attempt')) db.exec(`ALTER TABLE task_runs ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1`);
+  if (!have.has('priority')) exec(`ALTER TABLE scheduled_tasks ADD COLUMN priority INTEGER NOT NULL DEFAULT 0`);
+  if (!have.has('retry_json')) exec(`ALTER TABLE scheduled_tasks ADD COLUMN retry_json TEXT`);
+  if (!have.has('retry_count')) exec(`ALTER TABLE scheduled_tasks ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0`);
+  if (!haveRun.has('attempt')) exec(`ALTER TABLE task_runs ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1`);
 
   // v0.4 → v0.5 (run metadata parity): trigger/triggeredBy/temporary/retryOf on
   // runs, lastRunId on tasks. Backfill defaults (decision 9): trigger='schedule',
   // temporary=false, retryOf/triggeredBy NULL — history is not reconstructed.
-  if (!have.has('last_run_id')) db.exec(`ALTER TABLE scheduled_tasks ADD COLUMN last_run_id TEXT`);
-  if (!haveRun.has('trigger')) db.exec(`ALTER TABLE task_runs ADD COLUMN trigger TEXT NOT NULL DEFAULT 'schedule'`);
-  if (!haveRun.has('triggered_by')) db.exec(`ALTER TABLE task_runs ADD COLUMN triggered_by TEXT`);
-  if (!haveRun.has('temporary')) db.exec(`ALTER TABLE task_runs ADD COLUMN temporary INTEGER NOT NULL DEFAULT 0`);
-  if (!haveRun.has('retry_of')) db.exec(`ALTER TABLE task_runs ADD COLUMN retry_of TEXT`);
+  if (!have.has('last_run_id')) exec(`ALTER TABLE scheduled_tasks ADD COLUMN last_run_id TEXT`);
+  if (!haveRun.has('trigger')) exec(`ALTER TABLE task_runs ADD COLUMN trigger TEXT NOT NULL DEFAULT 'schedule'`);
+  if (!haveRun.has('triggered_by')) exec(`ALTER TABLE task_runs ADD COLUMN triggered_by TEXT`);
+  if (!haveRun.has('temporary')) exec(`ALTER TABLE task_runs ADD COLUMN temporary INTEGER NOT NULL DEFAULT 0`);
+  if (!haveRun.has('retry_of')) exec(`ALTER TABLE task_runs ADD COLUMN retry_of TEXT`);
 
   // v0.5 → v0.6 (runtime registration, r7 F1): fileManaged flag — default 1
   // (file-managed; backfill = historical behavior), runtime POST /tasks writes 0.
-  if (!have.has('file_managed')) db.exec(`ALTER TABLE scheduled_tasks ADD COLUMN file_managed INTEGER NOT NULL DEFAULT 1`);
+  if (!have.has('file_managed')) exec(`ALTER TABLE scheduled_tasks ADD COLUMN file_managed INTEGER NOT NULL DEFAULT 1`);
   // v0.11 → v0.12 (task:5788): task origin ('tasks.json' | 'api' | 'source:<id>'), NULL = legacy/manual.
-  if (!have.has('origin')) db.exec(`ALTER TABLE scheduled_tasks ADD COLUMN origin TEXT`);
+  if (!have.has('origin')) exec(`ALTER TABLE scheduled_tasks ADD COLUMN origin TEXT`);
   // v0.12 → v0.13 (task:5789): source-ownership meta on tasks (orphaned/pinned/
   // lastAccepted JSON) and schedule owner (manifest | operator).
-  if (!have.has('meta_json')) db.exec(`ALTER TABLE scheduled_tasks ADD COLUMN meta_json TEXT`);
+  if (!have.has('meta_json')) exec(`ALTER TABLE scheduled_tasks ADD COLUMN meta_json TEXT`);
   {
-    const sc = db.prepare(`PRAGMA table_info(schedules)`).all() as Array<{ name: string }>;
-    if (!sc.some((c) => c.name === 'owner')) db.exec(`ALTER TABLE schedules ADD COLUMN owner TEXT`);
+    const sc = prepare(`PRAGMA table_info(schedules)`).all() as Array<{ name: string }>;
+    if (!sc.some((c) => c.name === 'owner')) exec(`ALTER TABLE schedules ADD COLUMN owner TEXT`);
   }
 
   // v0.6 → v0.7 (schedule-as-entity, slice 1): schedule_id on runs.
-  if (!haveRun.has('schedule_id')) db.exec(`ALTER TABLE task_runs ADD COLUMN schedule_id TEXT`);
+  if (!haveRun.has('schedule_id')) exec(`ALTER TABLE task_runs ADD COLUMN schedule_id TEXT`);
   // runs.schedule_id index — after the ALTER (an index in the base CREATE block
   // would fail on a pre-v0.7 task_runs table that lacks the column).
-  db.exec(`CREATE INDEX IF NOT EXISTS idx_runs_schedule ON task_runs (schedule_id)`);
+  exec(`CREATE INDEX IF NOT EXISTS idx_runs_schedule ON task_runs (schedule_id)`);
 
   // v0.7 → v0.8 (run-deadline contract, 2026-08-20): timeout_ms on tasks —
   // NULL = absent (legacy behavior), -1 = never auto-terminate, >0 = force-fail
   // deadline. Backfill NULL: existing tasks keep legacy semantics.
-  if (!have.has('timeout_ms')) db.exec(`ALTER TABLE scheduled_tasks ADD COLUMN timeout_ms INTEGER`);
+  if (!have.has('timeout_ms')) exec(`ALTER TABLE scheduled_tasks ADD COLUMN timeout_ms INTEGER`);
 
   // v0.8 → v0.9 (inputSchema, task:1658): input_schema on tasks — NULL = no
   // schema (any data). Backfill NULL: existing tasks keep legacy behavior.
-  if (!have.has('input_schema')) db.exec(`ALTER TABLE scheduled_tasks ADD COLUMN input_schema TEXT`);
+  if (!have.has('input_schema')) exec(`ALTER TABLE scheduled_tasks ADD COLUMN input_schema TEXT`);
 
   // v0.9 → v0.10 (task:4218): disabled reason — 'sync' (parked by removal from
   // tasks.json, cleared by sync when the rule returns) vs 'operator' (a
   // hand-stop, never cleared). NULL backfill = the safe default: legacy rows
   // count as operator intent.
-  if (!have.has('disabled_by')) db.exec(`ALTER TABLE scheduled_tasks ADD COLUMN disabled_by TEXT`);
-  const schedCols = db.prepare(`PRAGMA table_info(schedules)`).all() as Array<{ name: string }>;
-  if (!schedCols.some((c) => c.name === 'disabled_by')) db.exec(`ALTER TABLE schedules ADD COLUMN disabled_by TEXT`);
+  if (!have.has('disabled_by')) exec(`ALTER TABLE scheduled_tasks ADD COLUMN disabled_by TEXT`);
+  const schedCols = prepare(`PRAGMA table_info(schedules)`).all() as Array<{ name: string }>;
+  if (!schedCols.some((c) => c.name === 'disabled_by')) exec(`ALTER TABLE schedules ADD COLUMN disabled_by TEXT`);
   // overlap policy (task:4726) — additive, NULL = inherit the task's (default skip)
-  if (!have.has('on_overlap')) db.exec(`ALTER TABLE scheduled_tasks ADD COLUMN on_overlap TEXT`);
-  if (!schedCols.some((c) => c.name === 'on_overlap')) db.exec(`ALTER TABLE schedules ADD COLUMN on_overlap TEXT`);
+  if (!have.has('on_overlap')) exec(`ALTER TABLE scheduled_tasks ADD COLUMN on_overlap TEXT`);
+  if (!schedCols.some((c) => c.name === 'on_overlap')) exec(`ALTER TABLE schedules ADD COLUMN on_overlap TEXT`);
 
   // v0.10 → v0.11 (requirements:197 §16.3, task:5784): scope seam — every
   // scoped table gains `scope` (DEFAULT 'default', never in a PK/unique key);
@@ -805,12 +816,12 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
     'deliveries',
     'trigger_tokens',
   ]) {
-    const tableCols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    const tableCols = prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
     if (!tableCols.some((c) => c.name === 'scope')) {
-      db.exec(`ALTER TABLE ${table} ADD COLUMN scope TEXT NOT NULL DEFAULT 'default'`);
+      exec(`ALTER TABLE ${table} ADD COLUMN scope TEXT NOT NULL DEFAULT 'default'`);
     }
   }
-  db.exec(`
+  exec(`
     CREATE TABLE IF NOT EXISTS sources (
       id          TEXT PRIMARY KEY,
       scope       TEXT NOT NULL DEFAULT 'default',
@@ -921,7 +932,7 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
   `);
 
     // Schema step (task:5827): schema_version + legacy trigger_tokens → api_keys.
-    migrateAccessSchema(db);
+    migrateAccessSchema(exec, prepare);
 
   // v0.6 → v0.7 one-shot synthesis: legacy task rows with a schedule become
   // schedule rows — id = task name, dedupKey = task name (deterministic, so a
@@ -931,13 +942,12 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
   // task rows stay authoritative and behavior is bit-identical to v1. `data`
   // carries what a v1 schedule run actually sent (config.data ?? config.body).
   if (!hadSchedules) {
-    const legacy = db
-      .prepare(`SELECT * FROM scheduled_tasks WHERE schedule_json IS NOT NULL AND schedule_json != 'null'`)
+    const legacy = prepare(`SELECT * FROM scheduled_tasks WHERE schedule_json IS NOT NULL AND schedule_json != 'null'`)
       .all() as unknown as TaskRow[];
     // one logical migration event → one resolved scope for the whole batch;
     // resolved lazily so an empty legacy set never consumes a resolver call
     let synthScope: string | null = null;
-    const synth = db.prepare(`
+    const synth = prepare(`
       INSERT INTO schedules
         (id, task_name, schedule_json, tz, data, external_id, dedup_key, next_run_at, last_run_at, locked_at, fail_count, priority, retry_json, retry_count, last_run_id, paused, disabled, file_managed, created_at, updated_at, scope)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -970,17 +980,17 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
       );
     }
   }
-    db.exec('COMMIT');
+    exec('COMMIT');
   } catch (err) {
     try {
-      db.exec('ROLLBACK');
+      exec('ROLLBACK');
     } catch {
       // BEGIN itself may have failed (nested tx / lock timeout) — keep the original error
     }
     throw err;
   }
 
-  const upsertTask = db.prepare(`
+  const upsertTask = prepare(`
     INSERT INTO scheduled_tasks
       (name, runner, schedule_json, tz, config_json, input_schema, label, description, next_run_at, last_run_at, locked_at, fail_count, priority, retry_json, on_overlap, retry_count, last_run_id, timeout_ms, paused, disabled, disabled_by, file_managed, origin, meta_json, created_at, updated_at, scope)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1011,7 +1021,7 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
       updated_at    = excluded.updated_at
   `);
 
-  const upsertSchedule = db.prepare(`
+  const upsertSchedule = prepare(`
     INSERT INTO schedules
       (id, task_name, schedule_json, tz, data, external_id, dedup_key, next_run_at, last_run_at, locked_at, fail_count, priority, retry_json, on_overlap, retry_count, last_run_id, paused, disabled, disabled_by, file_managed, owner, created_at, updated_at, scope)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1039,13 +1049,13 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
       updated_at    = excluded.updated_at
   `);
 
-  const getSchedule = db.prepare('SELECT * FROM schedules WHERE id = ?');
-  const getScheduleByDedup = db.prepare('SELECT * FROM schedules WHERE dedup_key = ?');
+  const getSchedule = prepare('SELECT * FROM schedules WHERE id = ?');
+  const getScheduleByDedup = prepare('SELECT * FROM schedules WHERE dedup_key = ?');
   // Due selection with the per-task ceiling (a task's schedules are serialized:
   // nothing is due while any sibling schedule is locked). Effective priority is
   // materialized on the schedule row at sync (entry ?? task default), so the
   // sort needs no JOIN and behaves identically on every adapter.
-  const listDueSchedules = db.prepare(`
+  const listDueSchedules = prepare(`
     SELECT * FROM schedules
     WHERE next_run_at IS NOT NULL AND next_run_at <= ?
       AND locked_at IS NULL AND paused = 0 AND disabled = 0
@@ -1054,29 +1064,29 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
       )
     ORDER BY priority DESC, next_run_at ASC
   `);
-  const claimSchedule = db.prepare(`
+  const claimSchedule = prepare(`
     UPDATE schedules SET locked_at = ?, updated_at = ?
     WHERE id = ? AND locked_at IS NULL AND paused = 0 AND disabled = 0
       AND NOT EXISTS (
         SELECT 1 FROM schedules s2 WHERE s2.task_name = schedules.task_name AND s2.locked_at IS NOT NULL
       )
   `);
-  const completeSchedule = db.prepare(`
+  const completeSchedule = prepare(`
     UPDATE schedules
     SET next_run_at = ?, last_run_at = ?, locked_at = NULL,
         fail_count = fail_count + ?, retry_count = ?, last_run_id = ?, updated_at = ?
     WHERE id = ?
   `);
-  const reapScheduleLocks = db.prepare(`
+  const reapScheduleLocks = prepare(`
     UPDATE schedules
     SET locked_at = NULL, fail_count = fail_count + 1, updated_at = ?
     WHERE locked_at IS NOT NULL AND locked_at < ?
   `);
-  const refreshSchedule = db.prepare(`
+  const refreshSchedule = prepare(`
     UPDATE schedules SET locked_at = ?, updated_at = ?
     WHERE id = ? AND locked_at IS NOT NULL
   `);
-  const clearScheduleLocks = db.prepare(`
+  const clearScheduleLocks = prepare(`
     UPDATE schedules SET locked_at = NULL, updated_at = ?
     WHERE locked_at IS NOT NULL
   `);
@@ -1091,54 +1101,54 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
       `SELECT * FROM schedules ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ` +
       `ORDER BY id LIMIT ? OFFSET ?`;
     params.push(Math.min(filter.limit ?? 100, 1000), filter.offset ?? 0);
-    return db.prepare(sql).all(...params) as unknown as ScheduleRow[];
+    return prepare(sql).all(...params) as unknown as ScheduleRow[];
   };
-  const deleteSchedule = db.prepare('DELETE FROM schedules WHERE id = ?');
+  const deleteSchedule = prepare('DELETE FROM schedules WHERE id = ?');
 
-  const getTask = db.prepare('SELECT * FROM scheduled_tasks WHERE name = ?');
+  const getTask = prepare('SELECT * FROM scheduled_tasks WHERE name = ?');
   const listTasks = (filter: TaskListFilter = {}): TaskRow[] => {
     const sql = `SELECT * FROM scheduled_tasks ORDER BY name LIMIT ? OFFSET ?`;
     const limit = Math.min(filter.limit ?? 100, 1000);
     const offset = filter.offset ?? 0;
-    return db.prepare(sql).all(limit, offset) as unknown as TaskRow[];
+    return prepare(sql).all(limit, offset) as unknown as TaskRow[];
   };
-  const deleteTask = db.prepare('DELETE FROM scheduled_tasks WHERE name = ?');
-  const listDue = db.prepare(`
+  const deleteTask = prepare('DELETE FROM scheduled_tasks WHERE name = ?');
+  const listDue = prepare(`
     SELECT * FROM scheduled_tasks
     WHERE next_run_at IS NOT NULL AND next_run_at <= ?
       AND locked_at IS NULL AND paused = 0 AND disabled = 0
     ORDER BY priority DESC, next_run_at ASC
   `);
-  const claim = db.prepare(`
+  const claim = prepare(`
     UPDATE scheduled_tasks SET locked_at = ?, updated_at = ?
     WHERE name = ? AND locked_at IS NULL AND paused = 0 AND disabled = 0
   `);
-  const complete = db.prepare(`
+  const complete = prepare(`
     UPDATE scheduled_tasks
     SET next_run_at = ?, last_run_at = ?, locked_at = NULL,
         fail_count = fail_count + ?, retry_count = ?, last_run_id = ?, updated_at = ?
     WHERE name = ?
   `);
-  const reap = db.prepare(`
+  const reap = prepare(`
     UPDATE scheduled_tasks
     SET locked_at = NULL, fail_count = fail_count + 1, updated_at = ?
     WHERE locked_at IS NOT NULL AND locked_at < ?
   `);
-  const refresh = db.prepare(`
+  const refresh = prepare(`
     UPDATE scheduled_tasks SET locked_at = ?, updated_at = ?
     WHERE name = ? AND locked_at IS NOT NULL
   `);
-  const clearAllLocks = db.prepare(`
+  const clearAllLocks = prepare(`
     UPDATE scheduled_tasks SET locked_at = NULL, updated_at = ?
     WHERE locked_at IS NOT NULL
   `);
-  const createRun = db.prepare(`
+  const createRun = prepare(`
     INSERT INTO task_runs
       (id, task_name, runner, started_at, finished_at, status, data, result, error, progress, log, artifacts, worker_ref, attempt, trigger, triggered_by, schedule_id, temporary, retry_of, scope)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
-  const getRun = db.prepare('SELECT * FROM task_runs WHERE id = ?');
-  const deleteRun = db.prepare('DELETE FROM task_runs WHERE id = ?');
+  const getRun = prepare('SELECT * FROM task_runs WHERE id = ?');
+  const deleteRun = prepare('DELETE FROM task_runs WHERE id = ?');
 
   const runsWhere = (filter: RunFilter): { clause: string; params: Array<string | number> } => {
     const where: string[] = [];
@@ -1174,14 +1184,14 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
     const { clause, params } = runsWhere(filter);
     const sql = `SELECT * FROM task_runs ${clause} ORDER BY started_at DESC LIMIT ? OFFSET ?`;
     params.push(Math.min(filter.limit ?? 100, 1000), filter.offset ?? 0);
-    return db.prepare(sql).all(...params) as unknown as RunRow[];
+    return prepare(sql).all(...params) as unknown as RunRow[];
   };
   const countRunsRows = (filter: RunFilter = {}): number => {
     const { clause, params } = runsWhere(filter);
-    const row = db.prepare(`SELECT COUNT(*) AS c FROM task_runs ${clause}`).get(...params) as { c: number } | undefined;
+    const row = prepare(`SELECT COUNT(*) AS c FROM task_runs ${clause}`).get(...params) as { c: number } | undefined;
     return Number(row?.c ?? 0);
   };
-  const updateRun = db.prepare(`
+  const updateRun = prepare(`
     UPDATE task_runs SET
       task_name = ?, runner = ?, started_at = ?, finished_at = ?, status = ?, data = ?, result = ?, error = ?,
       progress = ?, log = ?, artifacts = ?, worker_ref = ?, attempt = ?, trigger = ?, triggered_by = ?, schedule_id = ?, temporary = ?, retry_of = ?
@@ -1189,7 +1199,7 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
   `);
 
   // --- incoming webhooks ---
-  const upsertWebhook = db.prepare(`
+  const upsertWebhook = prepare(`
     INSERT INTO webhooks
       (id, task_name, provider, provider_config, secret, previous_secret, previous_secret_expires_at, filter_json, template_json, priority, retry_json, dedup_key, paused, disabled, disabled_by, file_managed, created_at, updated_at, scope)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1211,8 +1221,8 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
       file_managed = excluded.file_managed,
       updated_at = excluded.updated_at
   `);
-  const getWebhookStmt = db.prepare('SELECT * FROM webhooks WHERE id = ?');
-  const deleteWebhookStmt = db.prepare('DELETE FROM webhooks WHERE id = ?');
+  const getWebhookStmt = prepare('SELECT * FROM webhooks WHERE id = ?');
+  const deleteWebhookStmt = prepare('DELETE FROM webhooks WHERE id = ?');
   const webhookValues = (w: WebhookRecord, scope: string): Array<string | number | null> => [
     w.id,
     w.taskName,
@@ -1235,14 +1245,14 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
     scope,
   ];
 
-  const recordDeliveryStmt = db.prepare(`
+  const recordDeliveryStmt = prepare(`
     INSERT INTO deliveries
       (id, webhook_id, delivery_id, received_at, status, reason, reason_code, payload_digest, payload_size, payload, schedule_id, data, scope)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(webhook_id, delivery_id) DO NOTHING
   `);
-  const getDeliveryStmt = db.prepare('SELECT * FROM deliveries WHERE id = ?');
-  const getDeliveryByKeyStmt = db.prepare('SELECT * FROM deliveries WHERE webhook_id = ? AND delivery_id = ?');
+  const getDeliveryStmt = prepare('SELECT * FROM deliveries WHERE id = ?');
+  const getDeliveryByKeyStmt = prepare('SELECT * FROM deliveries WHERE webhook_id = ? AND delivery_id = ?');
   // CAS / patch updates write ONLY the patched columns (K22): a read-merge-write
   // snapshot could clobber a concurrent writer's fields between SELECT and UPDATE.
   const DELIVERY_COLUMNS: Record<string, { col: string; val: (v: unknown) => string | number | null }> = {
@@ -1290,20 +1300,20 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
     jsonString(d.data),
     scope,
   ];
-  const pruneDeliveriesStmt = db.prepare(`
+  const pruneDeliveriesStmt = prepare(`
     DELETE FROM deliveries
     WHERE status IN ('dispatched', 'filtered', 'rejected', 'skipped', 'failed')
       AND received_at < ?
       AND (schedule_id IS NULL OR NOT EXISTS (SELECT 1 FROM schedules s WHERE s.id = deliveries.schedule_id))
   `);
 
-  const createDerivedSlotStmt = db.prepare(`
+  const createDerivedSlotStmt = prepare(`
     INSERT INTO schedules
       (id, task_name, schedule_json, tz, data, external_id, dedup_key, next_run_at, last_run_at, locked_at, fail_count, priority, retry_json, on_overlap, retry_count, last_run_id, paused, disabled, disabled_by, file_managed, owner, created_at, updated_at, scope)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO NOTHING
   `);
-  const pruneDerivedSlotsStmt = db.prepare(`
+  const pruneDerivedSlotsStmt = prepare(`
     DELETE FROM schedules
     WHERE substr(id, 1, 3) = 'wh:' AND locked_at IS NULL
       AND NOT (
@@ -1319,7 +1329,7 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
       )
   `);
 
-  const createTriggerTokenStmt = db.prepare(`
+  const createTriggerTokenStmt = prepare(`
     INSERT INTO trigger_tokens (id, task_name, label, token_hash, created_at, expires_at, revoked_at, last_used_at, scope)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
@@ -1329,7 +1339,7 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
       revoked_at  = excluded.revoked_at,
       last_used_at = excluded.last_used_at
   `);
-  const getTriggerTokenByHashStmt = db.prepare('SELECT * FROM trigger_tokens WHERE token_hash = ?');
+  const getTriggerTokenByHashStmt = prepare('SELECT * FROM trigger_tokens WHERE token_hash = ?');
 
   const now = () => Date.now();
 
@@ -1491,7 +1501,7 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
     },
 
     async pruneRuns({ olderThan, temporary }) {
-      const res = db.prepare(
+      const res = prepare(
         `DELETE FROM task_runs
          WHERE finished_at IS NOT NULL AND finished_at < ?
            AND temporary = ? AND status IN ('succeeded', 'failed', 'cancelled')`,
@@ -1544,7 +1554,7 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
       }
       if (sets.length === 0) return;
       params.push(id);
-      db.prepare(`UPDATE webhooks SET ${sets.join(', ')} WHERE id = ?`).run(...params);
+      prepare(`UPDATE webhooks SET ${sets.join(', ')} WHERE id = ?`).run(...params);
     },
 
     async deleteWebhook(id) {
@@ -1554,7 +1564,7 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
     async listWebhooks(filter = {}) {
       const limit = Math.min(filter.limit ?? 100, 1000);
       const offset = filter.offset ?? 0;
-      const rows = db.prepare('SELECT * FROM webhooks ORDER BY id LIMIT ? OFFSET ?').all(limit, offset) as unknown as WebhookRow[];
+      const rows = prepare('SELECT * FROM webhooks ORDER BY id LIMIT ? OFFSET ?').all(limit, offset) as unknown as WebhookRow[];
       return rows.map(rowToWebhook);
     },
 
@@ -1589,7 +1599,7 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
         `SELECT * FROM deliveries ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ` +
         `ORDER BY received_at DESC, id ASC LIMIT ? OFFSET ?`;
       params.push(Math.min(filter.limit ?? 100, 1000), filter.offset ?? 0);
-      const rows = db.prepare(sql).all(...params) as unknown as DeliveryRow[];
+      const rows = prepare(sql).all(...params) as unknown as DeliveryRow[];
       return rows.map(rowToDelivery);
     },
 
@@ -1604,10 +1614,10 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
         params.push(spec.val(value));
       }
       if (sets.length === 0) {
-        return db.prepare('SELECT 1 FROM deliveries WHERE id = ? AND status = ?').get(id, cas.expect) !== undefined;
+        return prepare('SELECT 1 FROM deliveries WHERE id = ? AND status = ?').get(id, cas.expect) !== undefined;
       }
       params.push(id, cas.expect);
-      const res = db.prepare(`UPDATE deliveries SET ${sets.join(', ')} WHERE id = ? AND status = ?`).run(...params);
+      const res = prepare(`UPDATE deliveries SET ${sets.join(', ')} WHERE id = ? AND status = ?`).run(...params);
       return Number(res.changes) === 1;
     },
 
@@ -1627,7 +1637,7 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
 
     // --- users (access, requirements:210) ---
     async createUser(user) {
-      db.prepare(
+      prepare(
         `INSERT INTO users (id, scope, login, password_hash, role, created_at, disabled_at, last_login_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
@@ -1643,26 +1653,25 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
     },
 
     async getUserById(id) {
-      const row = db.prepare('SELECT * FROM users WHERE id = ?').get(id) as UserRow | undefined;
+      const row = prepare('SELECT * FROM users WHERE id = ?').get(id) as UserRow | undefined;
       return row ? rowToUser(row) : null;
     },
 
     async getUserByLogin(login) {
-      const row = db.prepare('SELECT * FROM users WHERE login = ?').get(login) as UserRow | undefined;
+      const row = prepare('SELECT * FROM users WHERE login = ?').get(login) as UserRow | undefined;
       return row ? rowToUser(row) : null;
     },
 
     async listUsers(filter = {}) {
       const limit = Math.min(filter.limit ?? 100, 1000);
-      const rows = db
-        .prepare('SELECT * FROM users ORDER BY id LIMIT ? OFFSET ?')
+      const rows = prepare('SELECT * FROM users ORDER BY id LIMIT ? OFFSET ?')
         .all(limit, filter.offset ?? 0) as unknown as UserRow[];
       return rows.map(rowToUser);
     },
 
     async updateUser(user) {
       // login/id are immutable (the login column is never rewritten)
-      db.prepare('UPDATE users SET password_hash = ?, role = ?, disabled_at = ?, last_login_at = ? WHERE id = ?').run(
+      prepare('UPDATE users SET password_hash = ?, role = ?, disabled_at = ?, last_login_at = ? WHERE id = ?').run(
         user.passwordHash,
         user.role,
         epoch(user.disabledAt),
@@ -1674,7 +1683,7 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
     // --- API keys (access, requirements:211; trigger tokens are scope=trigger) ---
     async createApiKey(key) {
       assertApiKeyInvariant(key);
-      db.prepare(
+      prepare(
         `INSERT INTO api_keys (id, scope, label, key_hash, prefix, key_scope, task_name, subject_user_id, created_by, created_at, expires_at, revoked_at, last_used_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
@@ -1695,8 +1704,7 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
     },
 
     async getApiKeyByHash(keyHash) {
-      const row = db
-        .prepare(
+      const row = prepare(
           `SELECT k.*, CASE WHEN k.subject_user_id IS NULL THEN 0 ELSE COALESCE((SELECT CASE WHEN u.disabled_at IS NOT NULL THEN 1 ELSE 0 END FROM users u WHERE u.id = k.subject_user_id), 0) END AS subject_disabled
            FROM api_keys k WHERE k.key_hash = ?`,
         )
@@ -1721,8 +1729,7 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
         where.push('subject_user_id = ?');
         params.push(filter.subjectUserId);
       }
-      const rows = db
-        .prepare(
+      const rows = prepare(
           `SELECT * FROM api_keys${where.length > 0 ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY id LIMIT ? OFFSET ?`,
         )
         .all(...(params as never[]), limit, filter.offset ?? 0) as unknown as ApiKeyRow[];
@@ -1730,16 +1737,16 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
     },
 
     async revokeApiKey(id, revokedAt = new Date()) {
-      db.prepare('UPDATE api_keys SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').run(revokedAt.getTime(), id);
+      prepare('UPDATE api_keys SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').run(revokedAt.getTime(), id);
     },
 
     async touchApiKey(id, at) {
-      db.prepare('UPDATE api_keys SET last_used_at = ? WHERE id = ?').run(at.getTime(), id);
+      prepare('UPDATE api_keys SET last_used_at = ? WHERE id = ?').run(at.getTime(), id);
     },
 
     // --- sessions (access, requirements:210) ---
     async createSession(session) {
-      db.prepare(
+      prepare(
         `INSERT INTO sessions (id, scope, user_id, token_hash, created_at, last_seen_at, expires_at, revoked_at, ip, user_agent)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
@@ -1757,8 +1764,7 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
     },
 
     async getSessionByHash(tokenHash) {
-      const row = db
-        .prepare(
+      const row = prepare(
           `SELECT s.*, u.login AS u_login, u.role AS u_role, u.disabled_at AS u_disabled_at
            FROM sessions s LEFT JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?`,
         )
@@ -1773,7 +1779,7 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
     },
 
     async touchSession(id, at) {
-      db.prepare('UPDATE sessions SET last_seen_at = ? WHERE id = ?').run(at.getTime(), id);
+      prepare('UPDATE sessions SET last_seen_at = ? WHERE id = ?').run(at.getTime(), id);
     },
 
     async listSessions(filter = {}) {
@@ -1784,8 +1790,7 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
         where.push('user_id = ?');
         params.push(filter.userId);
       }
-      const rows = db
-        .prepare(
+      const rows = prepare(
           `SELECT * FROM sessions${where.length > 0 ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY id LIMIT ? OFFSET ?`,
         )
         .all(...(params as never[]), limit, filter.offset ?? 0) as unknown as SessionRow[];
@@ -1793,12 +1798,12 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
     },
 
     async revokeSession(id, revokedAt = new Date()) {
-      db.prepare('UPDATE sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').run(revokedAt.getTime(), id);
+      prepare('UPDATE sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').run(revokedAt.getTime(), id);
     },
 
     async revokeUserSessions(userId, revokedAt = new Date()) {
       return Number(
-        db.prepare('UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL').run(
+        prepare('UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL').run(
           revokedAt.getTime(),
           userId,
         ).changes,
@@ -1825,7 +1830,7 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
       } catch (err) {
         // partial-failure retry (task:5827): the api_keys step may already have
         // landed for this exact token — continue to the trigger_tokens step.
-        const existing = db.prepare('SELECT * FROM api_keys WHERE key_hash = ?').get(token.tokenHash) as
+        const existing = prepare('SELECT * FROM api_keys WHERE key_hash = ?').get(token.tokenHash) as
           | ApiKeyRow
           | undefined;
         if (
@@ -1851,8 +1856,7 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
     },
 
     async getTriggerTokenByHash(tokenHash) {
-      const keyRow = db
-        .prepare(`SELECT * FROM api_keys WHERE key_hash = ? AND key_scope = 'trigger'`)
+      const keyRow = prepare(`SELECT * FROM api_keys WHERE key_hash = ? AND key_scope = 'trigger'`)
         .get(tokenHash) as ApiKeyRow | undefined;
       if (keyRow) return apiKeyToTriggerToken(rowToApiKey(keyRow));
       // legacy read fallback: pre-migration rows live only in trigger_tokens
@@ -1863,10 +1867,10 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
     async listTriggerTokens(filter = {}) {
       const limit = Math.min(filter.limit ?? 100, 1000);
       const keys = (
-        db.prepare(`SELECT * FROM api_keys WHERE key_scope = 'trigger' ORDER BY id`).all() as unknown as ApiKeyRow[]
+        prepare(`SELECT * FROM api_keys WHERE key_scope = 'trigger' ORDER BY id`).all() as unknown as ApiKeyRow[]
       ).map((r) => apiKeyToTriggerToken(rowToApiKey(r)));
       const known = new Set(keys.map((k) => k.id));
-      const legacy = (db.prepare('SELECT * FROM trigger_tokens ORDER BY id').all() as unknown as TriggerTokenRow[]).map(
+      const legacy = (prepare('SELECT * FROM trigger_tokens ORDER BY id').all() as unknown as TriggerTokenRow[]).map(
         rowToTriggerToken,
       );
       const all = [...keys, ...legacy.filter((t) => !known.has(t.id))].sort((a, b) => a.id.localeCompare(b.id));
@@ -1875,7 +1879,7 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
 
     async revokeTriggerToken(id, revokedAt = new Date()) {
       await this.revokeApiKey(id, revokedAt);
-      db.prepare('UPDATE trigger_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').run(
+      prepare('UPDATE trigger_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').run(
         revokedAt.getTime(),
         id,
       );
@@ -1883,12 +1887,12 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
 
     async touchTriggerToken(id, at) {
       await this.touchApiKey(id, at);
-      db.prepare('UPDATE trigger_tokens SET last_used_at = ? WHERE id = ?').run(at.getTime(), id);
+      prepare('UPDATE trigger_tokens SET last_used_at = ? WHERE id = ?').run(at.getTime(), id);
     },
 
     // --- runtime policy (task:5785) ---
     async getPolicy(id) {
-      const row = db.prepare(`SELECT id, data, updated_at FROM policy WHERE id = ?`).get(id) as
+      const row = prepare(`SELECT id, data, updated_at FROM policy WHERE id = ?`).get(id) as
         | { id: string; data: string; updated_at: number }
         | undefined;
       if (!row) return null;
@@ -1896,7 +1900,7 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
     },
 
     async putPolicy(policy) {
-      db.prepare(
+      prepare(
         `INSERT INTO policy (id, data, updated_at, scope) VALUES (?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at`,
       ).run(policy.id, JSON.stringify(policy.data ?? null), Date.now(), currentScope());
@@ -1904,7 +1908,7 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
 
     // --- secret store (task:5786) ---
     async putSecret(secret) {
-      db.prepare(
+      prepare(
         `INSERT INTO secrets (name, scope, ciphertext, key_version, updated_by, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(name) DO UPDATE SET ciphertext = excluded.ciphertext, key_version = excluded.key_version,
@@ -1921,8 +1925,7 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
     },
 
     async getSecret(name) {
-      const row = db
-        .prepare(`SELECT name, ciphertext, key_version, updated_by, created_at, updated_at FROM secrets WHERE name = ?`)
+      const row = prepare(`SELECT name, ciphertext, key_version, updated_by, created_at, updated_at FROM secrets WHERE name = ?`)
         .get(name) as
         | { name: string; ciphertext: string; key_version: number; updated_by: string | null; created_at: number; updated_at: number }
         | undefined;
@@ -1938,8 +1941,7 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
     },
 
     async listSecrets() {
-      const rows = db
-        .prepare(`SELECT name, ciphertext, key_version, updated_by, created_at, updated_at FROM secrets ORDER BY name`)
+      const rows = prepare(`SELECT name, ciphertext, key_version, updated_by, created_at, updated_at FROM secrets ORDER BY name`)
         .all() as unknown as Array<{
         name: string;
         ciphertext: string;
@@ -1959,7 +1961,7 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
     },
 
     async deleteSecret(name) {
-      db.prepare(`DELETE FROM secrets WHERE name = ?`).run(name);
+      prepare(`DELETE FROM secrets WHERE name = ?`).run(name);
     },
 
     // --- audit journal (task:5786) ---
@@ -1975,7 +1977,7 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
         digestTo: entry.digestTo ?? null,
         detail: entry.detail ?? null,
       };
-      db.prepare(
+      prepare(
         `INSERT INTO source_audit (id, scope, at, actor, action, source_id, task_name, digest_from, digest_to, detail)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
@@ -2024,8 +2026,7 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
       const sql = `SELECT id, at, actor, action, source_id, task_name, digest_from, digest_to, detail FROM source_audit${
         where.length > 0 ? ` WHERE ${where.join(' AND ')}` : ''
       } ORDER BY at DESC, id DESC LIMIT ?`;
-      const rows = db
-        .prepare(sql)
+      const rows = prepare(sql)
         .all(...(params as never[]), limit) as unknown as Array<{
         id: string;
         at: number;
@@ -2041,12 +2042,12 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
     },
 
     async pruneAudit(before) {
-      return Number(db.prepare('DELETE FROM source_audit WHERE at < ?').run(before.getTime()).changes);
+      return Number(prepare('DELETE FROM source_audit WHERE at < ?').run(before.getTime()).changes);
     },
 
     // --- sources (task:5788) ---
     async putSource(source) {
-      db.prepare(
+      prepare(
         `INSERT INTO sources (id, scope, type, state, last_error, data, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET type = excluded.type, state = excluded.state,
@@ -2064,26 +2065,24 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
     },
 
     async getSource(id) {
-      const row = db
-        .prepare(`SELECT id, type, state, last_error, data, created_at, updated_at FROM sources WHERE id = ?`)
+      const row = prepare(`SELECT id, type, state, last_error, data, created_at, updated_at FROM sources WHERE id = ?`)
         .get(id) as SourceRow | undefined;
       return row ? rowToSource(row) : null;
     },
 
     async listSources() {
-      const rows = db
-        .prepare(`SELECT id, type, state, last_error, data, created_at, updated_at FROM sources ORDER BY id`)
+      const rows = prepare(`SELECT id, type, state, last_error, data, created_at, updated_at FROM sources ORDER BY id`)
         .all() as unknown as SourceRow[];
       return rows.map(rowToSource);
     },
 
     async deleteSource(id) {
-      db.prepare(`DELETE FROM sources WHERE id = ?`).run(id);
+      prepare(`DELETE FROM sources WHERE id = ?`).run(id);
     },
 
     // --- source push tokens (task:5791) ---
     async putSourceToken(token) {
-      db.prepare(
+      prepare(
         `INSERT INTO source_tokens (id, scope, source_id, label, token_hash, created_at, revoked_at)
          VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET label = excluded.label, revoked_at = excluded.revoked_at`,
@@ -2099,7 +2098,7 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
     },
 
     async getSourceTokenByHash(tokenHash) {
-      const row = db.prepare(`SELECT * FROM source_tokens WHERE token_hash = ?`).get(tokenHash) as
+      const row = prepare(`SELECT * FROM source_tokens WHERE token_hash = ?`).get(tokenHash) as
         | Record<string, unknown>
         | undefined;
       return row ? rowToSourceToken(row) : null;
@@ -2108,14 +2107,14 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
     async listSourceTokens(sourceId) {
       const rows = (
         sourceId === undefined
-          ? db.prepare(`SELECT * FROM source_tokens ORDER BY id`).all()
-          : db.prepare(`SELECT * FROM source_tokens WHERE source_id = ? ORDER BY id`).all(sourceId)
+          ? prepare(`SELECT * FROM source_tokens ORDER BY id`).all()
+          : prepare(`SELECT * FROM source_tokens WHERE source_id = ? ORDER BY id`).all(sourceId)
       ) as unknown as Array<Record<string, unknown>>;
       return rows.map(rowToSourceToken);
     },
 
     async revokeSourceToken(id, revokedAt = new Date()) {
-      db.prepare(`UPDATE source_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`).run(
+      prepare(`UPDATE source_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`).run(
         revokedAt.getTime(),
         id,
       );
@@ -2123,7 +2122,7 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
 
     // --- source task drift (task:5788/5789) ---
     async putSourceTaskDrift(record) {
-      db.prepare(
+      prepare(
         `INSERT INTO source_task_drift (source_id, task_name, digest, scope, rejected_at, rejected_by)
          VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(source_id, task_name, digest) DO UPDATE SET rejected_at = excluded.rejected_at,
@@ -2144,7 +2143,7 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
           ? `SELECT source_id, task_name, digest, rejected_at, rejected_by FROM source_task_drift ORDER BY source_id, task_name, digest`
           : `SELECT source_id, task_name, digest, rejected_at, rejected_by FROM source_task_drift WHERE source_id = ? ORDER BY task_name, digest`;
       const rows = (
-        sourceId === undefined ? db.prepare(sql).all() : db.prepare(sql).all(sourceId)
+        sourceId === undefined ? prepare(sql).all() : prepare(sql).all(sourceId)
       ) as unknown as Array<{
         source_id: string;
         task_name: string;
@@ -2162,7 +2161,7 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
     },
 
     async deleteSourceTaskDrift(sourceId, taskName, digest) {
-      db.prepare(`DELETE FROM source_task_drift WHERE source_id = ? AND task_name = ? AND digest = ?`).run(
+      prepare(`DELETE FROM source_task_drift WHERE source_id = ? AND task_name = ? AND digest = ?`).run(
         sourceId,
         taskName,
         digest,

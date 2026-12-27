@@ -95,6 +95,36 @@ and `createMongoStorage(db, opts)`, resolved per write (not once at open). Exist
 scope-less statements are deliberately scope-agnostic in OSS; a commercial build supplies
 the resolver and its own enforcement layer on top.
 
+## Table names in a shared database
+
+sched's SQL tables have short generic names (`scheduled_tasks`, `task_runs`, `schedules`,
+`webhooks`, `deliveries`, `trigger_tokens`, `sources`, `source_tokens`, `secrets`, `policy`,
+`source_audit`, `source_task_drift`, `users`, `api_keys`, `sessions`) and its indexes are
+`idx_*`. An embedding host that shares one database with sched can have a table with the
+same name (e.g. its own `secrets`). Two opt-in options move sched out of the way — with
+neither set, names stay exactly as before:
+
+- `tablePrefix` (SQLite, Postgres, MySQL) — prepended to every sched table and index name,
+  e.g. `sched_` → `sched_secrets`, `sched_scheduled_tasks`. Invalid identifiers
+  (`[A-Za-z_][A-Za-z0-9_]*`) throw at open.
+- `schema` (Postgres only) — a dedicated PostgreSQL schema for all sched tables (created on
+  migrate). Index names are never schema-qualified (Postgres puts them in the table's schema).
+
+```ts
+// Postgres: dedicated schema + prefix — the host's public.secrets stays untouched
+const storage = await createPostgresStorage(pool, { schema: 'sched', tablePrefix: 'sched_' });
+// SQLite / MySQL: prefix only
+const storage = createSqliteStorage(db, { tablePrefix: 'sched_' });
+```
+
+The prefix rewrites executed SQL only; a host table whose name merely contains a sched
+name (`my_secrets`) is untouched. Existing databases stay on the default (unprefixed)
+names: pick the option on a fresh database, or rename the tables yourself before opening
+with a prefix (`ALTER TABLE secrets RENAME TO sched_secrets;` for every table listed above;
+on Postgres `ALTER TABLE public.secrets SET SCHEMA sched`). Mongo collections are already
+namespaced (`sched_tasks`, `sched_runs`, …) and can be renamed per collection with
+`createMongoStorage(db, { collections })`.
+
 ## Run-record schema
 
 Runs are stored as full records. The fields split into four groups:
