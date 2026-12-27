@@ -1,17 +1,22 @@
-# sched-ui serve — standalone admin UI container (replaces the old nginx morda).
+# sched-ui serve — standalone admin UI container.
 #   docker compose -f docker-compose.dev.yml up --build
-#   → morda: http://127.0.0.1:8095  (token: dev-key, in the header field)
+#   → admin UI: http://127.0.0.1:8095  (token: dev-key, in the header field)
 FROM node:22-alpine AS build
 WORKDIR /app
 COPY package.json yarn.lock .yarnrc.yml ./
 COPY packages/ui/package.json packages/ui/
-COPY packages/core/package.json packages/core/
+COPY packages/registry/package.json packages/registry/
+COPY packages/ui-headless/package.json packages/ui-headless/
+COPY apps/admin/package.json apps/admin/
 RUN corepack enable && yarn install --mode=skip-build
-COPY packages/core packages/core
+COPY packages/registry packages/registry
+COPY packages/ui-headless packages/ui-headless
+COPY apps/admin apps/admin
 COPY packages/ui packages/ui
 COPY tsconfig.json vitest.config.ts ./
-# core first — @schedjs/ui type-checks against @schedjs/core dist (workspace symlink)
-RUN yarn exec tsc -p packages/core/tsconfig.build.json && yarn exec tsc -p packages/ui/tsconfig.build.json && node packages/ui/scripts/bundle.mjs
+# ui-headless dist first (registry items import it), then @schedjs/ui build
+# compiles serve.js and bundles the React admin app into packages/ui/dist/admin.
+RUN yarn workspace @schedjs/ui-headless build && yarn workspace @schedjs/ui build
 
 FROM node:22-alpine
 WORKDIR /app

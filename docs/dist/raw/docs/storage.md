@@ -260,9 +260,46 @@ arguments.
 - **Runs** — create, mid-flight update (`progress`/`log`/`result`), terminal finish,
 list with filters, get, delete; every run carries `scheduleId` (which schedule fired)
 - **Locking** — atomic claim + release (zombie reaping by `lockTtlMs`)
+- **Scope seam** — every scoped table carries a `scope` column (see below)
 
 Storage adapters ship with a **contract test-suite** — the same tests run against SQLite,
 MySQL/MariaDB, Postgres and Mongo, so parity is enforced, not assumed.
+
+## Scope seam (tenant portability)
+
+Every scoped table has a `scope` column, `DEFAULT 'default'`, and it is **never part of
+a primary key or unique key** (sched does not promise cross-scope name independence).
+OSS sched is one instance = one tenant: the scope resolver from `@schedjs/core`
+(`resolveScope()` / `createScopeResolver()`, constant `DEFAULT_SCOPE = 'default'`) always
+returns `'default'`. There is no tenant API, UI or quota — multi-tenant control-plane is
+a separate commercial edition; the column + resolver are the portability primitive only.
+
+Scoped tables: `scheduled_tasks`, `schedules`, `task_runs`, `webhooks`, `deliveries`,
+`trigger_tokens` (existing — migrated with `ADD COLUMN`; old rows read `scope='default'`),
+plus `sources`, `source_tokens`, `secrets`, `policy`, `source_audit`, `source_task_drift`
+(created with the column). Old scope-less queries keep working unchanged; on Mongo the
+migration is a one-shot backfill of `scope='default'` on legacy documents at open.
+Inserts stamp the resolved scope; updates and re-upserts keep the stored scope (scope is
+ownership, it never moves on an update — on Mongo the upsert uses `$setOnInsert`). The `policy`
+table accessors (`Storage.getPolicy` / `putPolicy`, runtime ceiling document) are
+live; the remaining source/secret/audit/drift accessors land with the sources/
+secrets/policy surfaces. Only the new tables carry a `scope` index — the six legacy tables stay
+unindexed by scope because OSS never filters on it.
+
+All writes go through one resolver. Every adapter constructor takes an optional
+`scopeResolver` (`{ resolve(): string }`); when omitted it resolves `'default'`:
+
+```ts
+import { createSqliteStorage } from '@schedjs/core';
+
+const storage = createSqliteStorage(db); // OSS: scope = 'default'
+// createSqliteStorage(db, { scopeResolver: { resolve: () => 'tenant-42' } })
+```
+
+The same option exists on `createMysqlStorage(pool, opts)`, `createPostgresStorage(pool, opts)`
+and `createMongoStorage(db, opts)`, resolved per write (not once at open). Existing
+scope-less statements are deliberately scope-agnostic in OSS; a commercial build supplies
+the resolver and its own enforcement layer on top.
 
 ## Run-record schema
 

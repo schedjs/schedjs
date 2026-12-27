@@ -41,6 +41,7 @@ describe('admin api — webhooks CRUD + deliveries (task:5563)', () => {
       engine: { triggerTask: async () => null, retryRun: async () => null, cancelRun: async () => null } as never,
       storage,
       now: () => NOW,
+      auth: { mode: 'none' },
     });
     const port = await api.listen(0);
     const s = { base: `http://127.0.0.1:${port}`, close: () => api.close() };
@@ -195,7 +196,7 @@ describe('admin api — webhooks CRUD + deliveries (task:5563)', () => {
     expect((await storage.getDeliveryByKey('wh-1', 'del1'))!.status).toBe('skipped');
 
     expect((await post(base, '/webhooks/nope/pause', {})).status).toBe(404);
-    expect((await fetch(`${base}/webhooks/wh-1/pause`)).status).toBe(405);
+    expect((await fetch(`${base}/webhooks/wh-1/pause`)).status).toBe(404);
     const badId = await fetch(`${base}/webhooks/%E0%A4%A/pause`, { method: 'POST' });
     expect(badId.status).toBe(400);
   });
@@ -239,7 +240,7 @@ describe('admin api — webhooks CRUD + deliveries (task:5563)', () => {
     expect(byStatus.deliveries.map((d) => d.id)).toEqual(['d2']);
 
     expect((await fetch(`${base}/deliveries?status=bogus`)).status).toBe(400);
-    expect((await fetch(`${base}/deliveries`, { method: 'POST' })).status).toBe(405);
+    expect((await fetch(`${base}/deliveries`, { method: 'POST' })).status).toBe(404);
   });
 
   it('GET /deliveries caps runIds at 10k and flags truncation instead of clipping silently', async () => {

@@ -3,6 +3,167 @@
 All notable changes to sched. The format follows [Keep a Changelog](https://keepachangelog.com/);
 versioning is per-package (monorepo), so every release lists the versions it shipped.
 
+## [0.63.0] — 2026-12-27
+
+core 0.63.0 · storage-mongo 0.9.0 · storage-mysql 0.9.0 · storage-postgres 0.9.0 · admin-api 0.9.0 · daemon 0.16.3 · ui 1.2.0
+
+### Added
+
+- **`GET /runs` returns `total`** — the filtered row count (limit/offset ignored), backed by the new `Storage.countRuns(filter)` method in all adapters (sqlite/mysql/postgres/mongo). The admin UI runs pager now shows the real page count and row total (`Page 3 of 7 (64 rows)` instead of a growing offset guess).
+
+### Changed
+
+- **Admin UI ignores the legacy `localStorage` token** (`sched-token`, Lit-morda era) — a stale key no longer signs the browser in as `dev (no auth)`; sign-in is the login form (cookie session) or `?token=` on the URL (memory only).
+- **Admin API source sync honours the injected clock** — `createSourceSyncService` wired by `createAdminApi` now receives the API's `now` clock, so schedule `nextRunAt` in embedded hosts follows the host clock instead of wall time (was: the e2e no-restart scenario imported schedules dated from real time).
+- **Data-table pager rows-per-page select renders its chevron icon again** — the combobox built into the data-table item now carries the same up/down chevron as the standalone select item.
+
+
+admin-api 0.8.2 · daemon 0.16.2
+
+### Added
+
+- **Email logins** — user logins may be an email address (`vitya.kuznetsov@gmail.com`, max 254 chars) in addition to the plain `[a-z0-9._-]{3,64}` form; same rule for `POST /users`, `sched users add` and the trusted-proxy subject header.
+- **TLS-terminating proxy opt-in** — `auth.proxyTls: true` (daemon env `SCHED_ADMIN_PROXY_TLS=1`): `X-Forwarded-Proto: https` from the front proxy sets the `Secure` cookie flag and the CSRF expected origin `https://host`, so cookie login works behind traefik/nginx.
+
+## [0.62.1] — 2026-12-26
+
+admin-api 0.8.1 · cli 0.4.1 · daemon 0.16.1
+
+### Changed
+
+- **API keys use one prefix** — `sched_<32 bytes base64url>` for trigger and role keys alike; the old `sched_tk_`/`sched_ak_` distinction is gone (the type is `scope` in the record). Existing keys keep working: auth looks up the sha256 of the whole token.
+
+## [0.62.0] — 2026-12-23
+
+core 0.62.0 · storage-mongo 0.8.0 · storage-mysql 0.8.0 · storage-postgres 0.8.0 ·
+admin-api 0.8.0 · mcp 0.8.0 · ui 1.1.0 · daemon 0.16.0 · cli 0.4.0
+
+Task sources: task definitions can arrive from an external manifest
+(`sched.manifest/v1`) next to `tasks.json`, managed at runtime without a restart.
+
+### Added
+
+- **Task sources (`sched.manifest/v1`)** — manifest validator (fail-fast on
+  unknown fields/schema/runner matrix/refs, digest = sha256 of canonical JSON),
+  mapping to tasks named `<source-id>:<id>` with `origin=source:<source-id>`.
+- **Transports** — `http` (ETag/If-None-Match), `docker` (`/sched/manifest.json`
+  inside the image), `process` (file/stdout), `ssh` (host-key pinned, env-ref
+  auth), `mcp` (`tools/list`), `internal` (in-process provider of the
+  embedding host); one `createManifestFetcher` for all of them.
+- **Sync** — per-source serialized pull loop, manual refresh, push webhook
+  authenticated by a source token; states `ok` / `degraded` (after N
+  consecutive transport failures, default 3) / `invalid` (validation error, last
+  good manifest holds) / `archived`; same digest = zero-write no-op.
+- **Ownership** — `schedule.owner=manifest|operator`, per-task `meta.pinned`,
+  `meta.orphaned`, `meta.lastAccepted`, drift accept/reject per digest, soft
+  delete with explicit purge; operator edits/creates a source task's schedule
+  via `POST/PATCH /schedules` → `owner=operator` (audit
+  `source.task.schedule_operator`), so manifest sync never reverts it.
+- **Runtime ceilings (policy)** — global ceiling (`runners`, `httpBlockPrivate`,
+  `secrets`, `manifest`) and per-source ceiling (subset of global:
+  `maxParallelRuns`, `timeoutMsCeiling`, `pullIntervalMs`, `degradedAfter`,
+  `secretsAllowlist`); violating run fails with `ceiling:` and no retry; a
+  narrowing global edit that breaks a source returns `409 policy-conflict`.
+- **Secret store** — AES-256-GCM, write-only API (names/meta only), master key
+  `SCHED_SECRET_KEY` + `SCHED_SECRET_KEY_PREVIOUS` rotation window; resolver
+  seam for `secret:`/`env:` refs at run time, values never persisted/logged,
+  audit by name only; missing or denied secret fails the run with `secret:`.
+- **Surfaces** — Admin API `/api/sources` (CRUD, refresh, manifest, tasks,
+  drift, accept/reject, pin/unpin, purge, tokens, push), `/api/secrets`,
+  `/api/policy` (+ OpenAPI); MCP tools for sources/secrets/policy and
+  `origin`/`orphaned` on `list_tasks`; UI **Sources** screen and task origin
+  filter/orphaned/pinned marks; new docs page `16.sources.md`.
+- **Storage** — `scope` column (`DEFAULT 'default'`, never part of a PK) on
+  every scoped table + `sources`, `source_tokens`, `secrets`, `policy`,
+  `audit`, `source_task_drift` in all four adapters (sqlite/mysql/postgres/mongo);
+  OSS scope resolver always returns `default` (tenant seam only).
+
+### Changed
+
+- **A colon in a manual task name is reserved.** `tasks.json` / `POST /tasks`
+  names containing `:` are rejected with a migration message (rename the task);
+  imported names are `<source-id>:<id>`. Existing consumer names contain no
+  colon.
+- **`tasks.json`/`api` tasks are checked against the global ceiling at run
+  start** — a task outside it fails with `ceiling:` (no retry). Source ceilings
+  apply only to source tasks.
+- **The `tasks.json` `runners` block is a first-run seed only.** Once the
+  stored `policy` row exists it is the source of truth; a later file edit is not
+  applied and appears as `policy-drift` (`GET /api/policy` `drift`, source
+  views `policyDrift`).
+- **Manifests may reference secrets only as `secret:<name>`** — `env:` refs in
+  a manifest produce `state=invalid` (`reason=refs`) without growing the
+  transport counter; `env:` stays valid in `tasks.json` tasks.
+- **`PATCH /schedules/{id}` / `POST /schedules` on a source task** claims
+  operator ownership (audit) — a manifest pull no longer overwrites the rule.
+- **UI** — Sources screen (state, lastError, policy drift, refresh, tasks with
+  orphaned/drift/pinned/owner, accept/reject/pin/unpin, purge, push tokens,
+  ceiling, secret names); Tasks screen origin filter and orphaned/pinned marks.
+
+### Migration
+
+- **Databases** — automatic adapter migrations: old rows survive, read with
+  `scope='default'`; new tables/columns are created on first open. No manual
+  step on sqlite/mysql/postgres/mongo.
+- **`tasks.json`** — remove `:` from any manual task name (none in the known
+  consumers); the `runners` block keeps seeding the global policy on first start.
+- **Consumers** — update `@schedjs/*` pins (core 0.62.0, admin-api 0.8.0,
+  daemon 0.16.0, mcp 0.8.0, storage-* 0.8.0, cli 0.4.0, ui 1.1.0). Embedded
+  hosts plug internal providers via `createManifestFetcher({ internal })` or
+  `sourceFetcher`; the admin API service layer is the same.
+- **Schedules of source tasks** — manifest-owned rules update silently on the
+  first change; an operator edit via `POST/PATCH /schedules` switches the
+  schedule to `owner=operator`.
+
+## [1.0.0] — 2026-12-19
+
+ui 1.0.0 · ui-headless 1.0.0 (core 0.61.2 · storage-mongo 0.7.1 · storage-mysql 0.7.2 · storage-postgres 0.7.1 ·
+admin-api 0.7.2 · mcp 0.7.1 · daemon 0.15.2 · cli 0.3.4)
+
+### Breaking
+
+- **`@schedjs/ui@1.0.0` removes the Lit web components and the old HTML shell.**
+  The `<sched-runs>`, `<sched-tasks>`, `<sched-schedules>`, `<sched-task-run>`,
+  `<sched-status>`, `<sched-queue>`, `<sched-webhooks>`, `<sched-tokens>` custom
+  elements, `defineSchedElements()` and the `sched-ui.bundle.js` / `morda` shell
+  are gone; the `lit` dependency is removed (the package has no runtime deps).
+- **`sched-ui serve` now ships a React admin app** composed from the UI registry
+  items (`data-table`, `run-log`, `run-status`, `upcoming-runs`, `cron-field`)
+  and an adapter to the Admin API: run history with status/task filters,
+  expandable incremental run logs (`logFromOffset`), status badges, schedule
+  cron previews with upcoming runs, and queue pause/resume in the header.
+- **Admin shell rebuilt on registry primitives (wave 2).** The registry gains
+  ten React+Vue items ported from the keyframery canon (MIT): `sidebar`, `card`,
+  `badge`, `button`, `input`, `select`, `segmented-control`, `field`,
+  `separator`, `tooltip`. `apps/admin` composes only registry items: sidebar +
+  topbar, card sections, badge statuses, registry controls; the gate test
+  forbids direct `@ui-sdk/*` / `@keyframery/*` imports in `apps/*/src`. Each
+  new item ships docs page, live demo, screenshots, axe/contrast and parity
+  checks.
+- **The prebuilt app is bundled into the package** (`dist/admin`). The server
+  still binds `127.0.0.1` by default, proxies `/api/*`, serves the whole bundle
+  `Cache-Control: no-store`, `/api/*` `no-cache`, sends
+  `Referrer-Policy: no-referrer` and strips `Referer` on the proxy hop.
+
+### Migration
+
+- **Standalone** — no change to the command: `npx @schedjs/ui serve --proxy
+  http://127.0.0.1:8080 [--port 8081]`. `?api=` (same-origin path only),
+  `?token=` (scrubbed from history) and `?refresh=` still work; `?api=` values
+  that are not same-origin paths are ignored.
+- **Components** — replace `import '@schedjs/ui'` + `<sched-*>` tags with
+  registry items installed from the UI catalog (`/ui`) via the shadcn CLI
+  (React and Vue bindings): `npx shadcn@latest add
+  https://schedjs.github.io/schedjs/ui/r/<item>.json`. Styling uses shadcn-style
+  tokens (see the UI tokens recipe); framework-free helpers stay in
+  `@schedjs/ui-headless`.
+- **Own UI** — `createAdminApi` from `@schedjs/admin-api` is unchanged.
+
+### Docs
+
+- `docs/11.ui.md` rewritten for the four modes: standalone, embedded at a path,
+  registry components, custom UI on the Admin API.
+
 ## [0.61.4] — 2026-12-18
 
 core 0.61.2 · storage-mongo 0.7.1 · storage-mysql 0.7.2 · storage-postgres 0.7.1 ·

@@ -1,0 +1,44 @@
+{
+  "name": "input",
+  "type": "registry:component",
+  "title": "Input",
+  "description": "Text input and input group with clear button, on @ui-sdk/core input.",
+  "docs": "https://schedjs.github.io/schedjs/docs/ui/input",
+  "version": "1.0.0",
+  "records": {
+    "react": {
+      "dependencies": [
+        "lucide-react@1.94.0",
+        "@schedjs/ui-headless@1.0.0"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/react@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "react/input.tsx",
+          "target": "components/ui/input.tsx"
+        }
+      ]
+    },
+    "vue": {
+      "dependencies": [
+        "@lucide/vue@1.94.0",
+        "@schedjs/ui-headless@1.0.0"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/vue@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "vue/input.vue",
+          "target": "components/ui/input.vue"
+        }
+      ]
+    }
+  }
+}

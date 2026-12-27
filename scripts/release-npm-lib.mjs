@@ -86,6 +86,7 @@ export const PUBLISH_ORDER = [
   '@schedjs/storage-postgres',
   '@schedjs/admin-api',
   '@schedjs/mcp',
+  '@schedjs/ui-headless',
   '@schedjs/ui',
   '@schedjs/daemon',
   '@schedjs/cli',
@@ -104,7 +105,8 @@ export const PUBLISH_ORDER = [
  *            order: string[]}}
  */
 export function planWave(packages, publishedVersions = {}) {
-  const byName = new Map(packages.map((p) => [p.name, p]));
+  const publicOnly = packages.filter((p) => !p.private);
+  const byName = new Map(publicOnly.map((p) => [p.name, p]));
   const publish = [];
   const skip = [];
 
@@ -124,7 +126,7 @@ export function planWave(packages, publishedVersions = {}) {
 
   // Пакеты scope, которых нет в канонном порядке, не теряем молча: публикуем
   // после канонных, но помечаем в плане (сигнал, что ранбук отстал).
-  const extra = packages
+  const extra = publicOnly
     .filter((p) => p.name.startsWith('@schedjs/') && !PUBLISH_ORDER.includes(p.name))
     .sort((a, b) => a.name.localeCompare(b.name));
   for (const pkg of extra) {

@@ -554,8 +554,16 @@ interface ParsedTask {
  * Eagerly validate one TaskDefinition (fail-fast: bad config fails here, not as
  * failed runs) and split it into the task view + per-schedule views.
  */
-function parseTask(def: TaskDefinition, now: Date): ParsedTask {
+function parseTask(def: TaskDefinition, now: Date, allowColon = false): ParsedTask {
   if (!isNonEmptyString(def.name)) fail('<unnamed>', 'name must be a non-empty string');
+  // requirements:197 §17 (task:5788): ':' in manual task names is reserved for
+  // source tasks <source-id>:<id> — fail with a migration hint.
+  if (!allowColon && def.name.includes(':')) {
+    fail(
+      def.name,
+      'task names cannot contain ":" — the colon is reserved for source tasks (<source-id>:<id>); rename the task to drop it',
+    );
+  }
   // decision 2026-08-18: the legacy `schedule` key is CUT — consumers were only
   // test stands; migration of existing rows happens in the DB (v0.7), not here.
   if (def.schedule !== undefined) fail(def.name, 'schedule key is removed — use "schedules": [...]');
@@ -615,8 +623,8 @@ function parseTask(def: TaskDefinition, now: Date): ParsedTask {
  * the engine drives it until slice 2 moves the tick loop onto schedule rows.
  * Validates the whole file eagerly — bad config fails here, not as failed runs.
  */
-export function toTasks(defs: TaskDefinition[], now: Date): TaskRecord[] {
-  const parsed = defs.map((def) => parseTask(def, now));
+export function toTasks(defs: TaskDefinition[], now: Date, opts: { allowColon?: boolean } = {}): TaskRecord[] {
+  const parsed = defs.map((def) => parseTask(def, now, opts.allowColon === true));
   // File-wide webhook declaration validation (incl. cross-task dedupKey
   // uniqueness) is part of whole-file validation — toTasks alone must catch it.
   collectWebhookDecls(defs);
@@ -659,6 +667,7 @@ export function toTasks(defs: TaskDefinition[], now: Date): TaskRecord[] {
       disabledBy: null,
       // file tasks are managed by tasks.json — sync may disable them on removal (r7 F1)
       fileManaged: true,
+      origin: 'tasks.json',
     };
   });
 }
@@ -673,10 +682,10 @@ export function toTasks(defs: TaskDefinition[], now: Date): TaskRecord[] {
  * row's runtime state transfers by name (decision 2026-08-18); multiple
  * schedules get `${taskName}#${index}`.
  */
-export function toSchedules(defs: TaskDefinition[], now: Date): ScheduleRecord[] {
+export function toSchedules(defs: TaskDefinition[], now: Date, opts: { allowColon?: boolean } = {}): ScheduleRecord[] {
   const out: ScheduleRecord[] = [];
   for (const def of defs) {
-    const p = parseTask(def, now);
+    const p = parseTask(def, now, opts.allowColon === true);
     const n = p.entries.length;
     p.entries.forEach((e, i) => {
       out.push({
@@ -898,7 +907,7 @@ function disabledPatch(existing: { disabled: boolean; disabledBy?: DisabledBy | 
  * with nextRunAt from `now`, so the return does not fire a burst of catch-ups.
  * Returns the stored record.
  */
-async function applyTask(storage: Storage, task: TaskRecord): Promise<TaskRecord> {
+export async function applyTask(storage: Storage, task: TaskRecord): Promise<TaskRecord> {
   const existing = await storage.getTask(task.name);
   if (!existing) {
     await storage.upsertTask(task);
@@ -909,7 +918,7 @@ async function applyTask(storage: Storage, task: TaskRecord): Promise<TaskRecord
   const disabled = disabledPatch(existing);
   // a revived row starts from `now` — a return to the file must not fire a burst of catch-ups
   const revived = existing.disabled && !disabled.disabled;
-  const merged = {
+  const merged: TaskRecord = {
     ...existing,
     runner: task.runner,
     schedule: task.schedule,
@@ -923,6 +932,9 @@ async function applyTask(storage: Storage, task: TaskRecord): Promise<TaskRecord
     label: task.label,
     description: task.description,
     ...disabled,
+    // origin/fileManaged belong to the caller (tasks.json | api | source:<id>)
+    ...(task.origin !== undefined ? { origin: task.origin } : {}),
+    ...(task.fileManaged !== undefined ? { fileManaged: task.fileManaged } : {}),
     nextRunAt: revived || scheduleChanged ? task.nextRunAt : existing.nextRunAt,
   };
   await storage.upsertTask(merged);
@@ -936,7 +948,7 @@ async function applyTask(storage: Storage, task: TaskRecord): Promise<TaskRecord
  * or tz changed; lockedAt/failCount/paused/retryCount untouched), and clear a
  * sync-owned `disabled` when the schedule returns to the file.
  */
-async function applySchedule(storage: Storage, schedule: ScheduleRecord): Promise<void> {
+export async function applySchedule(storage: Storage, schedule: ScheduleRecord): Promise<void> {
   const existing = await storage.getSchedule(schedule.id);
   if (!existing) {
     await storage.createSchedule(schedule);
@@ -973,6 +985,7 @@ export async function upsertTaskDefinition(storage: Storage, def: TaskDefinition
   const task = toTasks([def], now)[0]!;
   // runtime registration is NOT file-managed — sync never disables it (r7 F1)
   task.fileManaged = false;
+  task.origin = 'api';
   const applied = await applyTask(storage, task);
   for (const sched of toSchedules([def], now)) {
     await applySchedule(storage, { ...sched, fileManaged: false });

@@ -15,7 +15,55 @@ import {
   type ParsedEntry,
 } from '@schedjs/core';
 import type { PauseInfo, RunRecord, RunStatus, ScheduleRecord, TaskRecord, WebhookRecord, WebhookProvider } from '@schedjs/core';
-import { newTokenPlaintext, resolveAuth, sha256Hex } from './auth.js';
+import {
+  GLOBAL_POLICY_ID,
+  SecretError,
+  SecretStoreDisabledError,
+  SourceConflictError,
+  SourceIdError,
+  SourceTaskNotFoundError,
+  acceptSourceTaskDrift,
+  createManifestFetcher,
+  createSecretStore,
+  createSource,
+  createSourceSyncService,
+  createSourceToken,
+  deleteSource,
+  getSourceDrifts,
+  globalChangeConflicts,
+  isSourceType,
+  pinSourceTask,
+  purgeSourceTask,
+  rejectSourceTaskDrift,
+  resolveSourceToken,
+  revokeSourceToken,
+  sourceCeilingViolations,
+  unpinSourceTask,
+  validateGlobalCeiling,
+  validateSourceCeiling,
+} from '@schedjs/core';
+import type {
+  GlobalCeiling,
+  SecretStore,
+  SourceCeiling,
+  SourceRecord,
+  SourceSyncService,
+} from '@schedjs/core';
+import {
+  clearSessionCookie,
+  originVerdict,
+  sessionCookie,
+  sessionTokenFromCookie,
+  sha256Hex,
+  type AuthMode,
+  type AuthSubject,
+} from './access/index.js';
+import { actorKind, auditDetail, createAuthService } from './access/index.js';
+import { ApiKeySpecError, mintApiKey, parseApiKeySpec, type ApiKeySpec } from './access/index.js';
+import { HttpError as ApiError, errorResponse } from './errors.js';
+import { createTrustedProxyVerifier, type TrustedProxyVerifier } from './access/index.js';
+import { apiKeyView as keyView, triggerApiKeyView as triggerKeyView, userView } from './views.js';
+import type { ApiKeyRecord, ApiKeyScope, AuditFilter, UserRecord, UserRole } from '@schedjs/core';
 
 /** Run statuses accepted on the wire (`GET /runs?status=`). */
 const RUN_STATUSES: readonly RunStatus[] = ['queued', 'running', 'succeeded', 'failed', 'cancelled'];
@@ -144,6 +192,24 @@ function effectiveStatusOf(
   return schedule.paused ? 'paused-schedule' : 'active';
 }
 
+export type AdminAuthMode = AuthMode;
+
+export interface AdminAuthConfig {
+  /** Required — explicit mode, no silent dev-open (requirements:212). */
+  mode: AdminAuthMode;
+  /** SCHED_ADMIN_KEY: Bearer admin (constant-time), role admin kind=system. Required for keys/both. */
+  apiKey?: string;
+  session?: { idleMs?: number; absoluteMs?: number };
+  /** Signed proxy header (required for mode 'trusted-proxy'; also trusted for X-Forwarded-Proto). */
+  trustedProxy?: { header: string; secret: string; cidrs: string[] };
+  trustedProxyMaxSkewMs?: number;
+  /**
+   * TLS-terminating reverse proxy in front (traefik): trust `X-Forwarded-Proto: https`
+   * for the Secure cookie flag and the CSRF expected origin (scheme://host).
+   */
+  proxyTls?: boolean;
+}
+
 export interface AdminApiOptions {
   /** Engine surface the API drives (trigger + manual retry + user cancel). */
   engine: Pick<Engine, 'triggerTask' | 'retryRun' | 'cancelRun'>;
@@ -165,10 +231,20 @@ export interface AdminApiOptions {
    */
   queue?: Pick<Engine, 'pause' | 'resume' | 'getPauseInfo'>;
   /**
-   * Auth config. When `apiKey` is set, every request must carry
-   * `Authorization: Bearer <apiKey>` — otherwise 401. Unset → open (dev mode).
+   * Auth config (requirements:209/212, task:5829/5831) — REQUIRED: a missing
+   * auth or missing mode is a configuration error (throw). Modes:
+   *  - 'users'  — cookie sessions (POST /auth/login), SCHED_ADMIN_KEY ignored (+warning)
+   *  - 'keys'   — Bearer ApiKey (role/trigger) + SCHED_ADMIN_KEY, no login form
+   *  - 'both'   — users + keys
+   *  - 'trusted-proxy' — identity from a signed proxy header (cidrs + HMAC + nonce)
+   *  - 'none'   — explicit open API (warning in the log)
    */
-  auth?: { apiKey?: string };
+  auth: AdminAuthConfig;
+  /**
+   * External mount prefix of the API (cookie Path; default '/'). The daemon
+   * passes '/api' — it strips that prefix before handleRequest.
+   */
+  apiPrefix?: string;
   /**
    * Product version reported by `/health` (the daemon passes its own).
    * Default: the @schedjs/admin-api package version.
@@ -184,6 +260,14 @@ export interface AdminApiOptions {
    * Default: 24 hours.
    */
   webhookSecretRotationTtlMs?: number;
+  /** Source sync service (task:5791) — daemon passes its pull-loop service. */
+  sourceSync?: Pick<SourceSyncService, 'sync'>;
+  /** Manifest fetcher used when `sourceSync` is omitted (tests/embedding). */
+  sourceFetcher?: (source: SourceRecord) => Promise<unknown>;
+  /** Secret store (write-only surface). Default: createSecretStore(storage, { actor: 'admin' }). */
+  secretStore?: Pick<SecretStore, 'enabled' | 'set' | 'remove' | 'list'>;
+  /** Global policy-drift flag for source responses (tasks.json runners vs storage). */
+  policyDrift?: () => Promise<boolean> | boolean;
 }
 
 /** Reads one object by `s3://bucket/key` ref. Returns null when missing. */
@@ -299,6 +383,14 @@ async function readJsonObject(req: import('node:http').IncomingMessage): Promise
   return body as Record<string, unknown>;
 }
 
+/** Source id behind a source-imported task (`origin = source:<id>`), else null. */
+function sourceIdOfTask(task: { origin?: string | null }): string | null {
+  const origin = task.origin ?? null;
+  return origin !== null && origin.startsWith('source:') && origin.length > 'source:'.length
+    ? origin.slice('source:'.length)
+    : null;
+}
+
 /**
  * Admin HTTP API — the control plane for the sched daemon and for embedding
  * (books). Plain `node:http`, zero dependencies; JSON in/out. All statuses are
@@ -337,19 +429,240 @@ async function readJsonObject(req: import('node:http').IncomingMessage): Promise
  * `GET /health` is ALWAYS open — probe for compose healthchecks / LB (F&F F-1).
  * (On the daemon's wire this is `GET /api/health` — see the mount note above.)
  */
+// --- access matrix (requirements:209, task:5829) -----------------------------
+// Default-deny: a (method, path) pair absent from this table is 404; the role
+// column is the MINIMUM role (viewer < operator < admin). Trigger keys are
+// handled separately: only POST /tasks/<own>/run, everything else 403.
+type RouteRole = 'viewer' | 'operator' | 'admin';
+interface RouteRule {
+  role: RouteRole;
+  /** POST /tasks/:name/run — the only route a trigger key may call. */
+  triggerRun?: boolean;
+}
+
+const ROLE_RANK: Record<RouteRole, number> = { viewer: 0, operator: 1, admin: 2 };
+
+const ROUTE_RULES: Array<[string, RegExp, RouteRule]> = [
+  // viewer+ reads
+  ['GET', /^\/queue$/, { role: 'viewer' }],
+  ['GET', /^\/runs$/, { role: 'viewer' }],
+  ['GET', /^\/runs\/[^/]+$/, { role: 'viewer' }],
+  ['GET', /^\/runs\/[^/]+\/artifacts\/\d+$/, { role: 'viewer' }],
+  ['GET', /^\/schedules$/, { role: 'viewer' }],
+  ['GET', /^\/schedules\/[^/]+$/, { role: 'viewer' }],
+  ['GET', /^\/tasks$/, { role: 'viewer' }],
+  ['GET', /^\/tasks\/[^/]+$/, { role: 'viewer' }],
+  ['GET', /^\/sources$/, { role: 'viewer' }],
+  ['GET', /^\/sources\/[^/]+$/, { role: 'viewer' }],
+  ['GET', /^\/sources\/[^/]+\/manifest$/, { role: 'viewer' }],
+  ['GET', /^\/sources\/[^/]+\/tasks$/, { role: 'viewer' }],
+  ['GET', /^\/sources\/[^/]+\/drift$/, { role: 'viewer' }],
+  ['GET', /^\/me$/, { role: 'viewer' }],
+  ['GET', /^\/deliveries$/, { role: 'viewer' }],
+  ['GET', /^\/webhooks$/, { role: 'viewer' }],
+  ['GET', /^\/webhooks\/[^/]+$/, { role: 'viewer' }],
+  ['GET', /^\/policy$/, { role: 'viewer' }],
+  // operator+
+  ['POST', /^\/queue\/(pause|resume)$/, { role: 'operator' }],
+  ['POST', /^\/runs\/[^/]+\/(retry|cancel)$/, { role: 'operator' }],
+  ['POST', /^\/runs\/bulk\/(retry|cancel)$/, { role: 'operator' }],
+  ['DELETE', /^\/runs\/[^/]+$/, { role: 'operator' }],
+  ['POST', /^\/schedules$/, { role: 'operator' }],
+  ['PATCH', /^\/schedules\/[^/]+$/, { role: 'operator' }],
+  ['PUT', /^\/schedules\/[^/]+$/, { role: 'operator' }],
+  ['DELETE', /^\/schedules\/[^/]+$/, { role: 'operator' }],
+  ['POST', /^\/schedules\/[^/]+\/(pause|resume)$/, { role: 'operator' }],
+  ['POST', /^\/tasks$/, { role: 'operator' }],
+  ['DELETE', /^\/tasks\/[^/]+$/, { role: 'operator' }],
+  ['POST', /^\/tasks\/[^/]+\/run$/, { role: 'operator', triggerRun: true }],
+  ['POST', /^\/tasks\/[^/]+\/(pause|resume)$/, { role: 'operator' }],
+  ['POST', /^\/tasks\/[^/]+\/schedule$/, { role: 'operator' }],
+  ['POST', /^\/sources$/, { role: 'operator' }],
+  ['PATCH', /^\/sources\/[^/]+$/, { role: 'operator' }],
+  ['PUT', /^\/sources\/[^/]+$/, { role: 'operator' }],
+  ['DELETE', /^\/sources\/[^/]+$/, { role: 'operator' }],
+  ['POST', /^\/sources\/[^/]+\/refresh$/, { role: 'operator' }],
+  ['POST', /^\/sources\/[^/]+\/tasks\/[^/]+\/(accept|reject|pin)$/, { role: 'operator' }],
+  ['DELETE', /^\/sources\/[^/]+\/tasks\/[^/]+\/pin$/, { role: 'operator' }],
+  // admin only
+  ['GET', /^\/secrets$/, { role: 'admin' }],
+  ['PUT', /^\/secrets\/[^/]+$/, { role: 'admin' }],
+  ['DELETE', /^\/secrets\/[^/]+$/, { role: 'admin' }],
+  ['PUT', /^\/policy$/, { role: 'admin' }],
+  ['DELETE', /^\/sources\/[^/]+\/purge$/, { role: 'admin' }],
+  ['GET', /^\/sources\/[^/]+\/tokens$/, { role: 'admin' }],
+  ['POST', /^\/sources\/[^/]+\/tokens$/, { role: 'admin' }],
+  ['DELETE', /^\/sources\/[^/]+\/tokens$/, { role: 'admin' }],
+  ['GET', /^\/tokens$/, { role: 'admin' }],
+  ['POST', /^\/tokens$/, { role: 'admin' }],
+  ['POST', /^\/tokens\/[^/]+\/revoke$/, { role: 'admin' }],
+  ['GET', /^\/keys$/, { role: 'admin' }],
+  ['POST', /^\/keys$/, { role: 'admin' }],
+  ['POST', /^\/keys\/[^/]+\/revoke$/, { role: 'admin' }],
+  ['GET', /^\/users$/, { role: 'admin' }],
+  ['POST', /^\/users$/, { role: 'admin' }],
+  ['GET', /^\/users\/[^/]+$/, { role: 'admin' }],
+  ['PUT', /^\/users\/[^/]+$/, { role: 'admin' }],
+  ['POST', /^\/users\/[^/]+\/password$/, { role: 'admin' }],
+  ['POST', /^\/users\/[^/]+\/sessions\/revoke$/, { role: 'admin' }],
+  ['DELETE', /^\/sessions\/[^/]+$/, { role: 'admin' }],
+  ['GET', /^\/audit$/, { role: 'admin' }],
+  ['POST', /^\/webhooks$/, { role: 'admin' }],
+  ['PATCH', /^\/webhooks\/[^/]+$/, { role: 'admin' }],
+  ['PUT', /^\/webhooks\/[^/]+$/, { role: 'admin' }],
+  ['DELETE', /^\/webhooks\/[^/]+$/, { role: 'admin' }],
+  ['POST', /^\/webhooks\/[^/]+\/(pause|resume|disable|enable|rotate)$/, { role: 'admin' }],
+];
+
+function routeRule(method: string, path: string): RouteRule | null {
+  for (const [m, re, rule] of ROUTE_RULES) {
+    if (m === method && re.test(path)) return rule;
+  }
+  return null;
+}
+
+const roleRank = (role: string): number => ROLE_RANK[role as RouteRole] ?? -1;
+
+const clientIp = (req: import('node:http').IncomingMessage): string => {
+  const addr = (req.socket as { remoteAddress?: string } | undefined)?.remoteAddress ?? '';
+  return addr.startsWith('::ffff:') ? addr.slice(7) : addr;
+};
+
+const forwardedProtoIsHttps = (req: import('node:http').IncomingMessage): boolean => {
+  const raw = req.headers['x-forwarded-proto'];
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  return typeof value === 'string' && value.split(',')[0]!.trim().toLowerCase() === 'https';
+};
+
+/** Wire view of the current subject (GET /me) — never key/session material. */
+const meView = (s: AuthSubject) => {
+  switch (s.kind) {
+    case 'user':
+      return { kind: 'user' as const, role: s.role, login: s.login, userId: s.userId };
+    case 'proxy':
+      return { kind: 'proxy' as const, role: s.role, login: s.login };
+    case 'key':
+      return { kind: 'key' as const, role: s.role, actor: s.actor, keyId: s.key.id, label: s.key.label };
+    case 'system':
+      return { kind: 'system' as const, role: 'admin' as const };
+    case 'trigger':
+    case 'anon':
+      return null;
+  }
+};
+
+const actorKindOf = (subject: AuthSubject): ReturnType<typeof actorKind> => {
+  switch (subject.kind) {
+    case 'system':
+      return 'system';
+    case 'user':
+      return 'user';
+    case 'key':
+    case 'trigger':
+      return 'key';
+    case 'proxy':
+      return 'proxy';
+    default:
+      return 'anonymous';
+  }
+};
+
 export function createAdminApi(options: AdminApiOptions): AdminApi {
   const { storage } = options;
   const taskOps = options.taskOps ?? createTaskOps(storage);
-  const apiKey = options.auth?.apiKey;
-  if (apiKey !== undefined && apiKey.length === 0) {
-    throw new Error('auth.apiKey must be a non-empty string (set SCHED_ADMIN_KEY or leave it unset for dev mode)');
-  }
   const clock = options.now ?? (() => new Date());
-  const rotationTtlMs = options.webhookSecretRotationTtlMs ?? 24 * 60 * 60 * 1000;
-  if (!apiKey) {
-    console.warn(
-      '[sched] SCHED_ADMIN_KEY is not set — admin API is OPEN (dev mode); trigger tokens are not checked',
+  // Auth config (requirements:212, task:5831): explicit, no silent open.
+  const authCfg = options.auth as AdminAuthConfig | undefined;
+  if (authCfg === undefined || authCfg === null || typeof authCfg !== 'object') {
+    throw new Error(
+      'createAdminApi: an explicit auth config is required — pass auth: { mode: users|keys|both|trusted-proxy|none }',
     );
+  }
+  const authMode = authCfg.mode;
+  if (
+    authMode !== 'users' &&
+    authMode !== 'keys' &&
+    authMode !== 'both' &&
+    authMode !== 'trusted-proxy' &&
+    authMode !== 'none'
+  ) {
+    throw new Error(
+      `createAdminApi: auth.mode must be users|keys|both|trusted-proxy|none (got '${String(authMode)}')`,
+    );
+  }
+  const rawApiKey = authCfg.apiKey;
+  // empty string = unset (SCHED_ADMIN_KEY contract)
+  const apiKey = typeof rawApiKey === 'string' && rawApiKey.length > 0 ? rawApiKey : undefined;
+  if ((authMode === 'keys' || authMode === 'both') && apiKey === undefined) {
+    throw new Error(
+      `createAdminApi: auth.mode='${authMode}' requires a non-empty auth.apiKey (SCHED_ADMIN_KEY)`,
+    );
+  }
+  if (authMode === 'users' && apiKey !== undefined) {
+    console.warn('[sched] auth.apiKey (SCHED_ADMIN_KEY) is ignored in mode "users" — bearer admin key → 401');
+  }
+  if (authMode === 'trusted-proxy' && apiKey !== undefined) {
+    console.warn('[sched] auth.apiKey (SCHED_ADMIN_KEY) is ignored in mode "trusted-proxy" — only the signed proxy header counts');
+  }
+  let trustedProxyVerifier: TrustedProxyVerifier | undefined;
+  if (authMode === 'trusted-proxy' && authCfg.trustedProxy === undefined) {
+    throw new Error(
+      "createAdminApi: auth.mode='trusted-proxy' requires auth.trustedProxy { header, secret, cidrs }",
+    );
+  }
+  if (authCfg.trustedProxy !== undefined) {
+    const tp = authCfg.trustedProxy;
+    trustedProxyVerifier = createTrustedProxyVerifier({
+      header: tp.header,
+      secret: tp.secret,
+      cidrs: tp.cidrs,
+      now: clock,
+      ...(authCfg.trustedProxyMaxSkewMs !== undefined ? { maxSkewMs: authCfg.trustedProxyMaxSkewMs } : {}),
+    });
+  }
+  const apiPrefix = (() => {
+    const raw = options.apiPrefix ?? '/';
+    const trimmed = raw.replace(/\/+$/, '');
+    return trimmed.length === 0 ? '/' : trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+  })();
+  const isSecureRequest = (req: import('node:http').IncomingMessage): boolean =>
+    Boolean((req.socket as { encrypted?: boolean } | undefined)?.encrypted) ||
+    (trustedProxyVerifier?.isTrustedSource(req) === true && forwardedProtoIsHttps(req)) ||
+    (authCfg.proxyTls === true && forwardedProtoIsHttps(req));
+  /** scheme://host of the request; https behind a trusted proxy counts as https. null when Host is absent. */
+  const expectedOriginOf = (req: import('node:http').IncomingMessage): string | null => {
+    const host = req.headers.host;
+    if (typeof host !== 'string' || host.length === 0) return null;
+    return `${isSecureRequest(req) ? 'https' : 'http'}://${host}`;
+  };
+  const authService = createAuthService({
+    storage,
+    mode: authMode,
+    now: clock,
+    ...(authCfg.session ? { session: authCfg.session } : {}),
+    ...(apiKey !== undefined && (authMode === 'keys' || authMode === 'both') ? { adminKey: apiKey } : {}),
+    ...(trustedProxyVerifier !== undefined
+      ? { trustedProxy: (req: import('node:http').IncomingMessage) => trustedProxyVerifier!.verify(req) }
+      : {}),
+  });
+  const secretStore = options.secretStore ?? createSecretStore(storage, { actor: 'admin' });
+  const sourceSync = options.sourceSync ?? createSourceSyncService({
+    storage,
+    now: clock,
+    fetchManifest: options.sourceFetcher ?? createManifestFetcher(),
+  });
+  const policyDriftFlag = async (): Promise<boolean> =>
+    options.policyDrift ? Boolean(await options.policyDrift()) : false;
+  const readGlobalCeiling = async (): Promise<GlobalCeiling> => {
+    const row = await storage.getPolicy(GLOBAL_POLICY_ID);
+    return row && row.data !== null && typeof row.data === 'object' && !Array.isArray(row.data)
+      ? (row.data as GlobalCeiling)
+      : {};
+  };
+  const sourceView = async (s: SourceRecord) => ({ ...s, policyDrift: await policyDriftFlag() });
+  const rotationTtlMs = options.webhookSecretRotationTtlMs ?? 24 * 60 * 60 * 1000;
+  if (authMode === 'none') {
+    console.warn('[sched] auth.mode=none — admin API is OPEN (explicit open mode, no credentials checked)');
   }
 
   /** Wire view of a trigger token — never the hash or the plaintext (K13). */
@@ -371,6 +684,79 @@ export function createAdminApi(options: AdminApiOptions): AdminApi {
       if (hit) return hit;
       if (page.length < 1000) return null;
     }
+  }
+
+  /** Find an API key by id — Storage exposes lookup by hash only, so page through the list. */
+  async function findApiKey(id: string): Promise<ApiKeyRecord | null> {
+    for (let offset = 0; ; offset += 1000) {
+      const page = await storage.listApiKeys({ limit: 1000, offset });
+      const hit = page.find((k) => k.id === id);
+      if (hit) return hit;
+      if (page.length < 1000) return null;
+    }
+  }
+
+  /**
+   * Mint an API key (requirements:211, task:5829): scheme prefix + 32 random
+   * bytes base64url, sha256 in Storage, plaintext returned exactly once;
+   * prefix = first 8 chars of the base64url secret. Scope=trigger also
+   * dual-writes the legacy trigger_tokens row (requirements:211 AC7).
+   */
+  async function issueKey(
+    body: Record<string, unknown>,
+    subject: Exclude<AuthSubject, { kind: 'anon' }>,
+    responseKind: 'key' | 'token',
+    ip: string,
+  ): Promise<Record<string, unknown>> {
+    const now = clock();
+    let spec: ApiKeySpec;
+    try {
+      spec = parseApiKeySpec(body, {
+        now,
+        allowNoExpiry: subject.role === 'admin',
+        ...(responseKind === 'token' ? { scopeOverride: 'trigger' as const } : {}),
+      });
+    } catch (err) {
+      if (err instanceof ApiKeySpecError) {
+        if (err.status === 403) throw new ApiError(403, 'forbidden');
+        throw new ApiError(400, 'bad-request', { message: err.message });
+      }
+      throw err;
+    }
+    const { key, plaintext } = mintApiKey(spec, {
+      now,
+      createdBy: subject.kind === 'user' ? subject.userId : null,
+    });
+    await storage.createApiKey(key);
+    if (key.scope === 'trigger') {
+      // dual-write the legacy table (api_keys is the source of truth)
+      await storage.createTriggerToken({
+        id: key.id,
+        taskName: key.taskName!,
+        label: key.label,
+        tokenHash: key.keyHash,
+        createdAt: now,
+        expiresAt: key.expiresAt,
+        revokedAt: null,
+        lastUsedAt: null,
+      });
+    }
+    await authService.recordAudit({
+      action: 'key.issue',
+      actor: subject.actor,
+      detail: auditDetail({
+        kind: actorKindOf(subject),
+        actorId: subject.actor,
+        targetType: 'key',
+        targetId: key.id,
+        result: key.scope,
+        ip,
+        ...(spec.noExpiry ? { extra: { noExpiry: true } } : {}),
+      }),
+    });
+    return responseKind === 'token'
+      ? { token: triggerKeyView(key), plaintext }
+      : { key: keyView(key), plaintext };
   }
 
   /** Find a webhook by dedupKey — storage exposes lookup by id only, so page through. */
@@ -399,102 +785,748 @@ export function createAdminApi(options: AdminApiOptions): AdminApi {
         return;
       }
 
-      const auth = await resolveAuth(req, {
-        ...(apiKey !== undefined ? { apiKey } : {}),
-        storage,
-        now: clock,
-      });
-      if (auth.kind === 'anon') {
+      // --- auth: login / logout (only in mode users|both, requirements:212) ---
+      if (path === '/auth' || path.startsWith('/auth/')) {
+        if (authMode !== 'users' && authMode !== 'both') {
+          json(res, 404, { error: 'not found' });
+          return;
+        }
+        if (method !== 'POST') {
+          json(res, 404, { error: 'not found' });
+          return;
+        }
+        if (path === '/auth/login') {
+          const body = await readJsonObject(req);
+          const login = body.login;
+          const password = body.password;
+          if (typeof login !== 'string' || typeof password !== 'string') {
+            throw new ApiError(400, 'bad-request', { message: 'login and password must be strings' });
+          }
+          const out = await authService.login({
+            login,
+            password,
+            ip: clientIp(req),
+            userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
+          });
+          res.setHeader('set-cookie', sessionCookie(out.token, { path: apiPrefix, secure: isSecureRequest(req) }));
+          json(res, 200, { user: userView(out.user) });
+          return;
+        }
+        if (path === '/auth/logout') {
+          // no credentials -> 204 no-op; with a live session -> revoke + 204.
+          // Logout is a cookie-auth mutation: a request carrying the session
+          // cookie must pass the same Origin check as any other cookie mutation.
+          const token = sessionTokenFromCookie(req);
+          if (token !== null) {
+            const expectedOrigin = expectedOriginOf(req);
+            if (expectedOrigin === null || originVerdict(req, expectedOrigin) === 'csrf') {
+              json(res, 403, { error: 'csrf' });
+              return;
+            }
+            const lookup = await storage.getSessionByHash(sha256Hex(token));
+            if (lookup && lookup.session.revokedAt === null) {
+              await authService.logout({
+                sessionId: lookup.session.id,
+                actor: lookup.session.userId,
+                ip: clientIp(req),
+              });
+            }
+          }
+          res.setHeader('set-cookie', clearSessionCookie({ path: apiPrefix, secure: isSecureRequest(req) }));
+          noContent(res);
+          return;
+        }
+        json(res, 404, { error: 'not found' });
+        return;
+      }
+
+      // --- source push webhook (requirements:197 §10; task:5791): authenticated ONLY
+      // by the source's own push token (Bearer); no admin key, no trigger token. ---
+      const pushMatch = method === 'POST' ? path.match(/^\/sources\/([^/]+)\/push$/) : null;
+      if (pushMatch) {
+        let sourceId: string;
+        try {
+          sourceId = decodeURIComponent(pushMatch[1]!);
+        } catch {
+          json(res, 400, { error: 'invalid source id encoding' });
+          return;
+        }
+        const header = req.headers.authorization ?? '';
+        const plaintext = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+        const token = plaintext ? await resolveSourceToken(storage, sourceId, plaintext) : null;
+        if (!token) {
+          json(res, 401, { error: 'unauthorized' });
+          return;
+        }
+        const existing = await storage.getSource(sourceId);
+        if (!existing) {
+          json(res, 404, { error: `source ${sourceId} not found` });
+          return;
+        }
+        const result = await sourceSync.sync(sourceId, { trigger: 'push', actor: `source-token:${token.id}` });
+        json(res, 200, result);
+        return;
+      }
+
+      // --- authorization middleware (requirements:209 matrix, task:5829) ---
+      // Resolve the subject (Bearer key / SCHED_ADMIN_KEY / cookie / proxy /
+      // anon), then default-deny by the route table; trigger keys only reach
+      // POST /tasks/<own>/run. CSRF (Origin) applies to cookie-auth mutations.
+      const resolution = await authService.resolve(req);
+      const subject: AuthSubject = resolution.subject;
+      if (subject.kind === 'anon') {
         json(res, 401, { error: 'unauthorized' });
         return;
       }
-      // Trigger token (K12): only POST /tasks/<name>/run of its OWN task, and
-      // the task must exist (404) and be active (403). Every other path → 403.
       let tokenAuth: TriggerToken | null = null;
-      if (auth.kind === 'token') {
-        const runMatch = method === 'POST' ? path.match(/^\/tasks\/([^/]+)\/run$/) : null;
-        if (!runMatch) return json(res, 403, { error: 'forbidden' });
+      const rule = routeRule(method, path);
+      if (subject.kind === 'trigger') {
+        const runMatch = rule && rule.triggerRun ? /^\/tasks\/([^/]+)\/run$/.exec(path) : null;
+        if (!runMatch) {
+          json(res, 403, { error: 'forbidden' });
+          return;
+        }
         let tokenTask: string;
         try {
           tokenTask = decodeURIComponent(runMatch[1]!);
         } catch {
-          return json(res, 400, { error: 'invalid task name encoding' });
+          json(res, 400, { error: 'invalid task name encoding' });
+          return;
         }
-        if (tokenTask !== auth.token.taskName) return json(res, 403, { error: 'forbidden' });
+        if (tokenTask !== subject.taskName) {
+          json(res, 403, { error: 'forbidden' });
+          return;
+        }
         const task = await storage.getTask(tokenTask);
-        if (!task) return json(res, 404, { error: `task ${tokenTask} not found` });
-        if (task.paused || task.disabled) return json(res, 403, { error: 'forbidden' });
-        tokenAuth = auth.token;
-      }
-      // Defense in depth: a token-kind request can never fall through to other routes.
-      if (auth.kind === 'token' && tokenAuth === null) {
-        return json(res, 403, { error: 'forbidden' });
+        if (!task) {
+          json(res, 404, { error: `task ${tokenTask} not found` });
+          return;
+        }
+        if (task.paused || task.disabled) {
+          json(res, 403, { error: 'forbidden' });
+          return;
+        }
+        tokenAuth = {
+          id: subject.key.id,
+          taskName: subject.taskName,
+          label: subject.key.label,
+          tokenHash: subject.key.keyHash,
+          createdAt: subject.key.createdAt,
+          expiresAt: subject.key.expiresAt,
+          revokedAt: subject.key.revokedAt,
+          lastUsedAt: subject.key.lastUsedAt,
+        };
+      } else {
+        if (!rule) {
+          json(res, 404, { error: 'not found' });
+          return;
+        }
+        if (roleRank(subject.role) < ROLE_RANK[rule.role]) {
+          json(res, 403, { error: 'forbidden' });
+          return;
+        }
+        // scheme://host of the request; https behind a trusted proxy counts as https.
+        // Missing Host → fail-closed (403 csrf), never a degenerate 'http://' origin.
+        const expectedOrigin = expectedOriginOf(req);
+        if (expectedOrigin === null || authService.csrfVerdict(req, subject, expectedOrigin) === 'csrf') {
+          json(res, 403, { error: 'csrf' });
+          return;
+        }
       }
 
-      // --- trigger tokens (K12: admin-only; a token never reaches these) ---
-      if (path === '/tokens') {
+      if (path === '/me' && method === 'GET') {
+        const view = meView(subject);
+        if (view === null) {
+          json(res, 403, { error: 'forbidden' });
+          return;
+        }
+        json(res, 200, { subject: view });
+        return;
+      }
+
+      // --- users / keys / sessions / audit (access, requirements:209/210/211) ---
+      if (path === '/users') {
         if (method === 'GET') {
           const filter: { limit?: number; offset?: number } = {};
           const limit = num(url.searchParams.get('limit'));
           if (limit !== undefined) filter.limit = limit;
           const offset = num(url.searchParams.get('offset'));
           if (offset !== undefined) filter.offset = offset;
-          const tokens = await storage.listTriggerTokens(filter);
-          json(res, 200, { tokens: tokens.map(tokenView) });
+          const users = await storage.listUsers(filter);
+          json(res, 200, { users: users.map(userView) });
+          return;
+        }
+        const body = await readJsonObject(req);
+        const { login, password, role } = body;
+        if (typeof login !== 'string' || typeof password !== 'string' || typeof role !== 'string') {
+          throw new ApiError(400, 'bad-request', { message: 'login, password and role are required' });
+        }
+        const user = await authService.createUser({
+          login,
+          password,
+          role: role as UserRole,
+          actor: subject.actor,
+          ip: clientIp(req),
+        });
+        json(res, 201, { user: userView(user) });
+        return;
+      }
+      const userMatch = path.match(/^\/users\/([^/]+)(?:\/(password|sessions\/revoke))?$/);
+      if (userMatch) {
+        let id: string;
+        try {
+          id = decodeURIComponent(userMatch[1]!);
+        } catch {
+          json(res, 400, { error: 'invalid user id encoding' });
+          return;
+        }
+        const action = userMatch[2] ?? '';
+        if (action === 'password') {
+          const body = await readJsonObject(req);
+          if (typeof body.password !== 'string') {
+            throw new ApiError(400, 'bad-request', { message: 'password must be a string' });
+          }
+          await authService.setPassword({ id, password: body.password, actor: subject.actor, ip: clientIp(req) });
+          noContent(res);
+          return;
+        }
+        if (action === 'sessions/revoke') {
+          const existing = await storage.getUserById(id);
+          if (existing) {
+            await authService.revokeUserSessions({ userId: id, actor: subject.actor, ip: clientIp(req) });
+          }
+          noContent(res);
+          return;
+        }
+        if (method === 'GET') {
+          const user = await storage.getUserById(id);
+          if (!user) {
+            json(res, 404, { error: `user ${id} not found` });
+            return;
+          }
+          json(res, 200, userView(user));
+          return;
+        }
+        // PUT /users/:id - partial { role?, disabled? }
+        const body = await readJsonObject(req);
+        const unknown = Object.keys(body).filter((k) => k !== 'role' && k !== 'disabled');
+        if (unknown.length > 0) {
+          throw new ApiError(400, 'bad-request', { message: `unknown field(s): ${unknown.join(', ')}` });
+        }
+        let current: UserRecord | null = await storage.getUserById(id);
+        if (!current) {
+          json(res, 404, { error: `user ${id} not found` });
+          return;
+        }
+        if (body.role !== undefined) {
+          current = await authService.setRole({
+            id,
+            role: body.role as UserRole,
+            actor: subject.actor,
+            ip: clientIp(req),
+          });
+        }
+        if (body.disabled !== undefined) {
+          if (typeof body.disabled !== 'boolean') {
+            throw new ApiError(400, 'bad-request', { message: 'disabled must be a boolean' });
+          }
+          current = await authService.setDisabled({
+            id,
+            disabled: body.disabled,
+            actor: subject.actor,
+            ip: clientIp(req),
+          });
+        }
+        json(res, 200, { user: userView(current) });
+        return;
+      }
+
+      if (path === '/keys' && method === 'GET') {
+        const filter: { scope?: ApiKeyScope; taskName?: string; subjectUserId?: string; limit?: number; offset?: number } =
+          {};
+        const scope = url.searchParams.get('scope');
+        if (scope !== null) {
+          if (!['trigger', 'viewer', 'operator', 'admin'].includes(scope)) {
+            throw new ApiError(400, 'bad-request', { message: 'scope must be trigger|viewer|operator|admin' });
+          }
+          filter.scope = scope as ApiKeyScope;
+        }
+        const taskName = url.searchParams.get('taskName');
+        if (taskName !== null) filter.taskName = taskName;
+        const subjectUserId = url.searchParams.get('subjectUserId');
+        if (subjectUserId !== null) filter.subjectUserId = subjectUserId;
+        const limit = num(url.searchParams.get('limit'));
+        if (limit !== undefined) filter.limit = limit;
+        const offset = num(url.searchParams.get('offset'));
+        if (offset !== undefined) filter.offset = offset;
+        const keys = await storage.listApiKeys(filter);
+        json(res, 200, { keys: keys.map(keyView) });
+        return;
+      }
+      if (path === '/keys' && method === 'POST') {
+        const body = await readJsonObject(req);
+        const out = await issueKey(body, subject, 'key', clientIp(req));
+        json(res, 201, out);
+        return;
+      }
+      const keyRevokeMatch = path.match(/^\/keys\/([^/]+)\/revoke$/);
+      if (keyRevokeMatch) {
+        let id: string;
+        try {
+          id = decodeURIComponent(keyRevokeMatch[1]!);
+        } catch {
+          json(res, 400, { error: 'invalid key id encoding' });
+          return;
+        }
+        const existing = await findApiKey(id);
+        if (existing) {
+          const at = clock();
+          if (existing.scope === 'trigger') await storage.revokeTriggerToken(id, at);
+          else await storage.revokeApiKey(id, at);
+          await authService.recordAudit({
+            action: 'key.revoke',
+            actor: subject.actor,
+            detail: auditDetail({
+              kind: actorKindOf(subject),
+              actorId: subject.actor,
+              targetType: 'key',
+              targetId: id,
+              result: existing.scope,
+              ip: clientIp(req),
+            }),
+          });
+        }
+        noContent(res);
+        return;
+      }
+
+      const sessionMatch = path.match(/^\/sessions\/([^/]+)$/);
+      if (sessionMatch && method === 'DELETE') {
+        let id: string;
+        try {
+          id = decodeURIComponent(sessionMatch[1]!);
+        } catch {
+          json(res, 400, { error: 'invalid session id encoding' });
+          return;
+        }
+        await authService.revokeSession({ id, actor: subject.actor, ip: clientIp(req) });
+        noContent(res);
+        return;
+      }
+
+      if (path === '/audit' && method === 'GET') {
+        const filter: AuditFilter = {};
+        const actor = url.searchParams.get('actor');
+        if (actor !== null) filter.actor = actor;
+        const action = url.searchParams.get('action');
+        if (action !== null) filter.action = action;
+        const from = url.searchParams.get('from');
+        if (from !== null) filter.from = isoDate(from, 'from');
+        const to = url.searchParams.get('to');
+        if (to !== null) filter.to = isoDate(to, 'to');
+        const limit = num(url.searchParams.get('limit'));
+        if (limit !== undefined) filter.limit = Math.min(Math.max(1, limit), 1000);
+        const events = await storage.listAudit(filter);
+        json(res, 200, { events });
+        return;
+      }
+
+      // --- sources / secrets / policy (requirements:197 §10; task:5791) ---
+      if (path === '/sources') {
+        if (method === 'GET') {
+          const list = await storage.listSources();
+          const drift = await policyDriftFlag();
+          json(res, 200, { sources: list.map((s) => ({ ...s, policyDrift: drift })) });
           return;
         }
         if (method === 'POST') {
           const body = await readJsonObject(req);
-          const taskName = body.taskName;
-          const label = body.label;
-          if (typeof taskName !== 'string' || taskName.length === 0) {
-            throw new HttpError(400, 'taskName must be a non-empty string');
-          }
-          if (typeof label !== 'string' || label.length === 0) {
-            throw new HttpError(400, 'label must be a non-empty string');
-          }
-          let expiresAt: Date | null = null;
-          if (body.expiresAt !== undefined && body.expiresAt !== null) {
-            if (typeof body.expiresAt !== 'string') {
-              throw new HttpError(400, 'expiresAt must be an ISO-8601 string or null');
+          const id = body.id;
+          if (typeof id !== 'string' || id.length === 0) throw new HttpError(400, 'id is required');
+          if (!isSourceType(body.type)) throw new HttpError(400, 'type must be http|docker|process|ssh|mcp|internal');
+          const data = body.data === undefined ? {} : body.data;
+          if (typeof data !== 'object' || data === null || Array.isArray(data)) throw new HttpError(400, 'data must be an object');
+          let ceiling: SourceCeiling | undefined;
+          if (body.ceiling !== undefined) {
+            const issues = validateSourceCeiling(body.ceiling);
+            if (issues.length > 0) throw new HttpError(400, `invalid ceiling: ${issues.join('; ')}`);
+            const violations = sourceCeilingViolations(body.ceiling as SourceCeiling, await readGlobalCeiling());
+            if (violations.length > 0) {
+              return json(res, 409, { error: 'policy-conflict', conflicts: [id], violations });
             }
-            const parsed = new Date(body.expiresAt);
-            if (Number.isNaN(parsed.getTime())) {
-              throw new HttpError(400, `invalid expiresAt '${body.expiresAt}' (expected ISO-8601)`);
-            }
-            expiresAt = parsed;
+            ceiling = body.ceiling as SourceCeiling;
           }
-          // plaintext leaves the server exactly once here; storage keeps sha256 only (K13)
-          const plaintext = newTokenPlaintext();
-          const token: TriggerToken = {
-            id: randomUUID(),
-            taskName,
-            label,
-            tokenHash: sha256Hex(plaintext),
-            createdAt: clock(),
-            expiresAt,
-            revokedAt: null,
-            lastUsedAt: null,
-          };
-          await storage.createTriggerToken(token);
-          json(res, 201, { token: tokenView(token), plaintext });
+          try {
+            const created = await createSource(
+              storage,
+              { id, type: body.type, data: data as Record<string, unknown>, ...(ceiling !== undefined ? { ceiling } : {}) },
+              clock(),
+            );
+            await storage.appendAudit({
+              action: 'source.created',
+              actor: 'operator',
+              sourceId: id,
+              detail: JSON.stringify({ type: body.type }),
+            });
+            json(res, 201, { source: await sourceView(created) });
+          } catch (err) {
+            if (err instanceof SourceIdError) throw new HttpError(400, err.message);
+            if (err instanceof SourceConflictError) throw new HttpError(409, err.message);
+            throw err;
+          }
           return;
         }
         return json(res, 405, { error: 'method not allowed' });
       }
+
+      if (path === '/secrets') {
+        if (method !== 'GET') return json(res, 405, { error: 'method not allowed' });
+        json(res, 200, { secrets: await secretStore.list() });
+        return;
+      }
+      const secretMatch = path.match(/^\/secrets\/([^/]+)$/);
+      if (secretMatch) {
+        let name: string;
+        try {
+          name = decodeURIComponent(secretMatch[1]!);
+        } catch {
+          throw new HttpError(400, 'invalid secret name encoding');
+        }
+        if (method === 'PUT') {
+          const body = await readJsonObject(req);
+          const value = body.value;
+          if (typeof value !== 'string' || value.length === 0) throw new HttpError(400, 'value must be a non-empty string');
+          try {
+            await secretStore.set(name, value, { by: subject.actor });
+          } catch (err) {
+            if (err instanceof SecretStoreDisabledError) throw new HttpError(501, err.message);
+            if (err instanceof SecretError) throw new HttpError(400, err.message);
+            throw err;
+          }
+          json(res, 200, { ok: true, name });
+          return;
+        }
+        if (method === 'DELETE') {
+          try {
+            await secretStore.remove(name, { by: subject.actor });
+          } catch (err) {
+            if (err instanceof SecretStoreDisabledError) throw new HttpError(501, err.message);
+            if (err instanceof SecretError) throw new HttpError(400, err.message);
+            throw err;
+          }
+          noContent(res);
+          return;
+        }
+        return json(res, 405, { error: 'method not allowed' });
+      }
+
+      if (path === '/policy') {
+        if (method === 'GET') {
+          const row = await storage.getPolicy(GLOBAL_POLICY_ID);
+          json(res, 200, { global: row ? row.data : null, drift: await policyDriftFlag() });
+          return;
+        }
+        if (method === 'PUT') {
+          const body = await readJsonObject(req);
+          if (body.global === undefined) throw new HttpError(400, 'expected body { global: <ceiling> }');
+          const next = body.global;
+          const issues = validateGlobalCeiling(next);
+          if (issues.length > 0) throw new HttpError(400, `invalid policy: ${issues.join('; ')}`);
+          const sources = await storage.listSources();
+          const withCeilings: Array<{ id: string; ceiling: SourceCeiling }> = [];
+          for (const s of sources) {
+            const c = (s.data as Record<string, unknown> | undefined)?.ceiling;
+            if (c !== null && typeof c === 'object' && !Array.isArray(c)) {
+              withCeilings.push({ id: s.id, ceiling: c as SourceCeiling });
+            }
+          }
+          const conflicts = globalChangeConflicts(next as GlobalCeiling, withCeilings);
+          if (conflicts.length > 0) {
+            return json(res, 409, { error: 'policy-conflict', conflicts });
+          }
+          const before = await readGlobalCeiling();
+          await storage.putPolicy({ id: GLOBAL_POLICY_ID, data: next });
+          await authService.recordAudit({
+            action: 'policy.update',
+            actor: subject.actor,
+            detail: auditDetail({
+              kind: actorKindOf(subject),
+              actorId: subject.actor,
+              targetType: 'policy',
+              targetId: GLOBAL_POLICY_ID,
+              result: 'ok',
+              ip: clientIp(req),
+              extra: { before, after: next },
+            }),
+          });
+          json(res, 200, { global: next, drift: await policyDriftFlag() });
+          return;
+        }
+        return json(res, 405, { error: 'method not allowed' });
+      }
+
+      const sourceRoute = path.match(/^\/sources\/([^/]+)(?:\/(.*))?$/);
+      if (sourceRoute) {
+        let sourceId: string;
+        try {
+          sourceId = decodeURIComponent(sourceRoute[1]!);
+        } catch {
+          throw new HttpError(400, 'invalid source id encoding');
+        }
+        const rest = sourceRoute[2] ?? '';
+        // GET/PATCH/DELETE /sources/:id
+        if (rest === '') {
+          const existing = await storage.getSource(sourceId);
+          if (method === 'GET') {
+            if (!existing) return json(res, 404, { error: `source ${sourceId} not found` });
+            json(res, 200, { source: await sourceView(existing) });
+            return;
+          }
+          if (method === 'PATCH' || method === 'PUT') {
+            if (!existing) return json(res, 404, { error: `source ${sourceId} not found` });
+            const body = await readJsonObject(req);
+            if (body.id !== undefined && body.id !== sourceId) throw new HttpError(400, 'source id is immutable');
+            let type = existing.type;
+            if (body.type !== undefined) {
+              if (!isSourceType(body.type)) throw new HttpError(400, 'type must be http|docker|process|ssh|mcp|internal');
+              type = body.type;
+            }
+            const nextData: Record<string, unknown> = { ...existing.data };
+            if (body.data !== undefined) {
+              if (typeof body.data !== 'object' || body.data === null || Array.isArray(body.data)) {
+                throw new HttpError(400, 'data must be an object');
+              }
+              // shallow merge keeps ceilings and sync state (lastManifest/lastDigest)
+              Object.assign(nextData, body.data as Record<string, unknown>);
+            }
+            if (body.ceiling === null) {
+              delete nextData.ceiling;
+            } else if (body.ceiling !== undefined) {
+              const issues = validateSourceCeiling(body.ceiling);
+              if (issues.length > 0) throw new HttpError(400, `invalid ceiling: ${issues.join('; ')}`);
+              const violations = sourceCeilingViolations(body.ceiling as SourceCeiling, await readGlobalCeiling());
+              if (violations.length > 0) {
+                return json(res, 409, { error: 'policy-conflict', conflicts: [sourceId], violations });
+              }
+              nextData.ceiling = body.ceiling;
+            }
+            const updated: SourceRecord = { ...existing, type, data: nextData, updatedAt: clock() };
+            await storage.putSource(updated);
+            await storage.appendAudit({ action: 'source.updated', actor: 'operator', sourceId, detail: JSON.stringify({}) });
+            json(res, 200, { source: await sourceView(updated) });
+            return;
+          }
+          if (method === 'DELETE') {
+            if (!existing) return json(res, 404, { error: `source ${sourceId} not found` });
+            const purgeTasks = url.searchParams.get('purgeTasks') === 'true';
+            const out = await deleteSource(storage, sourceId, { purgeTasks, actor: 'operator', now: clock() });
+            json(res, 200, out);
+            return;
+          }
+          return json(res, 405, { error: 'method not allowed' });
+        }
+
+        if (rest === 'refresh' && method === 'POST') {
+          const existing = await storage.getSource(sourceId);
+          if (!existing) return json(res, 404, { error: `source ${sourceId} not found` });
+          const result = await sourceSync.sync(sourceId, { trigger: 'refresh', actor: 'operator' });
+          json(res, result.outcome === 'not-found' ? 404 : 200, result);
+          return;
+        }
+        if (rest === 'manifest' && method === 'GET') {
+          const existing = await storage.getSource(sourceId);
+          if (!existing) return json(res, 404, { error: `source ${sourceId} not found` });
+          const data = existing.data as Record<string, unknown>;
+          if (!data.lastManifest) return json(res, 404, { error: 'no manifest synced yet' });
+          json(res, 200, { manifest: data.lastManifest, digest: data.lastDigest ?? null });
+          return;
+        }
+        if (rest === 'tasks' && method === 'GET') {
+          const existing = await storage.getSource(sourceId);
+          if (!existing) return json(res, 404, { error: `source ${sourceId} not found` });
+          const origin = `source:${sourceId}`;
+          const drifts = await getSourceDrifts(storage, sourceId);
+          const driftNames = new Set(drifts.map((d) => d.taskName));
+          const owned = (await storage.listTasks({ limit: 1000 })).filter((t) => t.origin === origin);
+          const tasks = [];
+          for (const t of owned) {
+            const schedules = await storage.listSchedules({ taskName: t.name, limit: 1000 });
+            const owner = schedules.some((s) => s.owner === 'operator') ? 'operator' : 'manifest';
+            tasks.push({
+              ...t,
+              orphaned: t.meta?.orphaned === true,
+              pinned: t.meta?.pinned === true,
+              drifted: driftNames.has(t.name),
+              owner,
+            });
+          }
+          json(res, 200, { tasks });
+          return;
+        }
+        if (rest === 'drift' && method === 'GET') {
+          const existing = await storage.getSource(sourceId);
+          if (!existing) return json(res, 404, { error: `source ${sourceId} not found` });
+          json(res, 200, { drifts: await getSourceDrifts(storage, sourceId) });
+          return;
+        }
+        if (rest === 'purge' && method === 'DELETE') {
+          const existing = await storage.getSource(sourceId);
+          if (!existing) return json(res, 404, { error: `source ${sourceId} not found` });
+          const origin = `source:${sourceId}`;
+          const owned = (await storage.listTasks({ limit: 1000 })).filter((t) => t.origin === origin);
+          const purged: string[] = [];
+          for (const t of owned) {
+            if (await purgeSourceTask(storage, sourceId, t.name, { actor: 'operator' })) purged.push(t.name);
+          }
+          json(res, 200, { purged });
+          return;
+        }
+        if (rest === 'tokens') {
+          const existing = await storage.getSource(sourceId);
+          if (!existing) return json(res, 404, { error: `source ${sourceId} not found` });
+          if (method === 'GET') {
+            const list = await storage.listSourceTokens(sourceId);
+            json(res, 200, {
+              tokens: list.map((t) => ({ id: t.id, sourceId: t.sourceId, label: t.label, createdAt: t.createdAt, revokedAt: t.revokedAt })),
+            });
+            return;
+          }
+          if (method === 'POST') {
+            const raw = await readBody(req);
+            let label: string | undefined;
+            if (raw.trim().length > 0) {
+              let parsed: unknown;
+              try {
+                parsed = JSON.parse(raw);
+              } catch {
+                throw new HttpError(400, 'invalid JSON body');
+              }
+              if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                const l = (parsed as Record<string, unknown>).label;
+                if (l !== undefined && typeof l !== 'string') throw new HttpError(400, 'label must be a string');
+                label = l;
+              } else {
+                throw new HttpError(400, 'body must be a JSON object');
+              }
+            }
+            const created = await createSourceToken(storage, sourceId, { ...(label !== undefined ? { label } : {}) }, { actor: 'operator', now: clock() });
+            json(res, 201, {
+              token: created.token,
+              id: created.record.id,
+              sourceId,
+              label: created.record.label,
+              createdAt: created.record.createdAt,
+            });
+            return;
+          }
+          if (method === 'DELETE') {
+            const tokenId = url.searchParams.get('tokenId');
+            if (!tokenId) throw new HttpError(400, 'tokenId query parameter is required');
+            const ok = await revokeSourceToken(storage, sourceId, tokenId, { actor: 'operator', now: clock() });
+            if (!ok) return json(res, 404, { error: `token ${tokenId} not found` });
+            noContent(res);
+            return;
+          }
+          return json(res, 405, { error: 'method not allowed' });
+        }
+        const taskActionMatch = rest.match(/^tasks\/([^/]+)\/(accept|reject|pin)$/);
+        if (taskActionMatch && !(method === 'DELETE' && taskActionMatch[2] === 'pin')) {
+          if (method !== 'POST') return json(res, 405, { error: 'method not allowed' });
+          let taskId: string;
+          try {
+            taskId = decodeURIComponent(taskActionMatch[1]!);
+          } catch {
+            throw new HttpError(400, 'invalid task id encoding');
+          }
+          const prefixed = taskId.startsWith(`${sourceId}:`) ? taskId : `${sourceId}:${taskId}`;
+          const action = taskActionMatch[2]!;
+          try {
+            if (action === 'accept') {
+              const task = await acceptSourceTaskDrift(storage, sourceId, prefixed, { actor: 'operator', now: clock() });
+              json(res, 200, { task });
+              return;
+            }
+            if (action === 'reject') {
+              const out = await rejectSourceTaskDrift(storage, sourceId, prefixed, { actor: 'operator', now: clock() });
+              json(res, 200, { ok: true, ...out });
+              return;
+            }
+            const task = await pinSourceTask(storage, sourceId, prefixed, { actor: 'operator', now: clock() });
+            json(res, 200, { task });
+            return;
+          } catch (err) {
+            if (err instanceof SourceTaskNotFoundError) throw new HttpError(404, err.message);
+            throw err;
+          }
+        }
+        const pinDeleteMatch = rest.match(/^tasks\/([^/]+)\/pin$/);
+        if (pinDeleteMatch && method === 'DELETE') {
+          let taskId: string;
+          try {
+            taskId = decodeURIComponent(pinDeleteMatch[1]!);
+          } catch {
+            throw new HttpError(400, 'invalid task id encoding');
+          }
+          const prefixed = taskId.startsWith(`${sourceId}:`) ? taskId : `${sourceId}:${taskId}`;
+          try {
+            const task = await unpinSourceTask(storage, sourceId, prefixed, { actor: 'operator', now: clock() });
+            json(res, 200, { task });
+          } catch (err) {
+            if (err instanceof SourceTaskNotFoundError) throw new HttpError(404, err.message);
+            throw err;
+          }
+          return;
+        }
+        json(res, 404, { error: 'not found' });
+        return;
+      }
+
+      // --- tokens: legacy alias of /keys fixed to scope=trigger (requirements:211) ---
+      if (path === '/tokens' && method === 'GET') {
+        const filter: { limit?: number; offset?: number; scope: ApiKeyScope } = { scope: 'trigger' };
+        const limit = num(url.searchParams.get('limit'));
+        if (limit !== undefined) filter.limit = limit;
+        const offset = num(url.searchParams.get('offset'));
+        if (offset !== undefined) filter.offset = offset;
+        const keys = await storage.listApiKeys(filter);
+        json(res, 200, { tokens: keys.map(triggerKeyView) });
+        return;
+      }
+      if (path === '/tokens' && method === 'POST') {
+        const body = await readJsonObject(req);
+        const out = await issueKey(body, subject, 'token', clientIp(req));
+        json(res, 201, out);
+        return;
+      }
       const tokenRevokeMatch = path.match(/^\/tokens\/([^/]+)\/revoke$/);
       if (tokenRevokeMatch) {
-        if (method !== 'POST') return json(res, 405, { error: 'method not allowed' });
         let id: string;
         try {
           id = decodeURIComponent(tokenRevokeMatch[1]!);
         } catch {
-          return json(res, 400, { error: 'invalid token id encoding' });
+          json(res, 400, { error: 'invalid token id encoding' });
+          return;
         }
-        const existing = await findTriggerToken(id);
-        if (!existing) return json(res, 404, { error: `token ${id} not found` });
+        const existing = await findApiKey(id);
+        if (!existing || existing.scope !== 'trigger') {
+          // idempotent revoke: unknown id is 204 no-op (requirements:209 AC9)
+          noContent(res);
+          return;
+        }
         const at = clock();
         await storage.revokeTriggerToken(id, at);
+        await authService.recordAudit({
+          action: 'trigger.revoke',
+          actor: subject.actor,
+          detail: auditDetail({
+            kind: actorKindOf(subject),
+            actorId: subject.actor,
+            targetType: 'token',
+            targetId: id,
+            result: 'ok',
+            ip: clientIp(req),
+          }),
+        });
         json(res, 200, { ok: true, id, revokedAt: at });
         return;
       }
@@ -638,7 +1670,7 @@ export function createAdminApi(options: AdminApiOptions): AdminApi {
           json(res, 200, { webhook: sanitizeWebhook(webhook) });
           return;
         }
-        if (method === 'PATCH') {
+        if (method === 'PATCH' || method === 'PUT') {
           const webhook = await storage.getWebhook(id);
           if (!webhook) return json(res, 404, { error: `webhook ${id} not found` });
           const body = await readJsonObject(req);
@@ -830,6 +1862,20 @@ export function createAdminApi(options: AdminApiOptions): AdminApi {
           const updated = await storage.getWebhook(id);
           return { status: 200, body: { webhook: updated ? sanitizeWebhook(updated) : null } };
         });
+        if (outcome.status === 200) {
+          await authService.recordAudit({
+            action: 'webhook.rotate',
+            actor: subject.actor,
+            detail: auditDetail({
+              kind: actorKindOf(subject),
+              actorId: subject.actor,
+              targetType: 'webhook',
+              targetId: id,
+              result: 'ok',
+              ip: clientIp(req),
+            }),
+          });
+        }
         json(res, outcome.status, outcome.body);
         return;
       }
@@ -884,7 +1930,7 @@ export function createAdminApi(options: AdminApiOptions): AdminApi {
           if (until !== null) filter.until = isoDate(until, 'until');
           const runner = url.searchParams.get('runner');
           if (runner !== null) filter.runner = runner;
-          json(res, 200, { runs: await storage.listRuns(filter) });
+          json(res, 200, { runs: await storage.listRuns(filter), total: await storage.countRuns(filter) });
           return;
         }
         // --- bulk cancel/retry (R3) — MUST precede /runs/:id/(cancel|retry),
@@ -1231,6 +2277,10 @@ export function createAdminApi(options: AdminApiOptions): AdminApi {
           // task:1658 — the entry data must match the task's inputSchema (defaults applied).
           entry.data = applyInputSchema(task, entry.data, 'schedule data');
           const id = randomUUID();
+          // requirements:197 §5 — an imperative schedule on a source task is the
+          // operator's rule (owner=operator): manifest sync holds it and never
+          // overwrites/removes it.
+          const sourceId = sourceIdOfTask(task);
           const schedule = await storage.createSchedule({
             id,
             taskName,
@@ -1249,11 +2299,21 @@ export function createAdminApi(options: AdminApiOptions): AdminApi {
             lastRunId: null,
             paused: false,
             disabled: false,
+            ...(sourceId !== null ? { owner: 'operator' as const } : {}),
             fileManaged: false, // runtime-owned — sync never disables it (r7 F1 parity)
           });
           // created vs updated: the dedup upsert preserves the EXISTING id on a
           // key collision — a returned id different from the fresh UUID = update.
-          json(res, schedule.id === id ? 201 : 200, { schedule });
+          const created = schedule.id === id;
+          if (sourceId !== null) {
+            await storage.appendAudit({
+              action: 'source.task.schedule_operator',
+              actor: 'operator',
+              sourceId,
+              detail: JSON.stringify({ scheduleId: schedule.id, taskName, op: created ? 'create' : 'update' }),
+            });
+          }
+          json(res, created ? 201 : 200, { schedule });
           return;
         }
         if (path === '/schedules' && method === 'GET') {
@@ -1308,7 +2368,7 @@ export function createAdminApi(options: AdminApiOptions): AdminApi {
             });
             return;
           }
-          if (method === 'PATCH') {
+          if (method === 'PATCH' || method === 'PUT') {
             // Edit a schedule (slice 5 — the schedules form): update the rule /
             // tz / data / tenant fields / policy in place. nextRunAt recomputes
             // from now when the rule or tz changed; runtime state (lock, fail,
@@ -1381,7 +2441,21 @@ export function createAdminApi(options: AdminApiOptions): AdminApi {
             if (ruleChanged || effectiveTz !== schedule.tz) {
               patch.nextRunAt = initialNextRun(entry?.schedule ?? schedule.schedule, effectiveTz, clock());
             }
+            // requirements:197 §5 — an operator edit of a source task's schedule
+            // claims ownership: manifest sync stops writing the rule and reports
+            // a recommendation instead. Without this the next pull would revert
+            // the edit (AC9: snolla plugin schedule edited from the core).
+            const ownerSourceId = task ? sourceIdOfTask(task) : null;
+            if (ownerSourceId !== null) patch.owner = 'operator';
             await storage.updateSchedule(id, patch);
+            if (ownerSourceId !== null) {
+              await storage.appendAudit({
+                action: 'source.task.schedule_operator',
+                actor: 'operator',
+                sourceId: ownerSourceId,
+                detail: JSON.stringify({ scheduleId: id, taskName: schedule.taskName, op: 'update' }),
+              });
+            }
             json(res, 200, { schedule: await storage.getSchedule(id) });
             return;
           }
@@ -1397,6 +2471,12 @@ export function createAdminApi(options: AdminApiOptions): AdminApi {
 
         json(res, 404, { error: 'not found' });
       } catch (err) {
+        if (err instanceof ApiError) {
+          const out = errorResponse(err);
+          for (const [k, v] of Object.entries(out.headers)) res.setHeader(k, v);
+          json(res, out.status, out.body);
+          return;
+        }
         if (err instanceof HttpError) {
           json(res, err.status, { error: err.message });
           return;

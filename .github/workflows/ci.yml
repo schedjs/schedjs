@@ -15,6 +15,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -24,6 +26,10 @@ jobs:
         run: yarn install --immutable
       - name: Build packages (dist for cross-package types)
         run: yarn workspaces foreach --all -pt --exclude docs run build
+      - name: Registry bundle gate (deterministic + description + version)
+        run: node scripts/registry-bundle.mjs --check
+      - name: UI wave gate (artifact manifest + docs-sync)
+        run: node scripts/ui-gate.mjs --only=artifacts,docs-sync --base=${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'HEAD~1' }}
       - name: Typecheck
         run: yarn tsc --noEmit
       - name: Test (unit; storage adapters need live DBs — run locally/on release)
@@ -52,6 +58,10 @@ jobs:
         run: yarn install --immutable
       - name: Check docs routes (no two files on one URL)
         run: yarn workspace docs check:routes
+      - name: Registry bundle gate (deterministic + description + version)
+        run: yarn ui:bundle:check
+      - name: Build ui-headless (docs demo components import it)
+        run: yarn workspace @schedjs/ui-headless build
       - name: Build docs
         run: yarn workspace docs build
       - uses: actions/upload-pages-artifact@v3

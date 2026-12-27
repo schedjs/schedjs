@@ -2,6 +2,18 @@ import { randomUUID } from 'node:crypto';
 import { nextRun } from './cron.js';
 import { InputValidationError, validateInput } from './input-schema.js';
 import { resolveSchedulePolicy } from './policy.js';
+import { ceilingViolation, GLOBAL_POLICY_ID } from './policy-ceilings.js';
+import type { GlobalCeiling, SourceCeiling } from './policy-ceilings.js';
+import {
+  SecretError,
+  assertSecretRefsAllowed,
+  createSecretStore,
+  findSecretRefs,
+  parseSecretRef,
+  resolveConfigRefs,
+  secretNameAllowed,
+} from './secrets.js';
+import type { SecretPolicy, SecretRefKind, SecretStore } from './secrets.js';
 import { skipOverdueSlots } from './reschedule.js';
 import type { Storage } from './storage.js';
 import type { ArtifactRef, DeliveryRecord, RetryPolicy, RunRecord, ScheduleRecord, TaskRecord, WebhookRecord } from './types.js';
@@ -199,6 +211,14 @@ export interface RunnerRunHooks {
    * cancellable while queued).
    */
   signal?: AbortSignal;
+  /**
+   * Secret resolver seam (requirements:197 §7, §16.2; task:5786). Resolves a
+   * `secret:<name>` / `env:<name>` ref to its runtime value through the engine
+   * (policy + audit + secret store); runners NEVER read `process.env`
+   * themselves. Missing/denied ref → throws {@link SecretError} (message starts
+   * with `secret: `) — the runner maps it to a failed outcome.
+   */
+  resolve?(ref: string): Promise<string> | string;
 }
 
 export interface Runner {
@@ -359,6 +379,26 @@ export interface EngineConfig {
    * run before the watchdog can reap its lock). Passed run → failed.
    */
   pollTimeoutMs?: number;
+  /**
+   * Secret store (requirements:197 §7, §16.2; task:5786). An embedding host
+   * may inject a prepared store; otherwise the engine builds one over storage
+   * with the master key from `secretKey` or env `SCHED_SECRET_KEY`
+   * (`secretPreviousKey` / `SCHED_SECRET_KEY_PREVIOUS` for the rotation
+   * window). No key → store disabled, `secret:` refs fail the run explicitly.
+   */
+  secretStore?: SecretStore | null;
+  /** Master key override (wins over env `SCHED_SECRET_KEY`). */
+  secretKey?: string;
+  /** Previous master key override (wins over env `SCHED_SECRET_KEY_PREVIOUS`). */
+  secretPreviousKey?: string;
+  /** Env source for `env:` refs; default `process.env` (injected in tests). */
+  env?: Record<string, string | undefined>;
+  /**
+   * Source-ceiling lookup for a task (task:5786/5788 seam). Default: a task
+   * with `origin = 'source:<id>'` reads the `policy` row with that id
+   * (`secretsAllowlist` applies to its refs).
+   */
+  sourceCeiling?: (task: TaskRecord) => Promise<SourceCeiling | null> | SourceCeiling | null;
 }
 
 export interface Engine {
@@ -1223,6 +1263,162 @@ export function createEngine(config: EngineConfig): Engine {
     if (opts.retire) await storage.deleteSchedule(schedule.id);
   }
 
+  /**
+   * Runtime ceiling gate (requirements:197 §6, §16.4; task:5785): reads the
+   * global policy from storage on every dispatch (no restart to edit). Tasks
+   * with origin tasks.json/api are checked against the global ceiling only.
+   * Returns the failure message (`ceiling: ...`) or null.
+   */
+  async function ceilingFailure(task: TaskRecord): Promise<string | null> {
+    const row = await storage.getPolicy(GLOBAL_POLICY_ID);
+    if (!row) return null;
+    const data = row.data;
+    if (data === null || typeof data !== 'object' || Array.isArray(data)) {
+      // fail closed: a malformed ceiling document must not silently disable the gate
+      return 'ceiling: stored global policy is malformed (expected an object)';
+    }
+    const violation = ceilingViolation(task, data as GlobalCeiling);
+    return violation ? `ceiling: ${violation}` : null;
+  }
+
+  // --- secret store + resolver seam (requirements:197 §7, §16.2; task:5786) ---
+  const secretStore: SecretStore =
+    config.secretStore !== undefined
+      ? config.secretStore ?? createSecretStore(storage, { masterKey: null, previousKey: null })
+      : createSecretStore(storage, {
+          masterKey: config.secretKey ?? process.env.SCHED_SECRET_KEY,
+          previousKey: config.secretPreviousKey ?? process.env.SCHED_SECRET_KEY_PREVIOUS,
+          actor: 'engine',
+        });
+  const refEnv = config.env ?? process.env;
+
+  /** Resolve the secret policy for a task: global pattern/deny + source allowlist. */
+  async function secretPolicyFor(task: TaskRecord): Promise<SecretPolicy> {
+    const policy: SecretPolicy = {};
+    const globalRow = await storage.getPolicy(GLOBAL_POLICY_ID);
+    if (globalRow && globalRow.data !== null && typeof globalRow.data === 'object' && !Array.isArray(globalRow.data)) {
+      const secrets = (globalRow.data as GlobalCeiling).secrets;
+      if (secrets?.pattern !== undefined) policy.pattern = secrets.pattern;
+      if (secrets?.deny !== undefined) policy.deny = secrets.deny;
+    }
+    let sourceCeiling: SourceCeiling | null = null;
+    if (config.sourceCeiling) {
+      sourceCeiling = await config.sourceCeiling(task);
+    } else {
+      const origin = (task as { origin?: unknown }).origin;
+      if (typeof origin === 'string' && origin.startsWith('source:')) {
+        const row = await storage.getPolicy(origin);
+        if (row && row.data !== null && typeof row.data === 'object' && !Array.isArray(row.data)) {
+          sourceCeiling = row.data as SourceCeiling;
+        }
+      }
+    }
+    const allowlist = sourceCeiling?.secretsAllowlist;
+    if (Array.isArray(allowlist) && allowlist.length > 0) policy.allowlist = allowlist;
+    return policy;
+  }
+
+  /**
+   * Resolve the runtime config for one dispatch: every `secret:`/`env:` ref in
+   * `view.config` (any depth) is replaced in a COPY — the passed task and the
+   * run snapshot keep the refs as they are. `secret:` failures come back as
+   * `{ ok: false, error: 'secret: ...' }` (run failed, reason=secret).
+   */
+  async function prepareDispatch(
+    task: TaskRecord,
+    view: TaskRecord,
+    runId: string,
+  ): Promise<
+    | { ok: true; runtimeTask: TaskRecord; resolveHook: (ref: string) => Promise<string> }
+    | { ok: false; error: string }
+  > {
+    const policy = await secretPolicyFor(task);
+    const audited = new Set<string>();
+    const auditUse = async (ref: string): Promise<void> => {
+      if (audited.has(ref)) return;
+      audited.add(ref);
+      // names only — values NEVER reach the audit journal
+      await storage.appendAudit({
+        actor: 'engine',
+        action: 'secret.use',
+        taskName: task.name,
+        detail: JSON.stringify({ runId, name: ref }),
+      });
+    };
+    const resolveOne = async (kind: SecretRefKind, name: string, ref: string): Promise<string> => {
+      if (!secretNameAllowed(name, policy)) {
+        throw new SecretError(`name '${name}' is denied by policy`);
+      }
+      let value: string | undefined;
+      if (kind === 'env') {
+        value = refEnv[name];
+        if (value === undefined) throw new SecretError(`env '${name}' is not set`);
+      } else {
+        if (!secretStore.enabled) throw new SecretError('secret store is disabled (SCHED_SECRET_KEY is not set)');
+        const found = await secretStore.get(name);
+        if (found === null) throw new SecretError(`'${name}' not found`);
+        value = found;
+      }
+      await auditUse(ref);
+      return value;
+    };
+    try {
+      const refs = findSecretRefs(view.config);
+      assertSecretRefsAllowed(refs, policy);
+      const resolved = await resolveConfigRefs(view.config, {
+        resolve: (kind, name) => resolveOne(kind, name, `${kind}:${name}`),
+      });
+      return {
+        ok: true,
+        runtimeTask: { ...view, config: resolved as Record<string, unknown> },
+        resolveHook: async (ref: string) => {
+          const parsed = parseSecretRef(ref);
+          if (!parsed) throw new SecretError(`invalid ref '${ref}'`);
+          return resolveOne(parsed.kind, parsed.name, parsed.ref);
+        },
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return { ok: false, error: message.startsWith('secret:') ? message : `secret: ${message}` };
+    }
+  }
+
+  /** Shared run-row template for the ceiling-gate failure paths (no runner invoked). */
+  function ceilingRun(args: {
+    task: TaskRecord;
+    runId: string;
+    startedAt: Date;
+    data: unknown;
+    attempt: number;
+    trigger: RunRecord['trigger'];
+    triggeredBy: string | null;
+    scheduleId: string | null;
+    temporary: boolean;
+    retryOf: string | null;
+  }): RunRecord {
+    return {
+      id: args.runId,
+      taskName: args.task.name,
+      runner: args.task.runner,
+      startedAt: args.startedAt,
+      finishedAt: null,
+      status: 'running',
+      data: args.data,
+      result: null,
+      error: null,
+      progress: null,
+      log: null,
+      artifacts: null,
+      workerRef: null,
+      attempt: args.attempt,
+      trigger: args.trigger,
+      triggeredBy: args.triggeredBy,
+      scheduleId: args.scheduleId,
+      temporary: args.temporary,
+      retryOf: args.retryOf,
+    };
+  }
+
   async function runSchedule(schedule: ScheduleRecord, task: TaskRecord, now: Date): Promise<void> {
     // Queue freeze (R2): while paused the engine claims nothing new — checked
     // here as well as in tick(), so a direct dispatch stays frozen too.
@@ -1232,6 +1428,9 @@ export function createEngine(config: EngineConfig): Engine {
     // the family stop (repair window) — checked here at dispatch (and the
     // atomic claim stays race-free against it).
     if (task.paused || schedule.paused) return;
+    // Orphaned source task (requirements:197 §16.1, §17; task:5789): the engine
+    // never starts a new run — a running one finishes on its own.
+    if (task.meta?.orphaned === true) return;
 
     // Overlap policy (task:4726): a slot can come due while a run of this task
     // is still alive — the schedule lock cannot stop that, because manual runs
@@ -1347,6 +1546,48 @@ export function createEngine(config: EngineConfig): Engine {
     try {
       fire({ type: 'claim', taskName: task.name, runId, attempt: schedule.retryCount + 1 });
       const startedAt = now;
+      const ceilingErr = await ceilingFailure(task);
+      if (ceilingErr) {
+        // ceiling failure = the run is recorded as failed, no retry planned and
+        // the runner is never invoked (requirements:197 §16.4).
+        await storage.createRun(
+          ceilingRun({
+            task,
+            runId,
+            startedAt,
+            data: schedule.data ?? task.config.data ?? task.config.body ?? null,
+            attempt: schedule.retryCount + 1,
+            trigger: 'schedule',
+            triggeredBy: null,
+            scheduleId: schedule.id,
+            temporary: false,
+            retryOf: schedule.retryCount > 0 ? schedule.lastRunId : null,
+          }),
+        );
+        await completeScheduleRun(schedule, task, runId, { status: 'failed', error: ceilingErr }, clock(), { retry: false });
+        return;
+      }
+      const view = dispatchView(task, schedule.data);
+      const prep = await prepareDispatch(task, view, runId);
+      if (!prep.ok) {
+        // unresolved/denied secret = run failed(reason=secret), no retry, no runner call
+        await storage.createRun(
+          ceilingRun({
+            task,
+            runId,
+            startedAt,
+            data: schedule.data ?? task.config.data ?? task.config.body ?? null,
+            attempt: schedule.retryCount + 1,
+            trigger: 'schedule',
+            triggeredBy: null,
+            scheduleId: schedule.id,
+            temporary: false,
+            retryOf: schedule.retryCount > 0 ? schedule.lastRunId : null,
+          }),
+        );
+        await completeScheduleRun(schedule, task, runId, { status: 'failed', error: prep.error }, clock(), { retry: false });
+        return;
+      }
       await storage.createRun({
         id: runId,
         taskName: task.name,
@@ -1377,10 +1618,12 @@ export function createEngine(config: EngineConfig): Engine {
       fire({ type: 'dispatch', taskName: task.name, runId, runner: task.runner, attempt: schedule.retryCount + 1 });
       try {
         // dispatch view: the runner sees the schedule's data as the payload
-        // (config.data/body overridden when the schedule carries data).
-        outcome = await runner.run(dispatchView(task, schedule.data), runId, startedAt, {
+        // (config.data/body overridden when the schedule carries data); refs
+        // are resolved in the runtime copy only (task:5786).
+        outcome = await runner.run(prep.runtimeTask, runId, startedAt, {
           onProgress: (p) => reportProgress(runId, p),
           signal: controller.signal,
+          resolve: prep.resolveHook,
         });
       } catch (err) {
         // A throwing runner is a failed run, never a crashed engine; an
@@ -1390,7 +1633,7 @@ export function createEngine(config: EngineConfig): Engine {
       outcome = applyRunDeadline(outcome, deadline);
 
       if (outcome.status === 'accepted') {
-        await startAsyncRun(runId, task, schedule, outcome);
+        await startAsyncRun(runId, prep.runtimeTask, schedule, outcome);
         return; // schedule stays claimed; poll loop completes it
       }
 
@@ -1464,6 +1707,7 @@ export function createEngine(config: EngineConfig): Engine {
               return;
             }
             if (!task) return; // schedule survived but its task is gone — nothing to dispatch
+            if (task.meta?.orphaned === true) return; // orphaned: queued slot does not start
             await runSchedule(schedule, task, now);
           }),
         );
@@ -1749,6 +1993,8 @@ export function createEngine(config: EngineConfig): Engine {
       const at = now ?? clock();
       const task = await storage.getTask(name);
       if (!task) return null;
+      // Orphaned source task: manual trigger does not start either (task:5789).
+      if (task.meta?.orphaned === true) return null;
 
       const runId = randomUUID();
       let merged = mergeRunData(task.config.data ?? task.config.body ?? null, opts?.data);
@@ -1760,6 +2006,59 @@ export function createEngine(config: EngineConfig): Engine {
         const res = validateInput(task.inputSchema as Record<string, unknown>, merged);
         if (!res.ok) throw new InputValidationError(res.issues);
         merged = res.data;
+      }
+      const ceilingErr = await ceilingFailure(task);
+      if (ceilingErr) {
+        await storage.createRun(
+          ceilingRun({
+            task,
+            runId,
+            startedAt: at,
+            data: merged,
+            attempt: task.retryCount + 1,
+            trigger: 'manual',
+            triggeredBy: opts?.triggeredBy ?? null,
+            scheduleId: null,
+            temporary: opts?.temporary ?? false,
+            retryOf: null,
+          }),
+        );
+        const finishedAt = clock();
+        await recordFinish(name, runId, { status: 'failed', error: ceilingErr }, task.retryCount + 1, true);
+        await storage.completeTask(task.name, {
+          nextRunAt: task.nextRunAt,
+          lastRunAt: finishedAt,
+          failed: true,
+          lastRunId: runId,
+        });
+        return storage.getRun(runId);
+      }
+      const manualView = dispatchView(task, opts?.data !== undefined ? merged : undefined);
+      const manualPrep = await prepareDispatch(task, manualView, runId);
+      if (!manualPrep.ok) {
+        await storage.createRun(
+          ceilingRun({
+            task,
+            runId,
+            startedAt: at,
+            data: merged,
+            attempt: task.retryCount + 1,
+            trigger: 'manual',
+            triggeredBy: opts?.triggeredBy ?? null,
+            scheduleId: null,
+            temporary: opts?.temporary ?? false,
+            retryOf: null,
+          }),
+        );
+        const finishedAt = clock();
+        await recordFinish(name, runId, { status: 'failed', error: manualPrep.error }, task.retryCount + 1, true);
+        await storage.completeTask(task.name, {
+          nextRunAt: task.nextRunAt,
+          lastRunAt: finishedAt,
+          failed: true,
+          lastRunId: runId,
+        });
+        return storage.getRun(runId);
       }
       await storage.createRun({
         id: runId,
@@ -1796,15 +2095,11 @@ export function createEngine(config: EngineConfig): Engine {
           // fell back to task defaults dispatches the raw task (body untouched),
           // mirroring the schedule path. The worker receives the MERGED data
           // (base + override), so the run record and the worker always agree.
-          outcome = await runner.run(
-            dispatchView(task, opts?.data !== undefined ? merged : undefined),
-            runId,
-            at,
-            {
-              onProgress: (p) => reportProgress(runId, p),
-              signal: controller.signal,
-            },
-          );
+          outcome = await runner.run(manualPrep.runtimeTask, runId, at, {
+            onProgress: (p) => reportProgress(runId, p),
+            signal: controller.signal,
+            resolve: manualPrep.resolveHook,
+          });
         } catch (err) {
           outcome = outcomeFromThrow(err);
         }
@@ -1814,7 +2109,7 @@ export function createEngine(config: EngineConfig): Engine {
         outcome = applyRunDeadline(outcome, deadline);
 
         if (outcome.status === 'accepted') {
-          await startAsyncRun(runId, task, null, outcome);
+          await startAsyncRun(runId, manualPrep.runtimeTask, null, outcome);
           // trigger: schedule untouched, no claim to release — poll only finishes the run
           return storage.getRun(runId);
         }
@@ -1847,6 +2142,59 @@ export function createEngine(config: EngineConfig): Engine {
       if (!task) return null; // run survived but its task is gone — nothing to execute
 
       const newRunId = randomUUID();
+      const ceilingErr = await ceilingFailure(task);
+      if (ceilingErr) {
+        await storage.createRun(
+          ceilingRun({
+            task,
+            runId: newRunId,
+            startedAt: at,
+            data: original.data,
+            attempt: task.retryCount + 1,
+            trigger: 'manual',
+            triggeredBy: opts?.triggeredBy ?? null,
+            scheduleId: null,
+            temporary: original.temporary,
+            retryOf: original.id,
+          }),
+        );
+        const finishedAt = clock();
+        await recordFinish(original.taskName, newRunId, { status: 'failed', error: ceilingErr }, task.retryCount + 1, true);
+        await storage.completeTask(task.name, {
+          nextRunAt: task.nextRunAt,
+          lastRunAt: finishedAt,
+          failed: true,
+          lastRunId: newRunId,
+        });
+        return storage.getRun(newRunId);
+      }
+      const retryView = dispatchView(task, original.data);
+      const retryPrep = await prepareDispatch(task, retryView, newRunId);
+      if (!retryPrep.ok) {
+        await storage.createRun(
+          ceilingRun({
+            task,
+            runId: newRunId,
+            startedAt: at,
+            data: original.data,
+            attempt: task.retryCount + 1,
+            trigger: 'manual',
+            triggeredBy: opts?.triggeredBy ?? null,
+            scheduleId: null,
+            temporary: original.temporary,
+            retryOf: original.id,
+          }),
+        );
+        const finishedAt = clock();
+        await recordFinish(original.taskName, newRunId, { status: 'failed', error: retryPrep.error }, task.retryCount + 1, true);
+        await storage.completeTask(task.name, {
+          nextRunAt: task.nextRunAt,
+          lastRunAt: finishedAt,
+          failed: true,
+          lastRunId: newRunId,
+        });
+        return storage.getRun(newRunId);
+      }
       await storage.createRun({
         id: newRunId,
         taskName: original.taskName,
@@ -1880,9 +2228,10 @@ export function createEngine(config: EngineConfig): Engine {
         try {
           // dispatch view: a retry carries the original run's data (decision 6), not
           // the task defaults — same view the original was dispatched with.
-          outcome = await runner.run(dispatchView(task, original.data), newRunId, at, {
+          outcome = await runner.run(retryPrep.runtimeTask, newRunId, at, {
             onProgress: (p) => reportProgress(newRunId, p),
             signal: controller.signal,
+            resolve: retryPrep.resolveHook,
           });
         } catch (err) {
           outcome = outcomeFromThrow(err);
@@ -1892,7 +2241,7 @@ export function createEngine(config: EngineConfig): Engine {
         outcome = applyRunDeadline(outcome, deadline);
 
         if (outcome.status === 'accepted') {
-          await startAsyncRun(newRunId, task, null, outcome);
+          await startAsyncRun(newRunId, retryPrep.runtimeTask, null, outcome);
           return storage.getRun(newRunId);
         }
 

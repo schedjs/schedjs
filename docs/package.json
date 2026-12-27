@@ -11,6 +11,12 @@
     "serve-dist": "node serve-dist.mjs"
   },
   "dependencies": {
+    "@lucide/vue": "^1.94.0",
+    "@schedjs/ui-headless": "workspace:*",
+    "@tanstack/vue-table": "9.0.0",
+    "@tanstack/vue-virtual": "3.14.3",
+    "@ui-sdk/core": "0.1.0-beta.25",
+    "@ui-sdk/vue": "0.1.0-beta.25",
     "docus": "^5.12.3",
     "nuxt": "^4.5.2"
   }

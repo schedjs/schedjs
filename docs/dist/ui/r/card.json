@@ -1,0 +1,26 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "card",
+  "type": "registry:component",
+  "title": "Card",
+  "description": "Card surface with header, title, description, action, content and footer parts.",
+  "dependencies": [
+    "lucide-react@1.94.0",
+    "@schedjs/ui-headless@1.0.0"
+  ],
+  "peerDependencies": [
+    "@ui-sdk/core@0.1.0-beta.25",
+    "@ui-sdk/react@0.1.0-beta.25"
+  ],
+  "registryDependencies": [],
+  "files": [
+    {
+      "path": "react/card.tsx",
+      "target": "components/ui/card.tsx",
+      "type": "registry:component",
+      "content": "/**\n * Provenance: origin=own-work, license=MIT\n * Adapted from keyframery.com (MIT): registry/components/keyframery/card.tsx\n */\n\"use client\";\nimport type { ComponentProps, ReactNode } from \"react\";\nimport { definePrimitive } from \"@ui-sdk/core\";\nimport { createParts } from \"@ui-sdk/react/primitive\";\n\nfunction cx(...parts: Array<string | false | null | undefined>): string {\n  return parts.filter(Boolean).join(\" \");\n}\n\ntype CardOptions = { interactive?: boolean; spotlight?: boolean };\n\nconst cardPrimitive = definePrimitive({\n  name: \"card\",\n  options: { interactive: \"boolean\", spotlight: \"boolean\" },\n  state: (o: CardOptions) => ({\n    interactive: o.interactive ?? false,\n    spotlight: o.spotlight ?? false,\n    hovered: false,\n    pressed: false,\n  }),\n  sync: (o: CardOptions) => ({ interactive: o.interactive ?? false, spotlight: o.spotlight ?? false }),\n  api: () => ({}),\n  slots: (slot) => ({\n    root: slot({\n      state: (state) => ({ interactive: state.interactive, spotlight: state.spotlight }),\n      attrs: (state) => ({\n        \"data-interactive\": state.interactive ? \"\" : undefined,\n        \"data-spotlight\": state.spotlight ? \"\" : undefined,\n      }),\n    }),\n    header: slot({}),\n    title: slot({}),\n    description: slot({}),\n    action: slot({}),\n    content: slot({}),\n    footer: slot({}),\n  }),\n  agent: { actions: [] },\n});\n\nconst parts = createParts(cardPrimitive, {\n  root: \"div\",\n  header: \"div\",\n  title: \"div\",\n  description: \"div\",\n  action: \"div\",\n  content: \"div\",\n  footer: \"div\",\n});\n\nconst SHEET =\n  \"sched-card relative flex flex-col gap-5 rounded-[16px] bg-card py-5 text-card-foreground \" +\n  \"shadow-[0_0_0_1px_rgb(0_0_0/0.07),0_1px_2px_rgb(0_0_0/0.04),0_4px_12px_-6px_rgb(0_0_0/0.08)] \" +\n  \"dark:shadow-[0_0_0_1px_rgb(255_255_255/0.08),0_1px_2px_rgb(0_0_0/0.4),0_6px_16px_-6px_rgb(0_0_0/0.6)] \" +\n  \"data-interactive:cursor-pointer data-interactive:transition-shadow data-interactive:hover:shadow-[0_0_0_1px_rgb(0_0_0/0.09),0_2px_4px_rgb(0_0_0/0.05),0_16px_32px_-12px_rgb(0_0_0/0.24)]\";\n\nexport interface CardProps {\n  interactive?: boolean;\n  spotlight?: boolean;\n  className?: string;\n  children?: ReactNode;\n  [key: string]: unknown;\n}\n\nexport function Card({ className, ...props }: CardProps) {\n  return <parts.Root {...(props as any)} className={cx(SHEET, className)} />;\n}\n\nexport function CardHeader({ className, ...props }: ComponentProps<typeof parts.Header>) {\n  return (\n    <parts.Header\n      {...props}\n      className={cx(\"grid auto-rows-min grid-rows-[auto_auto] items-start gap-1 px-5\", className as string)}\n    />\n  );\n}\n\nexport function CardTitle({ className, ...props }: ComponentProps<typeof parts.Title>) {\n  return <parts.Title {...props} className={cx(\"text-[15px] leading-5 font-semibold tracking-tight\", className as string)} />;\n}\n\nexport function CardDescription({ className, ...props }: ComponentProps<typeof parts.Description>) {\n  return <parts.Description {...props} className={cx(\"text-[13px] leading-5 text-muted-foreground\", className as string)} />;\n}\n\nexport function CardAction({ className, ...props }: ComponentProps<typeof parts.Action>) {\n  return <parts.Action {...props} className={cx(\"col-start-2 row-span-2 row-start-1 self-start justify-self-end\", className as string)} />;\n}\n\nexport function CardContent({ className, ...props }: ComponentProps<typeof parts.Content>) {\n  return <parts.Content {...props} className={cx(\"px-5 text-[13px]\", className as string)} />;\n}\n\nexport function CardFooter({ className, ...props }: ComponentProps<typeof parts.Footer>) {\n  return <parts.Footer {...props} className={cx(\"flex items-center gap-2 px-5\", className as string)} />;\n}\n\nexport default Card;\n"
+    }
+  ],
+  "docs": "https://schedjs.github.io/schedjs/docs/ui/card",
+  "version": "1.0.0"
+}

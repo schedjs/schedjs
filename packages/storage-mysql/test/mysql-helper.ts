@@ -2,7 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import mysql from 'mysql2/promise';
 import { createMysqlStorage } from '../src/index.js';
 import type { Storage } from '@schedjs/core';
-import { storageContractTests } from '@schedjs/core/storage-contract';
+import { makeTask, storageContractTests } from '@schedjs/core/storage-contract';
 
 /**
  * Runs the shared storage contract suite against one MySQL-family database
@@ -30,15 +30,24 @@ export function runMysqlContractSuite(name: string, url: string): void {
       await bare.end();
       pool = mysql.createPool(url);
       storage = await createMysqlStorage(pool); // first open: full migration
-    }, 120_000);
+    }, 300_000);
 
     beforeEach(async () => {
       await pool.query('DELETE FROM deliveries');
       await pool.query('DELETE FROM webhooks');
       await pool.query('DELETE FROM trigger_tokens');
+      await pool.query('DELETE FROM sessions');
+      await pool.query('DELETE FROM api_keys');
+      await pool.query('DELETE FROM users');
       await pool.query('DELETE FROM task_runs');
       await pool.query('DELETE FROM scheduled_tasks');
       await pool.query('DELETE FROM schedules');
+      await pool.query('DELETE FROM source_task_drift');
+      await pool.query('DELETE FROM source_audit');
+      await pool.query('DELETE FROM policy');
+      await pool.query('DELETE FROM secrets');
+      await pool.query('DELETE FROM source_tokens');
+      await pool.query('DELETE FROM sources');
       storage = await createMysqlStorage(pool); // no-op migrate, fresh storage
     }, 15_000);
 
@@ -49,9 +58,15 @@ export function runMysqlContractSuite(name: string, url: string): void {
         await pool.query('DROP TABLE IF EXISTS deliveries');
         await pool.query('DROP TABLE IF EXISTS webhooks');
         await pool.query('DROP TABLE IF EXISTS trigger_tokens');
+        await pool.query('DROP TABLE IF EXISTS sessions');
+        await pool.query('DROP TABLE IF EXISTS api_keys');
+        await pool.query('DROP TABLE IF EXISTS users');
         await pool.query('DROP TABLE IF EXISTS task_runs');
         await pool.query('DROP TABLE IF EXISTS scheduled_tasks');
         await pool.query('DROP TABLE IF EXISTS schedules');
+        for (const t of ['sources', 'source_tokens', 'secrets', 'policy', 'source_audit', 'source_task_drift']) {
+          await pool.query(`DROP TABLE IF EXISTS \`${t}\``);
+        }
         await pool.query('DROP TABLE IF EXISTS sched_schema_version');
         await createMysqlStorage(pool);
 
@@ -60,12 +75,21 @@ export function runMysqlContractSuite(name: string, url: string): void {
         );
         const names = (tables as Array<{ name: string }>).map((t) => t.name).sort();
         expect(names).toEqual([
+          'api_keys',
           'deliveries',
+          'policy',
           'sched_schema_version',
           'scheduled_tasks',
           'schedules',
+          'secrets',
+          'sessions',
+          'source_audit',
+          'source_task_drift',
+          'source_tokens',
+          'sources',
           'task_runs',
           'trigger_tokens',
+          'users',
           'webhooks',
         ]);
 
@@ -83,7 +107,7 @@ export function runMysqlContractSuite(name: string, url: string): void {
         // exactly one version row — never one INSERT per migration (peer-review fix)
         const [v] = await pool.query(`SELECT COUNT(*) AS c FROM sched_schema_version`);
         expect(Number((v as Array<{ c: string | number }>)[0]!.c)).toBe(1);
-      }, 120_000);
+      }, 300_000);
 
       it('re-open is idempotent and keeps the schema version', async () => {
         const [beforeRows] = await pool.query('SELECT version FROM sched_schema_version');
@@ -157,6 +181,237 @@ export function runMysqlContractSuite(name: string, url: string): void {
         expect(scheds[0]!.priority).toBe(5);
         expect(scheds[0]!.retry_json).toBe(JSON.stringify({ maxAttempts: 2, backoffMs: 1000 }));
         expect(scheds[0]!.file_managed).toBe(1);
+      });
+
+      it('v16 migrates legacy trigger_tokens into api_keys: idempotent, race-safe, dual-write retry', { timeout: 180_000 }, async () => {
+        await pool.query('DELETE FROM api_keys');
+        await pool.query('DELETE FROM trigger_tokens');
+        await pool.query(
+          `INSERT INTO trigger_tokens (id, task_name, label, token_hash, created_at, expires_at, revoked_at, last_used_at, scope)
+           VALUES ('tok-1', 'task-a', 'ci', ?, 1000, 2000, NULL, NULL, 'default'),
+                  ('tok-2', 'task-b', 'ops', ?, 1001, NULL, 1002, 1003, 'default')`,
+          ['a'.repeat(64), 'b'.repeat(64)],
+        );
+        await pool.query('UPDATE sched_schema_version SET version = 15');
+
+        // two concurrent starts race the v16 schema step — the migration-table
+        // row lock serializes them: the loser sees version 16 and skips.
+        const [s1, s2] = await Promise.all([createMysqlStorage(pool), createMysqlStorage(pool)]);
+
+        const [rawKeys] = await pool.query(
+          `SELECT id, scope, label, key_hash, prefix, key_scope, task_name, subject_user_id, created_by,
+                  created_at, expires_at, revoked_at, last_used_at
+           FROM api_keys ORDER BY id`,
+        );
+        const keys = (rawKeys as Array<Record<string, unknown>>).map((r) => ({
+          ...r,
+          created_at: Number(r.created_at),
+          expires_at: r.expires_at === null ? null : Number(r.expires_at),
+          revoked_at: r.revoked_at === null ? null : Number(r.revoked_at),
+          last_used_at: r.last_used_at === null ? null : Number(r.last_used_at),
+        }));
+        expect(keys).toEqual([
+          {
+            id: 'tok-1',
+            scope: 'default',
+            label: 'ci',
+            key_hash: 'a'.repeat(64),
+            prefix: null,
+            key_scope: 'trigger',
+            task_name: 'task-a',
+            subject_user_id: null,
+            created_by: null,
+            created_at: 1000,
+            expires_at: 2000,
+            revoked_at: null,
+            last_used_at: null,
+          },
+          {
+            id: 'tok-2',
+            scope: 'default',
+            label: 'ops',
+            key_hash: 'b'.repeat(64),
+            prefix: null,
+            key_scope: 'trigger',
+            task_name: 'task-b',
+            subject_user_id: null,
+            created_by: null,
+            created_at: 1001,
+            expires_at: null,
+            revoked_at: 1002,
+            last_used_at: 1003,
+          },
+        ]);
+        const [vRows] = await pool.query('SELECT version FROM sched_schema_version LIMIT 1');
+        expect(Number((vRows as Array<{ version: number }>)[0]!.version)).toBe(16);
+        // legacy table is kept (drop is a next-major decision)
+        const [tokCount] = await pool.query('SELECT COUNT(*) AS c FROM trigger_tokens');
+        expect(Number((tokCount as Array<{ c: number | string }>)[0]!.c)).toBe(2);
+        // old plaintext hashes keep authenticating
+        expect((await s1.getTriggerTokenByHash('a'.repeat(64)))?.id).toBe('tok-1');
+        expect((await s2.getApiKeyByHash('b'.repeat(64)))?.key.revokedAt).toEqual(new Date(1002));
+
+        // re-open: 0 changes, no duplicates
+        await createMysqlStorage(pool);
+        const [keyCount] = await pool.query('SELECT COUNT(*) AS c FROM api_keys');
+        expect(Number((keyCount as Array<{ c: number | string }>)[0]!.c)).toBe(2);
+      });
+
+      it('v16 leaves a pre-existing api_keys row with the same keyHash untouched', { timeout: 180_000 }, async () => {
+        await pool.query('DELETE FROM api_keys');
+        await pool.query('DELETE FROM trigger_tokens');
+        await pool.query(
+          `INSERT INTO trigger_tokens (id, task_name, label, token_hash, created_at, expires_at, revoked_at, last_used_at, scope)
+           VALUES ('tok-1', 'task-a', 'legacy', ?, 1000, NULL, NULL, NULL, 'default')`,
+          ['c'.repeat(64)],
+        );
+        await pool.query(
+          `INSERT INTO api_keys (id, scope, label, key_hash, prefix, key_scope, task_name, created_at)
+           VALUES ('tok-1', 'default', 'operator-renamed', ?, NULL, 'trigger', 'task-a', 1000)`,
+          ['c'.repeat(64)],
+        );
+        await pool.query('UPDATE sched_schema_version SET version = 15');
+        await createMysqlStorage(pool);
+        const [res] = await pool.query('SELECT id, label FROM api_keys');
+        expect(res).toEqual([{ id: 'tok-1', label: 'operator-renamed' }]);
+      });
+
+      it('dual-write: trigger_tokens step never overwrites token_hash; retry after a partial write converges', { timeout: 180_000 }, async () => {
+        await pool.query('DELETE FROM api_keys');
+        await pool.query('DELETE FROM trigger_tokens');
+        const storage2 = await createMysqlStorage(pool);
+        const tok = {
+          id: 'tok-9',
+          taskName: 'task-a',
+          label: 'ci',
+          tokenHash: 'n'.repeat(64),
+          createdAt: new Date(1000),
+          expiresAt: null,
+          revokedAt: null,
+          lastUsedAt: null,
+        };
+        // partial failure: api_keys is the first (source-of-truth) write and has
+        // landed, the trigger_tokens step never ran.
+        await storage2.createApiKey({
+          id: 'tok-9',
+          label: 'ci',
+          keyHash: 'n'.repeat(64),
+          prefix: null,
+          scope: 'trigger',
+          taskName: 'task-a',
+          subjectUserId: null,
+          createdBy: null,
+          createdAt: new Date(1000),
+          expiresAt: null,
+          revokedAt: null,
+          lastUsedAt: null,
+        });
+        await expect(storage2.createTriggerToken(tok)).resolves.toBeUndefined();
+        const [cnt] = await pool.query('SELECT COUNT(*) AS c FROM trigger_tokens');
+        expect(Number((cnt as Array<{ c: number | string }>)[0]!.c)).toBe(1);
+        // a stale stored hash must never be overwritten by the dual-write update
+        await pool.query(`UPDATE trigger_tokens SET token_hash = ?, label = 'stale' WHERE id = 'tok-9'`, [
+          'z'.repeat(64),
+        ]);
+        await storage2.createTriggerToken({ ...tok, label: 'ci-v2' });
+        const [rows] = await pool.query(`SELECT token_hash, label FROM trigger_tokens WHERE id = 'tok-9'`);
+        const row = (rows as Array<{ token_hash: string; label: string }>)[0]!;
+        expect(row.token_hash).toBe('z'.repeat(64));
+        expect(row.label).toBe('ci-v2');
+      });
+    });
+
+    describe('scope seam (requirements:197 §16.3, task:5784)', () => {
+      const SCOPED_EXISTING = ['scheduled_tasks', 'schedules', 'task_runs', 'webhooks', 'deliveries', 'trigger_tokens'];
+      const SCOPED_NEW = ['sources', 'source_tokens', 'secrets', 'policy', 'source_audit', 'source_task_drift', 'users', 'api_keys', 'sessions'];
+
+      it('v11 -> v12: old rows survive with scope=default, new tables and columns exist', { timeout: 180_000 }, async () => {
+        // scheduled_tasks keeps its scope column on purpose — the migration must
+        // resume cleanly from a PARTIAL run (guard: column exists, version still 11).
+        for (const t of SCOPED_NEW) await pool.query(`DROP TABLE IF EXISTS \`${t}\``);
+        for (const t of SCOPED_EXISTING.filter((x) => x !== 'scheduled_tasks')) {
+          await pool.query(`ALTER TABLE \`${t}\` DROP COLUMN scope`);
+        }
+        await pool.query('UPDATE sched_schema_version SET version = 11');
+        await pool.query('DELETE FROM deliveries');
+        await pool.query('DELETE FROM webhooks');
+        await pool.query('DELETE FROM trigger_tokens');
+        await pool.query('DELETE FROM task_runs');
+        await pool.query('DELETE FROM scheduled_tasks');
+        await pool.query('DELETE FROM schedules');
+        await pool.query(
+          `INSERT INTO scheduled_tasks (name, runner, schedule_json, tz, config_json, created_at, updated_at)
+           VALUES ('old-task', 'http', '{"kind":"cron","cron":"* * * * *"}', 'UTC', '{}', 1, 1)`,
+        );
+        await pool.query(
+          `INSERT INTO schedules (id, task_name, schedule_json, tz, created_at, updated_at)
+           VALUES ('old-sched', 'old-task', '{"kind":"cron","cron":"* * * * *"}', 'UTC', 1, 1)`,
+        );
+
+        await createMysqlStorage(pool);
+
+        const [taskRows] = await pool.query(`SELECT name, scope FROM scheduled_tasks WHERE name = 'old-task'`);
+        expect(taskRows).toEqual([{ name: 'old-task', scope: 'default' }]);
+        const [schedRows] = await pool.query(`SELECT id, scope FROM schedules WHERE id = 'old-sched'`);
+        expect(schedRows).toEqual([{ id: 'old-sched', scope: 'default' }]);
+
+        const [tables] = await pool.query(
+          `SELECT TABLE_NAME AS name FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = DATABASE()`,
+        );
+        expect((tables as Array<{ name: string }>).map((t) => t.name)).toEqual(
+          expect.arrayContaining([...SCOPED_EXISTING, ...SCOPED_NEW]),
+        );
+
+        for (const t of [...SCOPED_EXISTING, ...SCOPED_NEW]) {
+          const [cols] = await pool.query(
+            `SELECT COLUMN_DEFAULT AS dflt, IS_NULLABLE AS nullable FROM INFORMATION_SCHEMA.COLUMNS
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = 'scope'`,
+            [t],
+          );
+          const col = (cols as Array<{ dflt: string | null; nullable: string }>)[0];
+          // MySQL reports 'default', MariaDB reports "'default'" — normalize both.
+          expect(String(col?.dflt ?? '').replace(/^'(.*)'$/, '$1'), `${t}.scope default`).toBe('default');
+          expect(col?.nullable, `${t}.scope NOT NULL`).toBe('NO');
+        }
+
+        await pool.query(`INSERT INTO sources (id, type, data, created_at, updated_at) VALUES ('src-b', 'http', '{}', 1, 1)`);
+        await pool.query(`INSERT INTO sources (id, scope, type, data, created_at, updated_at) VALUES ('src-a', 'tenant-x', 'http', '{}', 1, 1)`);
+        const [src] = await pool.query(`SELECT id, scope FROM sources ORDER BY id`);
+        expect(src).toEqual([
+          { id: 'src-a', scope: 'tenant-x' },
+          { id: 'src-b', scope: 'default' },
+        ]);
+      });
+
+      it('scope is not part of any PK or unique key', async () => {
+        // first prove the columns exist — an empty key list must not pass vacuously
+        const [cols] = await pool.query(
+          `SELECT TABLE_NAME AS tbl FROM INFORMATION_SCHEMA.COLUMNS
+           WHERE TABLE_SCHEMA = DATABASE() AND COLUMN_NAME = 'scope'`,
+        );
+        expect((cols as Array<{ tbl: string }>).map((r) => r.tbl).sort()).toEqual([...SCOPED_EXISTING, ...SCOPED_NEW].sort());
+        const [rows] = await pool.query(
+          `SELECT TABLE_NAME AS tbl, CONSTRAINT_NAME AS name FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE
+           WHERE TABLE_SCHEMA = DATABASE() AND COLUMN_NAME = 'scope'`,
+        );
+        expect(rows).toEqual([]);
+      });
+
+      it('writes go through the injected scope resolver', async () => {
+        const scoped = await createMysqlStorage(pool, { scopeResolver: { resolve: () => 'tenant-7' } });
+        await scoped.upsertTask(makeTask({ name: 'resolver-task' }));
+        const [res] = await pool.query(`SELECT scope FROM scheduled_tasks WHERE name = 'resolver-task'`);
+        expect(res).toEqual([{ scope: 'tenant-7' }]);
+        // policy row: insert stamps the resolver scope, a re-put never moves it
+        await scoped.putPolicy({ id: 'global', data: { runners: { process: ['node'] } } });
+        const [p1] = await pool.query(`SELECT scope FROM policy WHERE id = 'global'`);
+        expect(p1).toEqual([{ scope: 'tenant-7' }]);
+        await storage.putPolicy({ id: 'global', data: { runners: { process: ['deno'] } } });
+        const [p2] = await pool.query(`SELECT scope FROM policy WHERE id = 'global'`);
+        expect(p2).toEqual([{ scope: 'tenant-7' }]);
+        // scope-less read keeps working
+        expect((await scoped.getTask('resolver-task'))?.name).toBe('resolver-task');
+        await pool.query(`DELETE FROM scheduled_tasks WHERE name = 'resolver-task'`);
       });
     });
 

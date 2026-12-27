@@ -1,0 +1,590 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry.json",
+  "name": "sched",
+  "homepage": "https://schedjs.github.io/schedjs/ui",
+  "version": "1.0.0",
+  "items": [
+    {
+      "name": "alert",
+      "type": "registry:component",
+      "title": "Alert",
+      "description": "Destructive alert surface — one error look for app and item errors (role=alert, warning icon, red-tinted box).",
+      "version": "1.0.0",
+      "dependencies": [
+        "lucide-react@1.94.0",
+        "@schedjs/ui-headless@1.0.0"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/react@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "react/alert.tsx",
+          "target": "components/ui/alert.tsx",
+          "type": "registry:component"
+        }
+      ],
+      "docs": "https://schedjs.github.io/schedjs/docs/ui/alert"
+    },
+    {
+      "name": "badge",
+      "type": "registry:component",
+      "title": "Badge",
+      "description": "Status badge with status dot, count and semantic tone variants (secondary = neutral/paused, success, warning, destructive, info; outline/default kept for compat).",
+      "version": "1.0.0",
+      "dependencies": [
+        "lucide-react@1.94.0",
+        "@schedjs/ui-headless@1.0.0"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/react@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "react/badge.tsx",
+          "target": "components/ui/badge.tsx",
+          "type": "registry:component"
+        }
+      ],
+      "docs": "https://schedjs.github.io/schedjs/docs/ui/badge"
+    },
+    {
+      "name": "button",
+      "type": "registry:component",
+      "title": "Button",
+      "description": "Button with variants, sizes and pending state, on @ui-sdk/core button.",
+      "version": "1.0.0",
+      "dependencies": [
+        "lucide-react@1.94.0",
+        "@schedjs/ui-headless@1.0.0"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/react@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "react/button.tsx",
+          "target": "components/ui/button.tsx",
+          "type": "registry:component"
+        }
+      ],
+      "docs": "https://schedjs.github.io/schedjs/docs/ui/button"
+    },
+    {
+      "name": "card",
+      "type": "registry:component",
+      "title": "Card",
+      "description": "Card surface with header, title, description, action, content and footer parts.",
+      "version": "1.0.0",
+      "dependencies": [
+        "lucide-react@1.94.0",
+        "@schedjs/ui-headless@1.0.0"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/react@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "react/card.tsx",
+          "target": "components/ui/card.tsx",
+          "type": "registry:component"
+        }
+      ],
+      "docs": "https://schedjs.github.io/schedjs/docs/ui/card"
+    },
+    {
+      "name": "create-dialog",
+      "type": "registry:component",
+      "title": "Create dialog",
+      "description": "Modal create dialog over the list: title and description top-left, corner close button, one column of fields and right-aligned dialog actions.",
+      "version": "1.0.0",
+      "dependencies": [
+        "lucide-react@1.94.0",
+        "@schedjs/ui-headless@1.0.0"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/react@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "react/create-dialog.tsx",
+          "target": "components/ui/create-dialog.tsx",
+          "type": "registry:component"
+        }
+      ],
+      "docs": "https://schedjs.github.io/schedjs/docs/ui/create-dialog"
+    },
+    {
+      "name": "cron-field",
+      "type": "registry:component",
+      "title": "Cron field",
+      "description": "Cron expression field with validation, human-readable description and upcoming runs.",
+      "version": "1.0.0",
+      "dependencies": [
+        "lucide-react@1.94.0",
+        "@schedjs/ui-headless@1.0.0",
+        "cron-parser@5.10.0"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/react@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "react/cron-field.tsx",
+          "target": "components/ui/cron-field.tsx",
+          "type": "registry:component"
+        }
+      ],
+      "docs": "https://schedjs.github.io/schedjs/docs/ui/cron-field"
+    },
+    {
+      "name": "data-table",
+      "type": "registry:block",
+      "title": "Data table",
+      "description": "Server-mode data table on TanStack Table v9 headless with ui-sdk DOM: pagination, sorting, filtering, row selection, row expand and column visibility.",
+      "version": "1.0.0",
+      "dependencies": [
+        "lucide-react@1.94.0",
+        "@schedjs/ui-headless@1.0.0",
+        "@tanstack/react-table@9.0.0"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/react@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "react/data-table.tsx",
+          "target": "components/ui/data-table.tsx",
+          "type": "registry:block"
+        }
+      ],
+      "docs": "https://schedjs.github.io/schedjs/docs/ui/data-table"
+    },
+    {
+      "name": "date-picker",
+      "type": "registry:component",
+      "title": "Date picker",
+      "description": "Date field with a typed date, a calendar popup, clear and presets.",
+      "version": "1.0.0",
+      "dependencies": [
+        "lucide-react@1.94.0",
+        "@schedjs/ui-headless@1.0.0"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/react@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "react/date-picker.tsx",
+          "target": "components/ui/date-picker.tsx",
+          "type": "registry:component"
+        }
+      ],
+      "docs": "https://schedjs.github.io/schedjs/docs/ui/date-picker"
+    },
+    {
+      "name": "field",
+      "type": "registry:component",
+      "title": "Field",
+      "description": "Form field parts: label, control, description, error and field set/group.",
+      "version": "1.0.0",
+      "dependencies": [
+        "lucide-react@1.94.0",
+        "@schedjs/ui-headless@1.0.0"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/react@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "react/field.tsx",
+          "target": "components/ui/field.tsx",
+          "type": "registry:component"
+        }
+      ],
+      "docs": "https://schedjs.github.io/schedjs/docs/ui/field"
+    },
+    {
+      "name": "input",
+      "type": "registry:component",
+      "title": "Input",
+      "description": "Text input and input group with clear button, on @ui-sdk/core input.",
+      "version": "1.0.0",
+      "dependencies": [
+        "lucide-react@1.94.0",
+        "@schedjs/ui-headless@1.0.0"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/react@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "react/input.tsx",
+          "target": "components/ui/input.tsx",
+          "type": "registry:component"
+        }
+      ],
+      "docs": "https://schedjs.github.io/schedjs/docs/ui/input"
+    },
+    {
+      "name": "queue-health",
+      "type": "registry:block",
+      "title": "Queue health",
+      "description": "Queue state panel: active/queued/concurrency, paused badge, progress stripe, pause/resume callbacks, loading/empty/error/disabled states.",
+      "version": "1.0.0",
+      "dependencies": [
+        "lucide-react@1.94.0",
+        "@schedjs/ui-headless@1.0.0"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/react@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "react/queue-health.tsx",
+          "target": "components/ui/queue-health.tsx",
+          "type": "registry:block"
+        }
+      ],
+      "docs": "https://schedjs.github.io/schedjs/docs/ui/queue-health"
+    },
+    {
+      "name": "run-log",
+      "type": "registry:block",
+      "title": "Run log",
+      "description": "Virtualized run log viewer: 10k lines windowed, follow toggle, load more, loading/empty/error states.",
+      "version": "1.0.0",
+      "dependencies": [
+        "lucide-react@1.94.0",
+        "@schedjs/ui-headless@1.0.0",
+        "@tanstack/react-virtual@3.15.3"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/react@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "react/run-log.tsx",
+          "target": "components/ui/run-log.tsx",
+          "type": "registry:block"
+        }
+      ],
+      "docs": "https://schedjs.github.io/schedjs/docs/ui/run-log"
+    },
+    {
+      "name": "run-status",
+      "type": "registry:component",
+      "title": "Run status",
+      "description": "Status badge for a sched run: five statuses, attempt/retry, optional progress, size and state variants.",
+      "version": "1.0.0",
+      "dependencies": [
+        "lucide-react@1.94.0",
+        "@schedjs/ui-headless@1.0.0"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/react@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "react/run-status.tsx",
+          "target": "components/ui/run-status.tsx",
+          "type": "registry:component"
+        }
+      ],
+      "docs": "https://schedjs.github.io/schedjs/docs/ui/run-status"
+    },
+    {
+      "name": "runs-block",
+      "type": "registry:block",
+      "title": "Runs block",
+      "description": "Runs block: data rows with status/task/runner/time filters, server paging, bulk cancel/retry (max 100), two-step delete and auto-refresh.",
+      "version": "1.0.0",
+      "dependencies": [
+        "lucide-react@1.94.0",
+        "@schedjs/ui-headless@1.0.0",
+        "@tanstack/react-table@9.0.0"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/react@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "react/runs-block.tsx",
+          "target": "components/ui/runs-block.tsx",
+          "type": "registry:block"
+        }
+      ],
+      "docs": "https://schedjs.github.io/schedjs/docs/ui/runs-block"
+    },
+    {
+      "name": "schedule-form",
+      "type": "registry:block",
+      "title": "Schedule form",
+      "description": "Schedule form: cron input with validation and description, upcoming runs preview in a timezone, submit/cancel states.",
+      "version": "1.0.0",
+      "dependencies": [
+        "lucide-react@1.94.0",
+        "@schedjs/ui-headless@1.0.0",
+        "cron-parser@5.10.0"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/react@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "react/schedule-form.tsx",
+          "target": "components/ui/schedule-form.tsx",
+          "type": "registry:block"
+        }
+      ],
+      "docs": "https://schedjs.github.io/schedjs/docs/ui/schedule-form"
+    },
+    {
+      "name": "segmented-control",
+      "type": "registry:component",
+      "title": "Segmented control",
+      "description": "A row of options where exactly one is on, with a sliding indicator.",
+      "version": "1.0.0",
+      "dependencies": [
+        "lucide-react@1.94.0",
+        "@schedjs/ui-headless@1.0.0"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/react@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "react/segmented-control.tsx",
+          "target": "components/ui/segmented-control.tsx",
+          "type": "registry:component"
+        }
+      ],
+      "docs": "https://schedjs.github.io/schedjs/docs/ui/segmented-control"
+    },
+    {
+      "name": "select",
+      "type": "registry:component",
+      "title": "Select",
+      "description": "Select field and popup list with items, groups, labels and indicators.",
+      "version": "1.0.0",
+      "dependencies": [
+        "lucide-react@1.94.0",
+        "@schedjs/ui-headless@1.0.0"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/react@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "react/select.tsx",
+          "target": "components/ui/select.tsx",
+          "type": "registry:component"
+        }
+      ],
+      "docs": "https://schedjs.github.io/schedjs/docs/ui/select"
+    },
+    {
+      "name": "separator",
+      "type": "registry:component",
+      "title": "Separator",
+      "description": "A hairline between groups of content, horizontal or vertical, with optional label.",
+      "version": "1.0.0",
+      "dependencies": [
+        "lucide-react@1.94.0",
+        "@schedjs/ui-headless@1.0.0"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/react@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "react/separator.tsx",
+          "target": "components/ui/separator.tsx",
+          "type": "registry:component"
+        }
+      ],
+      "docs": "https://schedjs.github.io/schedjs/docs/ui/separator"
+    },
+    {
+      "name": "sidebar",
+      "type": "registry:component",
+      "title": "Sidebar",
+      "description": "App sidebar shell: provider, sidebar, trigger, groups, menu buttons, badges and inset.",
+      "version": "1.0.0",
+      "dependencies": [
+        "lucide-react@1.94.0",
+        "@schedjs/ui-headless@1.0.0"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/react@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "react/sidebar.tsx",
+          "target": "components/ui/sidebar.tsx",
+          "type": "registry:component"
+        }
+      ],
+      "docs": "https://schedjs.github.io/schedjs/docs/ui/sidebar"
+    },
+    {
+      "name": "time-input",
+      "type": "registry:component",
+      "title": "Time input",
+      "description": "Time field with hour and minute segments, on @ui-sdk/core time-input.",
+      "version": "1.0.0",
+      "dependencies": [
+        "lucide-react@1.94.0",
+        "@schedjs/ui-headless@1.0.0"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/react@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "react/time-input.tsx",
+          "target": "components/ui/time-input.tsx",
+          "type": "registry:component"
+        }
+      ],
+      "docs": "https://schedjs.github.io/schedjs/docs/ui/time-input"
+    },
+    {
+      "name": "tokens-list",
+      "type": "registry:component",
+      "title": "Tokens list",
+      "description": "Trigger tokens list: label/task/created/last used, two-step revoke with confirmation, empty/loading/error states.",
+      "version": "1.0.0",
+      "dependencies": [
+        "lucide-react@1.94.0",
+        "@schedjs/ui-headless@1.0.0"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/react@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "react/tokens-list.tsx",
+          "target": "components/ui/tokens-list.tsx",
+          "type": "registry:component"
+        }
+      ],
+      "docs": "https://schedjs.github.io/schedjs/docs/ui/tokens-list"
+    },
+    {
+      "name": "tooltip",
+      "type": "registry:component",
+      "title": "Tooltip",
+      "description": "A short hint that appears on hover or keyboard focus, with arrow and shortcut parts.",
+      "version": "1.0.0",
+      "dependencies": [
+        "lucide-react@1.94.0",
+        "@schedjs/ui-headless@1.0.0"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/react@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "react/tooltip.tsx",
+          "target": "components/ui/tooltip.tsx",
+          "type": "registry:component"
+        }
+      ],
+      "docs": "https://schedjs.github.io/schedjs/docs/ui/tooltip"
+    },
+    {
+      "name": "upcoming-runs",
+      "type": "registry:block",
+      "title": "Upcoming runs",
+      "description": "Upcoming run times for a cron expression in a timezone, with loading, empty and error states.",
+      "version": "1.0.0",
+      "dependencies": [
+        "lucide-react@1.94.0",
+        "@schedjs/ui-headless@1.0.0",
+        "cron-parser@5.10.0"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/react@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "react/upcoming-runs.tsx",
+          "target": "components/ui/upcoming-runs.tsx",
+          "type": "registry:block"
+        }
+      ],
+      "docs": "https://schedjs.github.io/schedjs/docs/ui/upcoming-runs"
+    },
+    {
+      "name": "webhook-deliveries",
+      "type": "registry:block",
+      "title": "Webhook deliveries",
+      "description": "Webhook delivery log: rows with status/attempts/time, status filter, server paging and loading/empty/error states.",
+      "version": "1.0.0",
+      "dependencies": [
+        "lucide-react@1.94.0",
+        "@schedjs/ui-headless@1.0.0"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/react@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "react/webhook-deliveries.tsx",
+          "target": "components/ui/webhook-deliveries.tsx",
+          "type": "registry:block"
+        }
+      ],
+      "docs": "https://schedjs.github.io/schedjs/docs/ui/webhook-deliveries"
+    }
+  ]
+}

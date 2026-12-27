@@ -1,4 +1,7 @@
 import type {
+  ApiKeyLookup,
+  ApiKeyRecord,
+  ApiKeyScope,
   ArtifactRef,
   DeliveryRecord,
   DeliveryStatus,
@@ -9,6 +12,18 @@ import type {
   TaskRecord,
   TriggerToken,
   WebhookRecord,
+  PolicyRecord,
+  SecretRecord,
+  SecretMeta,
+  AuditEntry,
+  AuditRecord,
+  AuditFilter,
+  SourceRecord,
+  SourceTaskDriftRecord,
+  SourceTokenRecord,
+  SessionLookup,
+  SessionRecord,
+  UserRecord,
 } from './types.js';
 
 export interface CompleteResult {
@@ -97,6 +112,44 @@ export interface PruneDeliveriesFilter {
 export interface TriggerTokenListFilter {
   limit?: number;
   offset?: number;
+}
+
+/** Pagination for user lists (ordered by id ASC). */
+export interface UserListFilter {
+  limit?: number;
+  offset?: number;
+}
+
+/** Filter/pagination for API-key lists (ordered by id ASC). */
+export interface ApiKeyListFilter {
+  scope?: ApiKeyScope;
+  taskName?: string;
+  subjectUserId?: string;
+  limit?: number;
+  offset?: number;
+}
+
+/** Filter/pagination for session lists (ordered by id ASC). */
+export interface SessionListFilter {
+  userId?: string;
+  limit?: number;
+  offset?: number;
+}
+
+/**
+ * API-key invariant (requirements:211): `scope=trigger` ⇔ a non-empty
+ * `taskName`; role-scoped keys must not carry a taskName. Enforced by every
+ * adapter on `createApiKey`.
+ */
+export function assertApiKeyInvariant(key: Pick<ApiKeyRecord, 'scope' | 'taskName'>): void {
+  const isTrigger = key.scope === 'trigger';
+  const taskName = typeof key.taskName === 'string' ? key.taskName.trim() : '';
+  if (isTrigger && taskName === '') {
+    throw new Error('api key invariant: scope=trigger requires a non-empty taskName');
+  }
+  if (!isTrigger && key.taskName !== null) {
+    throw new Error('api key invariant: taskName is only allowed with scope=trigger');
+  }
 }
 
 /** CAS transition request for a delivery (K22). */
@@ -218,6 +271,8 @@ export interface Storage {
   deleteRun(runId: string): Promise<void>;
   /** List runs, newest first; filters by task/status, paginated with limit/offset. */
   listRuns(filter?: RunFilter): Promise<RunRecord[]>;
+  /** Count runs matching the same filters as listRuns (limit/offset ignored). */
+  countRuns(filter?: RunFilter): Promise<number>;
   /**
    * Retention sweep: delete terminal runs (`succeeded|failed|cancelled`) of one
    * retention class (`temporary` true/false) finished before `olderThan`.
@@ -253,7 +308,42 @@ export interface Storage {
   /** Delete unlocked derived (`wh:`) slots that are orphans or whose delivery is terminal (K10). Returns count. */
   pruneDerivedSlots(): Promise<number>;
 
-  // --- trigger tokens (K12, K16) ---
+  // --- users (access, requirements:210) ---
+  createUser(user: UserRecord): Promise<void>;
+  getUserById(id: string): Promise<UserRecord | null>;
+  /** Returns disabled users too — the auth service layer rejects them. */
+  getUserByLogin(login: string): Promise<UserRecord | null>;
+  /** Ordered by id ASC; paginated (default limit 100, capped at 1000). */
+  listUsers(filter?: UserListFilter): Promise<UserRecord[]>;
+  /** Full-record replace (id/login immutable: unknown id is a no-op). */
+  updateUser(user: UserRecord): Promise<void>;
+
+  // --- API keys (access, requirements:211) — trigger tokens are scope=trigger ---
+  /** Rejects a duplicate keyHash and violates-invariant keys (assertApiKeyInvariant). */
+  createApiKey(key: ApiKeyRecord): Promise<void>;
+  /** Lookup by sha256 hash with the owner-disabled join flag. */
+  getApiKeyByHash(keyHash: string): Promise<ApiKeyLookup | null>;
+  /** Ordered by id ASC; optional scope/taskName/subjectUserId filters; paginated (default 100, cap 1000). */
+  listApiKeys(filter?: ApiKeyListFilter): Promise<ApiKeyRecord[]>;
+  /** Set revokedAt once (first revoke wins); idempotent no-op for an unknown id. */
+  revokeApiKey(id: string, revokedAt?: Date): Promise<void>;
+  /** Best-effort lastUsedAt touch (auth throttles); no-op for an unknown id. */
+  touchApiKey(id: string, at: Date): Promise<void>;
+
+  // --- sessions (access, requirements:210) ---
+  createSession(session: SessionRecord): Promise<void>;
+  /** Lookup by sha256 hash joined with login/role/subjectDisabledAt. */
+  getSessionByHash(tokenHash: string): Promise<SessionLookup | null>;
+  /** Updates lastSeenAt only (auth throttles); no-op for an unknown id. */
+  touchSession(id: string, at: Date): Promise<void>;
+  /** Ordered by id ASC; optional userId filter; paginated (default 100, cap 1000). */
+  listSessions(filter?: SessionListFilter): Promise<SessionRecord[]>;
+  /** Set revokedAt once; idempotent no-op for an unknown id. */
+  revokeSession(id: string, revokedAt?: Date): Promise<void>;
+  /** Revoke every live session of one user; returns the number revoked. */
+  revokeUserSessions(userId: string, revokedAt?: Date): Promise<number>;
+
+  // --- trigger tokens (K12, K16) — legacy aliases over api_keys scope=trigger ---
   createTriggerToken(token: TriggerToken): Promise<void>;
   getTriggerTokenByHash(tokenHash: string): Promise<TriggerToken | null>;
   /** Ordered by id ASC; paginated (default limit 100, capped at 1000). */
@@ -262,4 +352,59 @@ export interface Storage {
   revokeTriggerToken(id: string, revokedAt?: Date): Promise<void>;
   /** Best-effort atomic lastUsedAt touch; no-op for an unknown id. */
   touchTriggerToken(id: string, at: Date): Promise<void>;
+
+  // --- runtime policy (task:5785): ceilings in storage, no restart to edit ---
+  /** Read one policy row by id ('global'); null when absent. */
+  getPolicy(id: string): Promise<PolicyRecord | null>;
+  /** Upsert a policy row; `updatedAt` is stamped by storage. */
+  putPolicy(policy: { id: string; data: unknown }): Promise<void>;
+
+  // --- secret store (requirements:197 §7, §16.2; task:5786) ---
+  /** Upsert a secret row by name (ciphertext only — plaintext never stored). */
+  putSecret(secret: SecretRecord): Promise<void>;
+  /** Read one secret row (ciphertext + meta) by name; null when absent. */
+  getSecret(name: string): Promise<SecretRecord | null>;
+  /** All secret rows (ciphertext + meta), ordered by name ASC — for rotation/decrypt. */
+  listSecrets(): Promise<SecretRecord[]>;
+  /** Delete a secret row by name; idempotent no-op for an unknown name. */
+  deleteSecret(name: string): Promise<void>;
+
+  // --- audit journal (`source_audit` table; task:5786) ---
+  /** Append one audit row; `id`/`at` are assigned by storage when absent. */
+  appendAudit(entry: AuditEntry): Promise<AuditRecord>;
+  /**
+   * Audit rows, newest first; optional action/taskName/sourceId/actor filters
+   * and an inclusive from/to time window, limit (default 100, cap 1000).
+   */
+  listAudit(filter?: AuditFilter): Promise<AuditRecord[]>;
+  /** Delete audit rows with `at` strictly before `before`; returns the count (requirements:210). */
+  pruneAudit(before: Date): Promise<number>;
+
+  // --- sources (requirements:197 §2, §16.1; task:5788) ---
+  /** Upsert a source row by id (createdAt preserved on update). */
+  putSource(source: SourceRecord): Promise<void>;
+  /** Read one source by id; null when absent. */
+  getSource(id: string): Promise<SourceRecord | null>;
+  /** All sources, ordered by id ASC. */
+  listSources(): Promise<SourceRecord[]>;
+  /** Delete a source row by id; idempotent no-op for an unknown id. */
+  deleteSource(id: string): Promise<void>;
+
+  // --- source push tokens (`source_tokens` table; task:5791) ---
+  /** Upsert a source push token row by id. */
+  putSourceToken(token: SourceTokenRecord): Promise<void>;
+  /** Look up a push token by its sha256 hash; null when absent. */
+  getSourceTokenByHash(tokenHash: string): Promise<SourceTokenRecord | null>;
+  /** Tokens of one source (or all), ordered by id ASC. */
+  listSourceTokens(sourceId?: string): Promise<SourceTokenRecord[]>;
+  /** Revoke a token (sets revokedAt, default now); idempotent no-op for unknown id. */
+  revokeSourceToken(id: string, revokedAt?: Date): Promise<void>;
+
+  // --- source task drift (rejected drift digests; task:5788/5789) ---
+  /** Upsert a rejected-drift row by (sourceId, taskName, digest). */
+  putSourceTaskDrift(record: SourceTaskDriftRecord): Promise<void>;
+  /** Drift rows, optional sourceId filter, ordered by sourceId, taskName, digest. */
+  listSourceTaskDrift(sourceId?: string): Promise<SourceTaskDriftRecord[]>;
+  /** Delete one rejected-drift row; idempotent no-op when absent. */
+  deleteSourceTaskDrift(sourceId: string, taskName: string, digest: string): Promise<void>;
 }

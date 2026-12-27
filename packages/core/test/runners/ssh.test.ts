@@ -71,6 +71,8 @@ function mockFactory(
 }
 
 const env: Record<string, string> = { SCHED_SSH_KEY_TEST: '-----BEGIN OPENSSH PRIVATE KEY-----\nfake\n-----END OPENSSH PRIVATE KEY-----' };
+/** Engine-side resolver stub — the runner never reads process.env itself (task:5786). */
+const hooks = { resolve: (ref: string) => Promise.resolve(env[ref.replace(/^env:/, '')] as string) };
 let savedEnv: Record<string, string | undefined> = {};
 
 beforeEach(() => {
@@ -98,7 +100,7 @@ describe('ssh runner — dispatch and outcome mapping', () => {
       }),
     });
 
-    const outcome = await runner.run(task(baseConfig), 'run-1', new Date());
+    const outcome = await runner.run(task(baseConfig), 'run-1', new Date(), hooks);
 
     expect(outcome).toEqual({ status: 'succeeded', log: '' });
     expect(seen!.cfg).toEqual({ host: 'vds.example', port: 22, username: 'root' });
@@ -115,7 +117,7 @@ describe('ssh runner — dispatch and outcome mapping', () => {
         return Promise.resolve({ code: 0, signal: null });
       }),
     });
-    const outcome = await runner.run(task(baseConfig), 'run-1', new Date());
+    const outcome = await runner.run(task(baseConfig), 'run-1', new Date(), hooks);
     expect(outcome).toEqual({ status: 'succeeded', log: 'out-line\nerr-line\n' });
   });
 
@@ -123,7 +125,7 @@ describe('ssh runner — dispatch and outcome mapping', () => {
     const runner = createSshRunner({
       transport: mockFactory(() => Promise.resolve({ code: 3, signal: null })),
     });
-    const outcome = await runner.run(task(baseConfig), 'run-1', new Date());
+    const outcome = await runner.run(task(baseConfig), 'run-1', new Date(), hooks);
     expect(outcome).toEqual({ status: 'failed', error: 'exit 3: ', log: '' });
   });
 
@@ -131,7 +133,7 @@ describe('ssh runner — dispatch and outcome mapping', () => {
     const runner = createSshRunner({
       transport: mockFactory(() => Promise.reject(new Error('fingerprint mismatch: host key not in allowlist'))),
     });
-    const outcome = await runner.run(task(baseConfig), 'run-1', new Date());
+    const outcome = await runner.run(task(baseConfig), 'run-1', new Date(), hooks);
     expect(outcome.status).toBe('failed');
     expect((outcome as { error: string }).error).toContain('fingerprint mismatch');
   });
@@ -147,14 +149,14 @@ describe('ssh runner — dispatch and outcome mapping', () => {
       }),
       timeoutMs: 50,
     });
-    const outcome = await runner.run(task(baseConfig), 'run-1', new Date());
+    const outcome = await runner.run(task(baseConfig), 'run-1', new Date(), hooks);
     expect(seen!.killed).toBe(true);
     expect(outcome).toEqual({ status: 'cancelled', error: 'timeout after 50ms', log: '' });
   });
 
   it('fails fast on missing host / username / command / auth', async () => {
     const runner = createSshRunner({ transport: mockFactory(() => Promise.resolve({ code: 0, signal: null })) });
-    const missing = (config: Record<string, unknown>) => runner.run(task(config), 'run-1', new Date());
+    const missing = (config: Record<string, unknown>) => runner.run(task(config), 'run-1', new Date(), hooks);
 
     expect((await missing({})).status).toBe('failed');
     expect((await missing({ host: 'h' })).status).toBe('failed');
@@ -180,9 +182,10 @@ describe('ssh runner — validateConfig (load-time fail-fast)', () => {
         config: { host: 'h', username: 'u', command: 'c', auth: { keyFromEnv: 'X', passwordFromEnv: 'Y' } },
       }),
     ).toThrow(/one of/i);
+    // env presence is a RUN-time concern now (resolver seam) — shape check passes
     expect(() =>
       runner.validateConfig?.({ name: 't', config: { host: 'h', username: 'u', command: 'c', auth: { keyFromEnv: 'NOPE' } } }),
-    ).toThrow(/NOPE/); // env var must exist at load
+    ).not.toThrow();
     expect(() => runner.validateConfig?.({ name: 't', config: baseConfig })).not.toThrow();
   });
 
@@ -234,12 +237,13 @@ describe('ssh runner — allowedTools sandbox (per-task + ceiling)', () => {
       task({ ...baseConfig, command: 'rm -rf /' }),
       'run-1',
       new Date(),
+      hooks,
     );
     expect(connected).toBe(false);
     expect(blocked.status).toBe('failed');
     expect(blocked.status === 'failed' ? blocked.error : '').toContain('allowedTools');
 
-    const allowed = await runner.run(task({ ...baseConfig }), 'run-2', new Date());
+    const allowed = await runner.run(task({ ...baseConfig }), 'run-2', new Date(), hooks);
     expect(connected).toBe(true);
     expect(allowed.status).toBe('succeeded');
   });
@@ -250,6 +254,7 @@ describe('ssh runner — allowedTools sandbox (per-task + ceiling)', () => {
       task({ ...baseConfig, command: 'sh -c "rm -rf /"', allowedTools: ['systemctl*'] }),
       'run-1',
       new Date(),
+      hooks,
     );
     expect(blocked.status).toBe('failed');
     expect(blocked.status === 'failed' ? blocked.error : '').toContain('sh');
@@ -258,8 +263,35 @@ describe('ssh runner — allowedTools sandbox (per-task + ceiling)', () => {
       task({ ...baseConfig, command: 'systemctl restart nginx', allowedTools: ['systemctl*'] }),
       'run-2',
       new Date(),
+      hooks,
     );
     expect(allowed.status).toBe('succeeded');
+  });
+});
+
+describe('ssh runner — resolver seam (task:5786: never reads process.env directly)', () => {
+  it('takes the credential from the hooks resolver, not process.env', async () => {
+    let seen: MockTransport | undefined;
+    const runner = createSshRunner({
+      transport: mockFactory((t) => {
+        seen = t;
+        return Promise.resolve({ code: 0, signal: null });
+      }),
+    });
+    // process.env holds the real var (beforeEach) — the resolver returns a DIFFERENT value;
+    // a direct process.env read would hand the runner the env value instead.
+    const outcome = await runner.run(task(baseConfig), 'run-1', new Date(), {
+      resolve: (ref) => Promise.resolve(ref === 'env:SCHED_SSH_KEY_TEST' ? 'FROM-RESOLVER' : ''),
+    });
+    expect(outcome).toEqual({ status: 'succeeded', log: '' });
+    expect(seen!.auth.privateKey).toBe('FROM-RESOLVER');
+  });
+
+  it('without a resolver hook a missing credential fails as secret error (no process.env fallback)', async () => {
+    const runner = createSshRunner({ transport: mockFactory(() => Promise.resolve({ code: 0, signal: null })) });
+    const outcome = await runner.run(task(baseConfig), 'run-1', new Date());
+    expect(outcome.status).toBe('failed');
+    expect(outcome.status === 'failed' ? outcome.error : '').toMatch(/^secret: /);
   });
 });
 

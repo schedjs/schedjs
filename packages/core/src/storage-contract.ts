@@ -1,13 +1,20 @@
 import type { beforeEach, describe, expect, it } from 'vitest';
 import type { CompleteResult, Storage } from './storage.js';
 import type {
+  ApiKeyRecord,
   ArtifactRef,
   DeliveryReasonCode,
   DeliveryRecord,
   RunRecord,
   ScheduleRecord,
+  SecretRecord,
+  SessionRecord,
+  SourceRecord,
+  SourceTaskDriftRecord,
+  SourceTokenRecord,
   TaskRecord,
   TriggerToken,
+  UserRecord,
   WebhookRecord,
 } from './types.js';
 
@@ -51,6 +58,8 @@ export function makeTask(overrides: Partial<TaskRecord> = {}): TaskRecord {
     disabledBy: null,
     // contract default: tasks are file-managed (runtime POST /tasks sets false)
     fileManaged: true,
+    // contract default: file origin (runtime API = 'api'; sources = 'source:<id>')
+    origin: 'tasks.json',
     ...overrides,
   };
 }
@@ -150,6 +159,55 @@ export function makeTriggerToken(overrides: Partial<TriggerToken> = {}): Trigger
   };
 }
 
+/** Contract default: an active admin user (access storm brainstorm:296). */
+export function makeUser(overrides: Partial<UserRecord> = {}): UserRecord {
+  return {
+    id: 'u-1',
+    login: 'alice',
+    passwordHash: 'scrypt$16384$8$1$salt$hash',
+    role: 'admin',
+    createdAt: new Date('2026-08-16T09:00:00Z'),
+    disabledAt: null,
+    lastLoginAt: null,
+    ...overrides,
+  };
+}
+
+/** Contract default: a role-scoped API key with no owner (service key). */
+export function makeApiKey(overrides: Partial<ApiKeyRecord> = {}): ApiKeyRecord {
+  return {
+    id: 'k-1',
+    label: 'ci',
+    keyHash: '1'.repeat(64),
+    prefix: 'sched_ak',
+    scope: 'admin',
+    taskName: null,
+    subjectUserId: null,
+    createdBy: null,
+    createdAt: new Date('2026-08-16T09:00:00Z'),
+    expiresAt: null,
+    revokedAt: null,
+    lastUsedAt: null,
+    ...overrides,
+  };
+}
+
+/** Contract default: a live session for makeUser().id. */
+export function makeSession(overrides: Partial<SessionRecord> = {}): SessionRecord {
+  return {
+    id: 'ses-1',
+    userId: 'u-1',
+    tokenHash: 'd'.repeat(64),
+    createdAt: new Date('2026-08-16T09:00:00Z'),
+    lastSeenAt: new Date('2026-08-16T09:00:00Z'),
+    expiresAt: new Date('2026-08-23T09:00:00Z'),
+    revokedAt: null,
+    ip: '127.0.0.1',
+    userAgent: 'vitest',
+    ...overrides,
+  };
+}
+
 /** Contract default: a full K6 derived slot (id = wh:<webhookId>:<deliveryId>). */
 export function makeDerivedSlot(overrides: Partial<ScheduleRecord> = {}): ScheduleRecord {
   const at = new Date('2026-08-16T09:00:00Z');
@@ -202,6 +260,14 @@ export function storageContractTests(api: ContractTestApi, name: string, make: (
       it('round-trips a task through upsert → get', async () => {
         await s.upsertTask(makeTask());
         expect(await s.getTask('task-a')).toEqual(makeTask());
+      });
+
+      it('round-trips source ownership meta (orphaned/pinned/lastAccepted; task:5789)', async () => {
+        await s.upsertTask(makeTask({ meta: { orphaned: true, pinned: true, lastAccepted: { id: 't1', config: { url: 'https://x' } } } }));
+        const stored = (await s.getTask('task-a'))!;
+        expect(stored.meta).toEqual({ orphaned: true, pinned: true, lastAccepted: { id: 't1', config: { url: 'https://x' } } });
+        await s.upsertTask(makeTask({ meta: { orphaned: false, pinned: false } }));
+        expect((await s.getTask('task-a'))!.meta).toEqual({ orphaned: false, pinned: false });
       });
 
       it('returns null for a missing task', async () => {
@@ -374,6 +440,13 @@ export function storageContractTests(api: ContractTestApi, name: string, make: (
     });
 
     describe('schedules CRUD (schedule-as-entity, slice 1)', () => {
+      it('round-trips schedule owner (manifest | operator; task:5789)', async () => {
+        const rec = makeSchedule({ owner: 'operator' });
+        await s.createSchedule(rec);
+        expect((await s.getSchedule(rec.id))!.owner).toBe('operator');
+        await s.updateSchedule(rec.id, { owner: 'manifest' });
+        expect((await s.getSchedule(rec.id))!.owner).toBe('manifest');
+      });
       it('round-trips a schedule with all fields (data/externalId/dedupKey/policy/runtime state)', async () => {
         const sched = makeSchedule({
           data: { idSeller: 2 },
@@ -646,6 +719,20 @@ export function storageContractTests(api: ContractTestApi, name: string, make: (
         await s.createRun({ ...baseRun, id: 'r2', startedAt: new Date('2026-08-16T10:00:00Z') });
         await s.createRun({ ...baseRun, id: 'r3', startedAt: new Date('2026-08-16T08:00:00Z') });
         expect((await s.listRuns()).map((r) => r.id)).toEqual(['r2', 'r1', 'r3']);
+      });
+
+      it('countRuns counts filtered runs and ignores limit/offset', async () => {
+        await s.createRun({ ...baseRun, id: 'r1', taskName: 'task-a', status: 'succeeded', startedAt: at(8) });
+        await s.createRun({ ...baseRun, id: 'r2', taskName: 'task-a', status: 'failed', startedAt: at(9) });
+        await s.createRun({ ...baseRun, id: 'r3', taskName: 'task-b', status: 'succeeded', startedAt: at(10) });
+        expect(await s.countRuns()).toBe(3);
+        expect(await s.countRuns({ taskName: 'task-a' })).toBe(2);
+        expect(await s.countRuns({ status: 'succeeded' })).toBe(2);
+        expect(await s.countRuns({ taskName: 'task-a', status: 'failed' })).toBe(1);
+        expect(await s.countRuns({ since: at(9), until: at(10) })).toBe(2);
+        // pagination does not change the count
+        expect(await s.countRuns({ limit: 1, offset: 2 })).toBe(3);
+        expect(await s.countRuns({ taskName: 'nope' })).toBe(0);
       });
 
       it('listRuns filters by taskName and status', async () => {
@@ -1184,6 +1271,518 @@ export function storageContractTests(api: ContractTestApi, name: string, make: (
         expect(row.revokedAt).toBeNull();
         expect(row.label).toBe('ci');
         await expect(s.touchTriggerToken('nope', at)).resolves.toBeUndefined();
+      });
+
+      it('retry of createTriggerToken with the identical token is idempotent (partial-failure retry)', async () => {
+        // task:5827 (requirements:211): dual-write writes api_keys first and
+        // trigger_tokens second; if the second step failed, the caller retries —
+        // the retry must converge to one row in each table, not throw a UNIQUE error.
+        const tok = makeTriggerToken({ id: 'tok-1', tokenHash: 'd'.repeat(64), taskName: 'task-a', label: 'ci' });
+        await s.createTriggerToken(tok);
+        await expect(s.createTriggerToken(tok)).resolves.toBeUndefined();
+        expect((await s.listTriggerTokens()).map((t) => t.id)).toEqual(['tok-1']);
+        expect((await s.listApiKeys({ scope: 'trigger' })).map((k) => k.id)).toEqual(['tok-1']);
+        expect(await s.getTriggerTokenByHash(tok.tokenHash)).toEqual(tok);
+      });
+    });
+
+    // --- runtime policy (task:5785): one row per policy id ('global', 'source:<id>') ---
+    describe('policy', () => {
+      it('getPolicy returns null when the row is absent', async () => {
+        expect(await s.getPolicy('global')).toBeNull();
+      });
+
+      it('putPolicy round-trips arbitrary JSON data and stamps updatedAt', async () => {
+        const data = { runners: { process: ['node'] }, secrets: { deny: ['AWS_*'] } };
+        await s.putPolicy({ id: 'global', data });
+        const row = (await s.getPolicy('global'))!;
+        expect(row.id).toBe('global');
+        expect(row.data).toEqual(data);
+        expect(row.updatedAt).toBeInstanceOf(Date);
+        expect(Number.isFinite(row.updatedAt.getTime())).toBe(true);
+      });
+
+      it('putPolicy upserts an existing row and keeps policies independent by id', async () => {
+        await s.putPolicy({ id: 'global', data: { v: 1 } });
+        const firstAt = (await s.getPolicy('global'))!.updatedAt.getTime();
+        await s.putPolicy({ id: 'source:a', data: { v: 'a' } });
+        await new Promise((r) => setTimeout(r, 5));
+        await s.putPolicy({ id: 'global', data: { v: 2 } });
+        const row = (await s.getPolicy('global'))!;
+        expect(row.data).toEqual({ v: 2 });
+        expect(row.updatedAt.getTime()).toBeGreaterThan(firstAt);
+        expect((await s.getPolicy('source:a'))!.data).toEqual({ v: 'a' });
+        expect(await s.getPolicy('missing')).toBeNull();
+      });
+    });
+
+    // --- secret store + audit journal (task:5786) ---
+    describe('secret store', () => {
+      const secret = (overrides: Partial<SecretRecord> = {}): SecretRecord => ({
+        name: 'API_KEY',
+        ciphertext: 'v1:iv:tag:ct',
+        keyVersion: 1,
+        updatedBy: 'tester',
+        createdAt: new Date('2026-08-16T12:00:00Z'),
+        updatedAt: new Date('2026-08-16T12:00:00Z'),
+        ...overrides,
+      });
+
+      it('getSecret returns null when the row is absent', async () => {
+        expect(await s.getSecret('missing')).toBeNull();
+      });
+
+      it('putSecret round-trips ciphertext + meta and listSecrets is ordered by name', async () => {
+        await s.putSecret(secret({ name: 'B_KEY' }));
+        await s.putSecret(secret({ name: 'A_KEY', keyVersion: 2, updatedBy: 'rotator' }));
+        const row = (await s.getSecret('A_KEY'))!;
+        expect(row.name).toBe('A_KEY');
+        expect(row.ciphertext).toBe('v1:iv:tag:ct');
+        expect(row.keyVersion).toBe(2);
+        expect(row.updatedBy).toBe('rotator');
+        expect(row.createdAt).toBeInstanceOf(Date);
+        expect(row.updatedAt).toBeInstanceOf(Date);
+        const all = await s.listSecrets();
+        expect(all.map((r) => r.name)).toEqual(['A_KEY', 'B_KEY']);
+      });
+
+      it('putSecret upserts by name, keeps createdAt, updates ciphertext/keyVersion/updatedBy', async () => {
+        await s.putSecret(secret());
+        const later = new Date('2026-08-16T12:05:00Z');
+        await s.putSecret(secret({ ciphertext: 'v1:iv2:tag2:ct2', keyVersion: 3, updatedBy: 'rotator', updatedAt: later }));
+        const row = (await s.getSecret('API_KEY'))!;
+        expect(row.ciphertext).toBe('v1:iv2:tag2:ct2');
+        expect(row.keyVersion).toBe(3);
+        expect(row.updatedBy).toBe('rotator');
+        expect(row.createdAt).toEqual(new Date('2026-08-16T12:00:00Z'));
+        expect(row.updatedAt).toEqual(later);
+        expect(await s.listSecrets()).toHaveLength(1);
+      });
+
+      it('deleteSecret removes the row and is idempotent for an unknown name', async () => {
+        await s.putSecret(secret());
+        await s.deleteSecret('API_KEY');
+        expect(await s.getSecret('API_KEY')).toBeNull();
+        expect(await s.listSecrets()).toEqual([]);
+        await expect(s.deleteSecret('API_KEY')).resolves.toBeUndefined();
+      });
+    });
+
+    describe('audit journal', () => {
+      it('appendAudit assigns id/at and round-trips fields', async () => {
+        const rec = await s.appendAudit({
+          actor: 'operator',
+          action: 'secret.set',
+          sourceId: 'src1',
+          taskName: 'task-a',
+          digestFrom: 'aaa',
+          digestTo: 'bbb',
+          detail: JSON.stringify({ name: 'API_KEY' }),
+        });
+        expect(typeof rec.id).toBe('string');
+        expect(rec.id.length).toBeGreaterThan(0);
+        expect(rec.at).toBeInstanceOf(Date);
+        const rows = await s.listAudit();
+        expect(rows).toHaveLength(1);
+        expect(rows[0]).toMatchObject({
+          id: rec.id,
+          actor: 'operator',
+          action: 'secret.set',
+          sourceId: 'src1',
+          taskName: 'task-a',
+          digestFrom: 'aaa',
+          digestTo: 'bbb',
+          detail: JSON.stringify({ name: 'API_KEY' }),
+        });
+        expect(rows[0]!.at).toEqual(rec.at);
+        // nullable fields default to null
+        const rec2 = await s.appendAudit({ action: 'secret.use' });
+        expect(rec2.actor).toBeNull();
+        expect(rec2.sourceId).toBeNull();
+        expect(rec2.detail).toBeNull();
+      });
+
+      it('listAudit returns newest first and filters by action/taskName/sourceId with limit', async () => {
+        await s.appendAudit({ action: 'secret.set', taskName: 't1', sourceId: 's1', at: new Date('2026-08-16T12:00:00Z') });
+        await s.appendAudit({ action: 'secret.use', taskName: 't1', sourceId: 's1', at: new Date('2026-08-16T12:01:00Z') });
+        await s.appendAudit({ action: 'secret.use', taskName: 't2', sourceId: 's2', at: new Date('2026-08-16T12:02:00Z') });
+
+        const all = await s.listAudit();
+        expect(all.map((r) => r.at.getTime())).toEqual([
+          new Date('2026-08-16T12:02:00Z').getTime(),
+          new Date('2026-08-16T12:01:00Z').getTime(),
+          new Date('2026-08-16T12:00:00Z').getTime(),
+        ]);
+        expect((await s.listAudit({ action: 'secret.use' })).map((r) => r.taskName)).toEqual(['t2', 't1']);
+        expect((await s.listAudit({ taskName: 't1' })).map((r) => r.action)).toEqual(['secret.use', 'secret.set']);
+        expect(await s.listAudit({ sourceId: 's2' })).toHaveLength(1);
+        expect(await s.listAudit({ action: 'secret.use', limit: 1 })).toHaveLength(1);
+      });
+
+      it('listAudit filters by actor and inclusive time range (from/to)', async () => {
+        await s.appendAudit({ action: 'auth.login.fail', actor: null, at: new Date('2026-08-16T12:00:00Z') });
+        await s.appendAudit({ action: 'auth.login.ok', actor: 'user-1', at: new Date('2026-08-16T12:01:00Z') });
+        await s.appendAudit({ action: 'key.issue', actor: 'user-1', at: new Date('2026-08-16T12:02:00Z') });
+        expect((await s.listAudit({ actor: 'user-1' })).map((r) => r.action)).toEqual(['key.issue', 'auth.login.ok']);
+        const range = await s.listAudit({
+          from: new Date('2026-08-16T12:01:00Z'),
+          to: new Date('2026-08-16T12:02:00Z'),
+        });
+        expect(range.map((r) => r.action)).toEqual(['key.issue', 'auth.login.ok']);
+        expect((await s.listAudit({ from: new Date('2026-08-16T12:01:30Z') })).map((r) => r.action)).toEqual(['key.issue']);
+        expect((await s.listAudit({ to: new Date('2026-08-16T12:00:30Z') })).map((r) => r.action)).toEqual(['auth.login.fail']);
+      });
+
+      it('pruneAudit deletes rows strictly older than `before` and returns the count', async () => {
+        await s.appendAudit({ action: 'a', at: new Date('2026-08-16T10:00:00Z') });
+        await s.appendAudit({ action: 'b', at: new Date('2026-08-16T11:00:00Z') });
+        await s.appendAudit({ action: 'c', at: new Date('2026-08-16T12:00:00Z') });
+        expect(await s.pruneAudit(new Date('2026-08-16T11:00:00Z'))).toBe(1);
+        expect((await s.listAudit()).map((r) => r.action).sort()).toEqual(['b', 'c']);
+        expect(await s.pruneAudit(new Date('2026-08-15T00:00:00Z'))).toBe(0);
+      });
+    });
+
+    // --- access: users, api keys, sessions (intent:81, brainstorm:296) ---
+    describe('users (access)', () => {
+      it('createUser → getUserById / getUserByLogin round-trip (disabled user still returned)', async () => {
+        const off = new Date('2026-08-17T00:00:00Z');
+        await s.createUser(makeUser({ id: 'u-1', login: 'alice', disabledAt: off }));
+        const byId = (await s.getUserById('u-1'))!;
+        expect(byId.login).toBe('alice');
+        expect(byId.role).toBe('admin');
+        expect(byId.disabledAt).toEqual(off);
+        expect(byId.createdAt).toEqual(new Date('2026-08-16T09:00:00Z'));
+        const byLogin = (await s.getUserByLogin('alice'))!;
+        expect(byLogin.id).toBe('u-1');
+        expect(byLogin.disabledAt).toEqual(off);
+        expect(await s.getUserById('nope')).toBeNull();
+        expect(await s.getUserByLogin('nope')).toBeNull();
+      });
+
+      it('rejects a duplicate login (UNIQUE)', async () => {
+        await s.createUser(makeUser({ id: 'u-1', login: 'alice' }));
+        await expect(s.createUser(makeUser({ id: 'u-2', login: 'alice' }))).rejects.toThrow();
+        expect((await s.listUsers()).map((u) => u.id)).toEqual(['u-1']);
+      });
+
+      it('listUsers orders by id ASC and paginates', async () => {
+        await s.createUser(makeUser({ id: 'u-c', login: 'carol' }));
+        await s.createUser(makeUser({ id: 'u-a', login: 'alice' }));
+        await s.createUser(makeUser({ id: 'u-b', login: 'bob' }));
+        expect((await s.listUsers()).map((u) => u.id)).toEqual(['u-a', 'u-b', 'u-c']);
+        expect((await s.listUsers({ limit: 1, offset: 1 })).map((u) => u.id)).toEqual(['u-b']);
+      });
+
+      it('updateUser replaces the record; unknown id is a no-op', async () => {
+        await s.createUser(makeUser({ id: 'u-1', login: 'alice' }));
+        const later = new Date('2026-08-16T12:00:00Z');
+        await s.updateUser({
+          ...makeUser({ id: 'u-1', login: 'alice' }),
+          role: 'viewer',
+          disabledAt: later,
+          lastLoginAt: later,
+        });
+        const row = (await s.getUserById('u-1'))!;
+        expect(row.role).toBe('viewer');
+        expect(row.disabledAt).toEqual(later);
+        expect(row.lastLoginAt).toEqual(later);
+        await expect(s.updateUser(makeUser({ id: 'nope', login: 'nobody' }))).resolves.toBeUndefined();
+        expect(await s.getUserById('nope')).toBeNull();
+      });
+    });
+
+    describe('api keys (access)', () => {
+      it('createApiKey → getApiKeyByHash returns the key plus the owner-disabled join flag', async () => {
+        await s.createUser(makeUser({ id: 'u-1', login: 'alice' }));
+        const key = makeApiKey({ id: 'k-1', keyHash: '1'.repeat(64), subjectUserId: 'u-1' });
+        await s.createApiKey(key);
+        const hit = (await s.getApiKeyByHash(key.keyHash))!;
+        expect(hit.key).toEqual(key);
+        expect(hit.subjectDisabledAt).toBe(false);
+        expect(await s.getApiKeyByHash('f'.repeat(64))).toBeNull();
+        const owner = (await s.getUserById('u-1'))!;
+        await s.updateUser({ ...owner, disabledAt: new Date('2026-08-17T00:00:00Z') });
+        expect((await s.getApiKeyByHash(key.keyHash))!.subjectDisabledAt).toBe(true);
+      });
+
+      it('a service key (subjectUserId null) never reports a disabled owner', async () => {
+        await s.createApiKey(makeApiKey({ id: 'k-s', keyHash: '2'.repeat(64), subjectUserId: null }));
+        const hit = (await s.getApiKeyByHash('2'.repeat(64)))!;
+        expect(hit.subjectDisabledAt).toBe(false);
+      });
+
+      it('rejects a duplicate keyHash (UNIQUE)', async () => {
+        await s.createApiKey(makeApiKey({ id: 'k-1', keyHash: '3'.repeat(64) }));
+        await expect(s.createApiKey(makeApiKey({ id: 'k-2', keyHash: '3'.repeat(64) }))).rejects.toThrow();
+        expect((await s.listApiKeys()).map((k) => k.id)).toEqual(['k-1']);
+      });
+
+      it('enforces scope=trigger ⇔ non-empty taskName (invariant)', async () => {
+        await expect(s.createApiKey(makeApiKey({ id: 'k-a', scope: 'trigger', taskName: null }))).rejects.toThrow();
+        await expect(s.createApiKey(makeApiKey({ id: 'k-b', scope: 'trigger', taskName: '   ' }))).rejects.toThrow();
+        await expect(s.createApiKey(makeApiKey({ id: 'k-c', scope: 'admin', taskName: 'task-a' }))).rejects.toThrow();
+        await expect(s.createApiKey(makeApiKey({ id: 'k-d', scope: 'admin', taskName: null }))).resolves.toBeUndefined();
+        await expect(
+          s.createApiKey(makeApiKey({ id: 'k-e', keyHash: '4'.repeat(64), scope: 'trigger', taskName: 'task-a' })),
+        ).resolves.toBeUndefined();
+      });
+
+      it('listApiKeys orders by id ASC, filters by scope/taskName/subjectUserId, paginates', async () => {
+        await s.createUser(makeUser({ id: 'u-1', login: 'alice' }));
+        await s.createApiKey(makeApiKey({ id: 'k-c', keyHash: 'c'.repeat(64), scope: 'viewer', subjectUserId: 'u-1' }));
+        await s.createApiKey(makeApiKey({ id: 'k-a', keyHash: 'a'.repeat(64), scope: 'admin' }));
+        await s.createApiKey(
+          makeApiKey({ id: 'k-b', keyHash: 'b'.repeat(64), scope: 'trigger', taskName: 'task-a' }),
+        );
+        expect((await s.listApiKeys()).map((k) => k.id)).toEqual(['k-a', 'k-b', 'k-c']);
+        expect((await s.listApiKeys({ scope: 'trigger' })).map((k) => k.id)).toEqual(['k-b']);
+        expect((await s.listApiKeys({ taskName: 'task-a' })).map((k) => k.id)).toEqual(['k-b']);
+        expect((await s.listApiKeys({ subjectUserId: 'u-1' })).map((k) => k.id)).toEqual(['k-c']);
+        expect((await s.listApiKeys({ limit: 1, offset: 1 })).map((k) => k.id)).toEqual(['k-b']);
+      });
+
+      it('revokeApiKey sets revokedAt once; unknown id is a no-op', async () => {
+        await s.createApiKey(makeApiKey());
+        const at = new Date('2026-08-16T12:00:00Z');
+        await s.revokeApiKey('k-1', at);
+        expect((await s.getApiKeyByHash('1'.repeat(64)))!.key.revokedAt).toEqual(at);
+        await s.revokeApiKey('k-1', new Date('2026-08-18T00:00:00Z'));
+        expect((await s.getApiKeyByHash('1'.repeat(64)))!.key.revokedAt).toEqual(at);
+        await expect(s.revokeApiKey('nope', at)).resolves.toBeUndefined();
+      });
+
+      it('touchApiKey updates lastUsedAt only; unknown id is a no-op', async () => {
+        await s.createApiKey(makeApiKey());
+        const at = new Date('2026-08-16T12:30:00Z');
+        await s.touchApiKey('k-1', at);
+        const row = (await s.getApiKeyByHash('1'.repeat(64)))!.key;
+        expect(row.lastUsedAt).toEqual(at);
+        expect(row.revokedAt).toBeNull();
+        expect(row.label).toBe('ci');
+        await expect(s.touchApiKey('nope', at)).resolves.toBeUndefined();
+      });
+
+      it('createTriggerToken retry converges for the same token; a divergent taskName conflicts', async () => {
+        const tok = makeTriggerToken({ id: 'tok-1', tokenHash: '7'.repeat(64), taskName: 'task-a' });
+        await s.createTriggerToken(tok);
+        await expect(s.createTriggerToken(tok)).resolves.toBeUndefined();
+        await expect(s.createTriggerToken({ ...tok, taskName: 'task-b' })).rejects.toThrow();
+        expect((await s.getApiKeyByHash('7'.repeat(64)))!.key.taskName).toBe('task-a');
+      });
+
+      it('legacy TriggerToken aliases map onto api_keys scope=trigger', async () => {
+        const tok = makeTriggerToken({ id: 'tok-1', tokenHash: '5'.repeat(64), taskName: 'task-a', label: 'ci' });
+        await s.createTriggerToken(tok);
+        expect(await s.getTriggerTokenByHash(tok.tokenHash)).toEqual(tok);
+        const stored = (await s.getApiKeyByHash(tok.tokenHash))!;
+        expect(stored.key.scope).toBe('trigger');
+        expect(stored.key.taskName).toBe('task-a');
+        expect(stored.key.label).toBe('ci');
+        expect((await s.listTriggerTokens()).map((t) => t.id)).toEqual(['tok-1']);
+        // role-scoped keys stay invisible to the legacy trigger alias
+        await s.createApiKey(makeApiKey({ id: 'k-admin', keyHash: '6'.repeat(64), scope: 'admin' }));
+        expect(await s.getTriggerTokenByHash('6'.repeat(64))).toBeNull();
+        expect((await s.listTriggerTokens()).map((t) => t.id)).toEqual(['tok-1']);
+        // alias revoke/touch land in api_keys
+        const at = new Date('2026-08-16T12:30:00Z');
+        await s.revokeTriggerToken('tok-1', at);
+        await s.touchTriggerToken('tok-1', at);
+        const after = (await s.getApiKeyByHash(tok.tokenHash))!.key;
+        expect(after.revokedAt).toEqual(at);
+        expect(after.lastUsedAt).toEqual(at);
+      });
+    });
+
+    describe('sessions (access)', () => {
+      it('createSession → getSessionByHash returns session joined with login/role/subjectDisabledAt', async () => {
+        await s.createUser(makeUser({ id: 'u-1', login: 'alice', role: 'operator' }));
+        await s.createSession(makeSession({ id: 'ses-1', userId: 'u-1', tokenHash: '7'.repeat(64) }));
+        const hit = (await s.getSessionByHash('7'.repeat(64)))!;
+        expect(hit.session.id).toBe('ses-1');
+        expect(hit.login).toBe('alice');
+        expect(hit.role).toBe('operator');
+        expect(hit.subjectDisabledAt).toBe(false);
+        expect(await s.getSessionByHash('8'.repeat(64))).toBeNull();
+        const user = (await s.getUserById('u-1'))!;
+        await s.updateUser({ ...user, role: 'admin', disabledAt: new Date('2026-08-17T00:00:00Z') });
+        const after = (await s.getSessionByHash('7'.repeat(64)))!;
+        expect(after.role).toBe('admin');
+        expect(after.subjectDisabledAt).toBe(true);
+      });
+
+      it('rejects a duplicate tokenHash (UNIQUE)', async () => {
+        await s.createUser(makeUser({ id: 'u-1', login: 'alice' }));
+        await s.createSession(makeSession({ id: 's-1', tokenHash: '9'.repeat(64) }));
+        await expect(s.createSession(makeSession({ id: 's-2', tokenHash: '9'.repeat(64) }))).rejects.toThrow();
+        expect((await s.listSessions()).map((x) => x.id)).toEqual(['s-1']);
+      });
+
+      it('listSessions orders by id ASC, filters by userId, paginates', async () => {
+        await s.createUser(makeUser({ id: 'u-1', login: 'alice' }));
+        await s.createUser(makeUser({ id: 'u-2', login: 'bob' }));
+        await s.createSession(makeSession({ id: 's-c', userId: 'u-1', tokenHash: 'c'.repeat(64) }));
+        await s.createSession(makeSession({ id: 's-a', userId: 'u-1', tokenHash: 'a'.repeat(64) }));
+        await s.createSession(makeSession({ id: 's-b', userId: 'u-2', tokenHash: 'b'.repeat(64) }));
+        expect((await s.listSessions()).map((x) => x.id)).toEqual(['s-a', 's-b', 's-c']);
+        expect((await s.listSessions({ userId: 'u-1' })).map((x) => x.id)).toEqual(['s-a', 's-c']);
+        expect((await s.listSessions({ limit: 1, offset: 1 })).map((x) => x.id)).toEqual(['s-b']);
+      });
+
+      it('touchSession updates lastSeenAt only; unknown id is a no-op', async () => {
+        await s.createUser(makeUser({ id: 'u-1', login: 'alice' }));
+        await s.createSession(makeSession());
+        const at = new Date('2026-08-16T12:30:00Z');
+        await s.touchSession('ses-1', at);
+        const row = (await s.getSessionByHash('d'.repeat(64)))!.session;
+        expect(row.lastSeenAt).toEqual(at);
+        expect(row.revokedAt).toBeNull();
+        await expect(s.touchSession('nope', at)).resolves.toBeUndefined();
+      });
+
+      it('revokeSession sets revokedAt once; unknown id is a no-op', async () => {
+        await s.createUser(makeUser({ id: 'u-1', login: 'alice' }));
+        await s.createSession(makeSession());
+        const at = new Date('2026-08-16T12:00:00Z');
+        await s.revokeSession('ses-1', at);
+        expect((await s.getSessionByHash('d'.repeat(64)))!.session.revokedAt).toEqual(at);
+        await s.revokeSession('ses-1', new Date('2026-08-18T00:00:00Z'));
+        expect((await s.getSessionByHash('d'.repeat(64)))!.session.revokedAt).toEqual(at);
+        await expect(s.revokeSession('nope', at)).resolves.toBeUndefined();
+      });
+
+      it('revokeUserSessions revokes only that user’s live sessions, returns count, idempotent', async () => {
+        await s.createUser(makeUser({ id: 'u-1', login: 'alice' }));
+        await s.createUser(makeUser({ id: 'u-2', login: 'bob' }));
+        await s.createSession(makeSession({ id: 's1', userId: 'u-1', tokenHash: '1'.repeat(64) }));
+        await s.createSession(makeSession({ id: 's2', userId: 'u-1', tokenHash: '2'.repeat(64) }));
+        await s.createSession(makeSession({ id: 's3', userId: 'u-2', tokenHash: '3'.repeat(64) }));
+        const at = new Date('2026-08-16T13:00:00Z');
+        expect(await s.revokeUserSessions('u-1', at)).toBe(2);
+        expect((await s.listSessions({ userId: 'u-1' })).every((x) => x.revokedAt?.getTime() === at.getTime())).toBe(
+          true,
+        );
+        expect((await s.listSessions({ userId: 'u-2' }))[0]!.revokedAt).toBeNull();
+        expect(await s.revokeUserSessions('u-1', new Date('2026-08-16T14:00:00Z'))).toBe(0);
+      });
+    });
+
+    // --- sources + source task drift (task:5788) ---
+    describe('sources', () => {
+      const source = (overrides: Partial<SourceRecord> = {}): SourceRecord => ({
+        id: 'src1',
+        type: 'http',
+        state: 'ok',
+        lastError: null,
+        data: { url: 'https://manifest.example/v1.json', ceiling: { degradedAfter: 3 } },
+        createdAt: new Date('2026-08-16T12:00:00Z'),
+        updatedAt: new Date('2026-08-16T12:00:00Z'),
+        ...overrides,
+      });
+
+      it('getSource returns null when absent; putSource round-trips fields and listSources is ordered by id', async () => {
+        expect(await s.getSource('missing')).toBeNull();
+        await s.putSource(source({ id: 'b', type: 'docker', state: 'degraded', lastError: 'boom' }));
+        await s.putSource(source({ id: 'a' }));
+        const row = (await s.getSource('b'))!;
+        expect(row.id).toBe('b');
+        expect(row.type).toBe('docker');
+        expect(row.state).toBe('degraded');
+        expect(row.lastError).toBe('boom');
+        expect(row.data).toEqual({ url: 'https://manifest.example/v1.json', ceiling: { degradedAfter: 3 } });
+        expect(row.createdAt).toBeInstanceOf(Date);
+        expect(row.updatedAt).toBeInstanceOf(Date);
+        expect((await s.listSources()).map((r) => r.id)).toEqual(['a', 'b']);
+      });
+
+      it('putSource upserts by id, keeps createdAt, updates state/lastError/data', async () => {
+        await s.putSource(source());
+        const later = new Date('2026-08-16T12:10:00Z');
+        await s.putSource(source({ state: 'invalid', lastError: 'bad field', data: { n: 2 }, updatedAt: later }));
+        const row = (await s.getSource('src1'))!;
+        expect(row.state).toBe('invalid');
+        expect(row.lastError).toBe('bad field');
+        expect(row.data).toEqual({ n: 2 });
+        expect(row.createdAt).toEqual(new Date('2026-08-16T12:00:00Z'));
+        expect(row.updatedAt).toEqual(later);
+        expect(await s.listSources()).toHaveLength(1);
+      });
+
+      it('deleteSource removes the row and is idempotent for an unknown id', async () => {
+        await s.putSource(source());
+        await s.deleteSource('src1');
+        expect(await s.getSource('src1')).toBeNull();
+        await expect(s.deleteSource('src1')).resolves.toBeUndefined();
+      });
+    });
+
+    describe('source task drift', () => {
+      const drift = (overrides: Partial<SourceTaskDriftRecord> = {}): SourceTaskDriftRecord => ({
+        sourceId: 'src1',
+        taskName: 'src1:t1',
+        digest: 'd1',
+        rejectedBy: 'operator',
+        rejectedAt: new Date('2026-08-16T12:00:00Z'),
+        ...overrides,
+      });
+
+      it('putSourceTaskDrift upserts by (sourceId, taskName, digest) and list filters by source', async () => {
+        await s.putSourceTaskDrift(drift());
+        await s.putSourceTaskDrift(drift()); // idempotent re-put
+        await s.putSourceTaskDrift(drift({ taskName: 'src1:t2', digest: 'd2', rejectedBy: null }));
+        await s.putSourceTaskDrift(drift({ sourceId: 'src2', taskName: 'src2:t1' }));
+        const all = await s.listSourceTaskDrift();
+        expect(all).toHaveLength(3);
+        expect(all.map((r) => r.sourceId)).toEqual(['src1', 'src1', 'src2']);
+        const one = await s.listSourceTaskDrift('src1');
+        expect(one.map((r) => r.taskName)).toEqual(['src1:t1', 'src1:t2']);
+        expect(one[0]!.rejectedAt).toEqual(new Date('2026-08-16T12:00:00Z'));
+        expect(one[1]!.rejectedBy).toBeNull();
+        // re-put with a new actor/timestamp updates in place (no duplicate row)
+        const later = new Date('2026-08-16T13:00:00Z');
+        await s.putSourceTaskDrift(drift({ rejectedBy: 'admin', rejectedAt: later }));
+        expect(await s.listSourceTaskDrift('src1')).toHaveLength(2);
+        expect((await s.listSourceTaskDrift('src1'))[0]!.rejectedBy).toBe('admin');
+      });
+
+      it('deleteSourceTaskDrift removes one row and is idempotent when absent', async () => {
+        await s.putSourceTaskDrift(drift());
+        await s.deleteSourceTaskDrift('src1', 'src1:t1', 'd1');
+        expect(await s.listSourceTaskDrift()).toEqual([]);
+        await expect(s.deleteSourceTaskDrift('src1', 'src1:t1', 'd1')).resolves.toBeUndefined();
+      });
+    });
+
+    describe('source push tokens (task:5791)', () => {
+      const tok = (over: Partial<SourceTokenRecord> = {}): SourceTokenRecord => ({
+        id: 'tok-1',
+        sourceId: 'src1',
+        label: 'ci',
+        tokenHash: 'a'.repeat(64),
+        createdAt: new Date('2026-08-16T12:00:00Z'),
+        revokedAt: null,
+        ...over,
+      });
+
+      it('putSourceToken → getSourceTokenByHash / listSourceTokens round-trip', async () => {
+        await s.putSourceToken(tok());
+        await s.putSourceToken(tok({ id: 'tok-2', sourceId: 'src2', tokenHash: 'b'.repeat(64), label: 'ops' }));
+        const hit = (await s.getSourceTokenByHash('a'.repeat(64)))!;
+        expect(hit).toMatchObject({ id: 'tok-1', sourceId: 'src1', label: 'ci', revokedAt: null });
+        expect(hit.createdAt).toEqual(new Date('2026-08-16T12:00:00Z'));
+        expect(await s.getSourceTokenByHash('c'.repeat(64))).toBeNull();
+        expect((await s.listSourceTokens()).map((t) => t.id)).toEqual(['tok-1', 'tok-2']);
+        expect((await s.listSourceTokens('src1')).map((t) => t.id)).toEqual(['tok-1']);
+      });
+
+      it('revokeSourceToken sets revokedAt once and is idempotent', async () => {
+        await s.putSourceToken(tok());
+        const at = new Date('2026-08-17T00:00:00Z');
+        await s.revokeSourceToken('tok-1', at);
+        expect((await s.listSourceTokens('src1'))[0]!.revokedAt).toEqual(at);
+        await s.revokeSourceToken('tok-1', new Date('2026-08-18T00:00:00Z'));
+        expect((await s.listSourceTokens('src1'))[0]!.revokedAt).toEqual(at);
+        await expect(s.revokeSourceToken('nope')).resolves.toBeUndefined();
       });
     });
   });

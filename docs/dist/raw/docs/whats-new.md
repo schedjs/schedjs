@@ -4,6 +4,45 @@ Version history for sched, newest first. Versioning is **per-package** (monorepo
 so each wave lists the version matrix it shipped. The full, commit-level history
 lives in the repository [`CHANGELOG.md`](https://github.com/schedjs/schedjs/blob/main/CHANGELOG.md).
 
+## 2026-12-27 — 0.63.0 real run totals and clean sign-in (core 0.63.0 / storage-* 0.9.0 / admin-api 0.9.0 / daemon 0.16.3 / ui 1.2.0)
+
+Honest pagination for run history and a sign-in form that always asks.
+
+- **Run history totals** — `GET /runs` returns `total` (filtered count); the runs pager shows the real page count and row total.
+- **No hidden key** — the admin UI no longer reads the old browser-stored token; sign in with login and password.
+
+## 2026-12-27 — 0.62.2 email logins and TLS-proxy sign-in (admin-api 0.8.2 / daemon 0.16.2)
+
+Sign in to the admin UI with a login and password behind a TLS-terminating proxy.
+
+- **Email logins** — a user login may be an email address, next to the plain short form.
+- **Proxy TLS opt-in** — `SCHED_ADMIN_PROXY_TLS=1` trusts `X-Forwarded-Proto: https` from the front proxy for the Secure cookie and the same-origin check.
+
+## 2026-12-26 — 0.62.1 one API key prefix (admin-api 0.8.1 / cli 0.4.1 / daemon 0.16.1)
+
+API keys now use one prefix, `sched_`, for trigger and role keys alike.
+
+- **One key format** — every key is `sched_` followed by 32 random bytes in base64url; the type moved to the `scope` field of the key record.
+- **Old keys keep working** — authentication looks up the sha256 of the whole token, so existing `sched_tk_` and `sched_ak_` keys are accepted until rotated.
+
+## 2026-12-23 — 0.62.0 task sources and manifest v1 (core 0.62.0 / storage-mongo 0.8.0 / storage-mysql 0.8.0 / storage-postgres 0.8.0 / admin-api 0.8.0 / mcp 0.8.0 / ui 1.1.0 / daemon 0.16.0 / cli 0.4.0)
+
+Task definitions can now come from external sources as `sched.manifest/v1` documents, next to `tasks.json`.
+
+- **Sources** — register http, docker, process, ssh, mcp or in-process (`internal`) sources; tasks sync by digest, with pull, manual refresh and push tokens.
+- **Runtime** — add or edit sources, schedules, ceilings, secrets and tokens without a restart; `ok` / `degraded` / `invalid` / `archived` states.
+- **Ownership** — `config` follows the manifest; schedules belong to the operator, with drift accept/reject and pinning; removed tasks become orphaned.
+- **Ceilings and secrets** — global and per-source ceilings, policy stored at runtime, write-only AES-256-GCM secret store with `secret:` refs.
+- **Surfaces** — Admin API `/api/sources`, `/api/secrets`, `/api/policy`; MCP source tools; the Sources screen and task origin filter in the UI.
+
+## 2026-12-19 — 1.0.0 admin UI on the registry (ui 1.0.0)
+
+- **Breaking:** `@schedjs/ui@1.0.0` removes the Lit web components (`<sched-*>`) and the old HTML shell. `sched-ui serve` now ships a React admin app built from the registry items: run history with filters, expandable run logs, statuses, schedule cron previews, and queue pause/resume.
+- **Migration:** install the registry items you need from `/ui` with the shadcn CLI (React and Vue bindings), or keep using `sched-ui serve --proxy` unchanged.
+- **Standalone** still binds localhost, proxies `/api/*`, serves the bundle with `Cache-Control: no-store`, and supports `?api=`, `?token=` and `?refresh=`.
+- **Embedded at a path:** relative asset URLs keep the built app working under any mount prefix.
+- **Docs:** the Admin UI page documents the four modes: standalone, embedded at a path, registry components, custom UI on the Admin API.
+
 ## 2026-12-18 — 0.61.4 follow-up fixes (core 0.61.2 / storage-mongo 0.7.1 / storage-mysql 0.7.2 / storage-postgres 0.7.1 / admin-api 0.7.2 / mcp 0.7.1 / ui 0.5.3 / daemon 0.15.2 / cli 0.3.4)
 
 - **GET /deliveries says when its run list is clipped** — rows carry `runIdsTruncated: true` past the 10 000-run cap.

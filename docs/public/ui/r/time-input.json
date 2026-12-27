@@ -1,0 +1,26 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "time-input",
+  "type": "registry:component",
+  "title": "Time input",
+  "description": "Time field with hour and minute segments, on @ui-sdk/core time-input.",
+  "dependencies": [
+    "lucide-react@1.94.0",
+    "@schedjs/ui-headless@1.0.0"
+  ],
+  "peerDependencies": [
+    "@ui-sdk/core@0.1.0-beta.25",
+    "@ui-sdk/react@0.1.0-beta.25"
+  ],
+  "registryDependencies": [],
+  "files": [
+    {
+      "path": "react/time-input.tsx",
+      "target": "components/ui/time-input.tsx",
+      "type": "registry:component",
+      "content": "/**\n * Provenance: origin=own-work, license=MIT\n * Styled time field over the @ui-sdk time-input segmented primitive.\n */\n\"use client\";\n\nimport * as React from \"react\"\n\nimport {\n  TimeInput as TimeInputPrimitive,\n  TimeInputSegment as TimeInputSegmentPrimitive,\n} from \"@ui-sdk/react/time-input\"\n\nexport { createTimeInputController } from \"@ui-sdk/react/time-input\"\n\n/* UI SDK accepts a class name or a function of state; keep both working. */\nfunction cx(...parts: Array<string | false | null | undefined>): string {\n  return parts.filter(Boolean).join(\" \");\n}\n\nfunction withClass<S>(base: string, className: string | ((state: S) => string | undefined) | undefined) {\n  return typeof className === \"function\" ? (state: S) => cx(base, className(state)) : cx(base, className)\n}\n\n/* The field look, as in Input and date-picker: one hairline variable that hover, focus and invalid change. */\nconst fieldBox =\n  \"rounded-[10px] bg-[var(--time-input-face,var(--background))] text-[13px] \" +\n  \"[--field-line:rgb(0_0_0/0.09)] dark:[--field-line:rgb(255_255_255/0.1)] \" +\n  \"shadow-[0_0_0_1px_var(--field-line),0_1px_2px_rgb(0_0_0/0.05)] dark:shadow-[0_0_0_1px_var(--field-line)] \" +\n  \"hover:[--field-line:rgb(0_0_0/0.16)] dark:hover:[--field-line:rgb(255_255_255/0.18)]\"\n\nconst fieldLook = cx(\n  fieldBox,\n  \"flex h-[var(--time-input-height,2.25rem)] w-full min-w-0 cursor-text items-center gap-0 px-3 text-muted-foreground\",\n  \"has-[input:focus-visible]:ring-[3px] has-[input:focus-visible]:ring-ring/25 has-[input:focus-visible]:[--field-line:var(--ring)] dark:has-[input:focus-visible]:[--field-line:var(--ring)]\",\n  \"data-invalid:ring-[3px] data-invalid:ring-destructive/25 data-invalid:[--field-line:var(--destructive)]\",\n  \"data-disabled:cursor-not-allowed data-disabled:bg-muted data-disabled:[--field-line:rgb(0_0_0/0.06)] dark:data-disabled:[--field-line:rgb(255_255_255/0.06)]\",\n  \"data-readonly:bg-muted/50\",\n)\n\n/* A segment you type in: hour, minute, second or AM/PM. The unit is named by the primitive. */\nconst segment =\n  \"h-full w-[1.4em] min-w-0 shrink-0 bg-transparent p-0 text-center text-[13px] leading-none font-medium \" +\n  \"data-[type=dayPeriod]:w-[3.4em] \" +\n  \"text-[color:var(--time-input-ink,var(--foreground))] tabular-nums outline-none \" +\n  \"placeholder:text-muted-foreground/50 data-disabled:cursor-not-allowed data-disabled:text-muted-foreground\"\n\n/* The colon between segments. */\nconst literal = \"px-0.5 text-[13px] leading-none text-muted-foreground select-none\"\n\nexport interface TimeInputProps {\n  /** A time like \"14:30\", or \"14:30:15\" with seconds, or null. */\n  value?: string | null;\n  defaultValue?: string | null;\n  onValueChange?: (value: string | null) => void;\n  granularity?: \"hour\" | \"minute\" | \"second\";\n  hourCycle?: 12 | 24;\n  min?: string;\n  max?: string;\n  locale?: string;\n  disabled?: boolean;\n  readOnly?: boolean;\n  required?: boolean;\n  name?: string;\n  form?: string;\n  className?: string;\n  id?: string;\n  children?: React.ReactNode | ((state: { segments: readonly { key: string; editable: boolean }[] }) => React.ReactNode);\n}\n\nfunction TimeInput({ className, children, ...props }: TimeInputProps) {\n  return (\n    <TimeInputPrimitive\n      className={withClass(fieldLook, className)}\n      {...props}\n    >\n      {children ??\n        ((state) => (\n          <>\n            {state.segments.map((item) => (\n              <TimeInputSegmentPrimitive\n                key={item.key}\n                segment={item as never}\n                className={item.editable ? segment : literal}\n              />\n            ))}\n          </>\n        ))}\n    </TimeInputPrimitive>\n  )\n}\n\nexport { TimeInput }\nexport default TimeInput\n"
+    }
+  ],
+  "docs": "https://schedjs.github.io/schedjs/docs/ui/time-input",
+  "version": "1.0.0"
+}

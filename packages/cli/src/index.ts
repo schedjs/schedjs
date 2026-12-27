@@ -11,6 +11,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { AdminApiClient, AdminApiError, type QueueState, type RunStatusFilter } from './client.js';
 import { checkWorker, renderVerdict, type ScenarioResult } from './check-worker.js';
+import { UsageError, parseCommandArgs, printJson } from './args.js';
 import { field, formatTable, humanDuration, shortTime } from './table.js';
 
 const VERSION = (() => {
@@ -60,9 +61,9 @@ function effectivePaused(s: Record<string, unknown>): string {
   return s.paused ? 'yes' : 'no';
 }
 
-const USAGE = `sched v${VERSION} — operator CLI for sched (admin API client)
+const USAGE = `sched v${VERSION} — operator CLI for sched (admin API client + local access admin)
 
-Usage: sched <command> [args] [--admin-url URL] [--api-key KEY] [--json]
+Usage: sched <command> [args] [--admin-url URL] [--api-key KEY] [--db PATH] [--json]
 
 Commands:
   status                 daemon health + queue state + task/schedule/run counts
@@ -81,9 +82,24 @@ Commands:
   check-worker <url> [--api-key KEY] [--timeout SECONDS]
                          conformance-validate an HTTP envelope worker (6 scenarios)
 
+  users add <login> --role admin|operator|viewer
+                         create a user straight in Storage (no daemon); the
+                         password is read from stdin or a hidden prompt, never argv
+  keys create --scope admin|operator|viewer|trigger:<task> --label LABEL
+              [--expires ISO | --no-expiry]
+                         mint an API key straight in Storage; the plaintext is
+                         printed ONCE (role keys default to a 90-day expiry)
+  keys list [--scope S] [--task T] [--limit N] [--offset N]
+                         list API keys (never plaintext or hash)
+  keys revoke <id>       revoke an API key (unknown id is a no-op)
+  audit prune [--before ISO]
+                         delete audit rows older than --before (default: 90 days)
+
 Global flags:
   --admin-url URL        admin API base (env: SCHED_ADMIN_URL, default ${DEFAULT_ADMIN_URL})
   --api-key KEY          admin bearer key (env: SCHED_ADMIN_KEY)
+  --db PATH              SQLite database file for users/keys/audit commands
+                         (env: SCHED_DB_PATH, default sched.db)
   --json                 machine-readable output (stable JSON contract)
   -h, --help             show this help
   -v, --version          show version
@@ -98,16 +114,22 @@ Examples:
   sched trigger sync-seller --data '{"idSeller":2}'
   sched pause --schedule sch-123
   sched check-worker http://127.0.0.1:8081 --api-key $SCHED_API_KEY
+  echo "$SCHED_PW" | sched users add alice --role admin --db sched.db
+  sched keys create --scope trigger:sync-seller --label bot --db sched.db
+  sched keys list --db sched.db --json
+  sched audit prune --before 2026-01-01T00:00:00Z --db sched.db
 
 (daemon ships as \`schedd\`; the admin api mounts at /api — the default
---admin-url already includes it. PowerShell 5.1: use pwsh or chcp 65001 for
-UTF-8 JSON pipes.)`;
-
-class UsageError extends Error {}
+--admin-url already includes it. The users/keys/audit commands open the sqlite
+file directly and work with the daemon stopped. PowerShell 5.1: use pwsh or
+chcp 65001 for UTF-8 JSON pipes.)`;
 
 interface GlobalOpts {
   adminUrl: string;
   apiKey: string | undefined;
+  dbPath: string;
+  /** True when --admin-url / --api-key were passed explicitly (not accepted by local commands). */
+  networkFlags: boolean;
   json: boolean;
   help: boolean;
   version: boolean;
@@ -118,6 +140,8 @@ function parseGlobal(argv: string[]): { global: GlobalOpts; command: string | un
   const global: GlobalOpts = {
     adminUrl: process.env.SCHED_ADMIN_URL ?? DEFAULT_ADMIN_URL,
     apiKey: process.env.SCHED_ADMIN_KEY,
+    dbPath: process.env.SCHED_DB_PATH ?? 'sched.db',
+    networkFlags: false,
     json: false,
     help: false,
     version: false,
@@ -131,6 +155,7 @@ function parseGlobal(argv: string[]): { global: GlobalOpts; command: string | un
         const v = argv[++i];
         if (v === undefined) throw new UsageError('missing value for --admin-url');
         global.adminUrl = v;
+        global.networkFlags = true;
         break;
       }
       case '--api-key': {
@@ -141,9 +166,16 @@ function parseGlobal(argv: string[]): { global: GlobalOpts; command: string | un
         if (v === undefined) throw new UsageError('missing value for --api-key');
         if (command === undefined || command !== 'check-worker') {
           global.apiKey = v;
+          global.networkFlags = true;
         } else {
           rest.push(a, v);
         }
+        break;
+      }
+      case '--db': {
+        const v = argv[++i];
+        if (v === undefined) throw new UsageError('missing value for --db');
+        global.dbPath = v;
         break;
       }
       case '--json':
@@ -171,39 +203,6 @@ function parseGlobal(argv: string[]): { global: GlobalOpts; command: string | un
   }
   const commandArgs = command === undefined ? rest : rest.slice(1);
   return { global, command, rest: commandArgs };
-}
-
-type FlagType = 'string' | 'boolean';
-type FlagSpec = Record<string, FlagType>;
-
-/** Minimal per-command flag parser. Unknown flag / missing value → UsageError. */
-function parseCommandArgs(args: string[], spec: FlagSpec): { values: Record<string, string | boolean>; positionals: string[] } {
-  const values: Record<string, string | boolean> = {};
-  const positionals: string[] = [];
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i]!;
-    if (a.startsWith('--')) {
-      const eq = a.indexOf('=');
-      const name = eq >= 0 ? a.slice(0, eq) : a;
-      const def = spec[name];
-      if (!def) throw new UsageError(`unknown option '${name}'`);
-      if (def === 'boolean') {
-        if (eq >= 0) throw new UsageError(`option '${name}' does not take a value`);
-        values[name] = true;
-      } else {
-        const v = eq >= 0 ? a.slice(eq + 1) : args[++i];
-        if (v === undefined) throw new UsageError(`missing value for ${name}`);
-        values[name] = v;
-      }
-    } else {
-      positionals.push(a);
-    }
-  }
-  return { values, positionals };
-}
-
-function printJson(body: unknown): void {
-  process.stdout.write(JSON.stringify(body, null, 2) + '\n');
 }
 
 /** GET /queue, degrading to null when the host has no queue accessor (501). */
@@ -510,6 +509,24 @@ async function main(): Promise<void> {
   if (command === undefined) {
     process.stderr.write(`sched: missing command\n\n${USAGE}`);
     process.exitCode = 2;
+    return;
+  }
+  if (command === 'users' || command === 'keys' || command === 'audit') {
+    // local access commands: straight to Storage (sqlite file), no daemon.
+    // Network credentials are meaningless here — reject them instead of ignoring.
+    if (global.networkFlags) {
+      throw new UsageError(
+        `${command}: local access commands open the sqlite database directly (--db/SCHED_DB_PATH) — --api-key/--admin-url are not accepted`,
+      );
+    }
+    // Loaded lazily so the HTTP commands stay light (no core/admin-api import).
+    const { openLocalStorage, runLocalCommand } = await import('./access.js');
+    const local = openLocalStorage(global.dbPath);
+    try {
+      await runLocalCommand(local, command, rest, global.json);
+    } finally {
+      local.close();
+    }
     return;
   }
   const client = new AdminApiClient(global.adminUrl, global.apiKey);

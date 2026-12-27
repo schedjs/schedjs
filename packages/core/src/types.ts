@@ -116,6 +116,25 @@ export interface ScheduleRecord {
    * the file); false = runtime-registered (admin API) — sync never disables it.
    */
   fileManaged?: boolean;
+  /**
+   * Who owns the firing rule (requirements:197 §5, decision:104; task:5789):
+   * `manifest` = source default, sync updates silently; `operator` = sync never
+   * writes the rule, it only reports a recommendation (accept/reject drift).
+   * Absent = `manifest`.
+   */
+  owner?: ScheduleOwner | null;
+}
+
+export type ScheduleOwner = 'manifest' | 'operator';
+
+/** Per-task ownership meta for source-imported tasks (task:5789). */
+export interface TaskMeta {
+  /** Task left its source manifest; engine does not start new runs. */
+  orphaned?: boolean;
+  /** Operator pin: sync never changes config/inputSchema/timeoutMs. */
+  pinned?: boolean;
+  /** Last accepted manifest task definition (incl. schedules[]); kept through orphaned. */
+  lastAccepted?: unknown;
 }
 
 /** A scheduled task as stored by the engine. */
@@ -177,6 +196,17 @@ export interface TaskRecord {
   disabled: boolean;
   /** Disable reason: sync clears its own ('sync') when the rule returns to the file; an 'operator' stop is never cleared. */
   disabledBy?: DisabledBy | null;
+  /**
+   * Task origin (requirements:197 §2, task:5788): `tasks.json` | `api` |
+   * `source:<source-id>`; null/absent = legacy row (treated as manual).
+   */
+  origin?: string | null;
+  /**
+   * Source-ownership meta (requirements:197 §5, §16.1, §17; task:5789):
+   * orphaned flag, operator pin and the per-task last accepted definition.
+   * Absent on manual (tasks.json/api) rows.
+   */
+  meta?: TaskMeta | null;
 }
 
 /**
@@ -317,4 +347,177 @@ export interface TriggerToken {
   expiresAt: Date | null;
   revokedAt: Date | null;
   lastUsedAt: Date | null;
+}
+
+/** Access roles (intent:81, brainstorm:296; requirements:209) — default-deny matrix. */
+export type UserRole = 'admin' | 'operator' | 'viewer';
+
+/** Admin-UI user (`users` table; requirements:210) — never stores the plaintext password. */
+export interface UserRecord {
+  id: string;
+  login: string;
+  /** scrypt string: params$salt$hash (see requirements:210). */
+  passwordHash: string;
+  role: UserRole;
+  createdAt: Date;
+  disabledAt: Date | null;
+  lastLoginAt: Date | null;
+}
+
+/** API key scope (requirements:211): one trigger task, or one role. */
+export type ApiKeyScope = 'trigger' | 'viewer' | 'operator' | 'admin';
+
+/**
+ * Unified API key (`api_keys` table; requirements:211) — trigger tokens are the
+ * `scope: 'trigger'` case. Storage keeps sha256 only; `prefix` is display-only.
+ */
+export interface ApiKeyRecord {
+  id: string;
+  label: string;
+  /** sha256 hex of the plaintext key. */
+  keyHash: string;
+  /** Display prefix (first chars of the secret); null for migrated trigger tokens. */
+  prefix: string | null;
+  scope: ApiKeyScope;
+  /** Required non-empty for scope=trigger; null for role scopes. */
+  taskName: string | null;
+  /** Owner user; null for service keys. Subject disabled → key dead. */
+  subjectUserId: string | null;
+  createdBy: string | null;
+  createdAt: Date;
+  expiresAt: Date | null;
+  revokedAt: Date | null;
+  lastUsedAt: Date | null;
+}
+
+/** Lookup result for auth (`getApiKeyByHash`): the key plus the joined owner state. */
+export interface ApiKeyLookup {
+  key: ApiKeyRecord;
+  /** True when subjectUserId points at a disabled user (join; service keys → false). */
+  subjectDisabledAt: boolean;
+}
+
+/** Server-side session (`sessions` table; requirements:210) — storage keeps sha256 of the cookie id. */
+export interface SessionRecord {
+  id: string;
+  userId: string;
+  /** sha256 hex of the cookie value. */
+  tokenHash: string;
+  createdAt: Date;
+  lastSeenAt: Date;
+  /** Absolute expiry (TTL idle is computed from lastSeenAt by auth). */
+  expiresAt: Date;
+  revokedAt: Date | null;
+  ip: string | null;
+  userAgent: string | null;
+}
+
+/** Lookup result for auth (`getSessionByHash`): session joined with the owner's login/role/disabled state. */
+export interface SessionLookup {
+  session: SessionRecord;
+  login: string;
+  role: UserRole;
+  subjectDisabledAt: boolean;
+}
+
+/**
+ * Runtime policy row (requirements:197 §6, task:5785) — ceilings live in the
+ * `policy` table, one row per policy id ('global', later 'source:<id>').
+ * `data` is the JSON ceiling document (shape owned by policy.ts).
+ */
+export interface PolicyRecord {
+  id: string;
+  data: unknown;
+  updatedAt: Date;
+}
+
+/**
+ * One row of the secret store (requirements:197 §7, §16.2; task:5786). The
+ * plaintext NEVER lands here — only the AES-256-GCM ciphertext plus meta
+ * (name, key version, who/when). `keyVersion` is bumped by master-key
+ * rotation (dual-key re-encrypt).
+ */
+export interface SecretRecord {
+  name: string;
+  /** AES-256-GCM envelope string (`v1:<iv>:<tag>:<ciphertext>`, base64 parts). */
+  ciphertext: string;
+  keyVersion: number;
+  updatedBy: string | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+/** Write-only view of a secret: everything except the ciphertext (and value). */
+export type SecretMeta = Omit<SecretRecord, 'ciphertext'>;
+
+/** Audit journal row (`source_audit` table) — mutations, sync and secret usage. */
+export interface AuditRecord {
+  id: string;
+  at: Date;
+  actor: string | null;
+  action: string;
+  sourceId: string | null;
+  taskName: string | null;
+  digestFrom: string | null;
+  digestTo: string | null;
+  /** JSON string; NEVER contains secret values (names/meta only). */
+  detail: string | null;
+}
+
+/** Input for appending an audit row; `id`/`at` are assigned by storage. */
+export type AuditEntry = Partial<Pick<AuditRecord, 'at' | 'actor' | 'sourceId' | 'taskName' | 'digestFrom' | 'digestTo' | 'detail'>> & {
+  action: string;
+};
+
+export interface AuditFilter {
+  action?: string;
+  taskName?: string;
+  sourceId?: string;
+  /** Exact actor match (uuid | key id | 'system' | 'proxy:<login>' | null — access events). */
+  actor?: string;
+  /** Inclusive lower bound on `at` (requirements:210). */
+  from?: Date;
+  /** Inclusive upper bound on `at` (requirements:210). */
+  to?: Date;
+  limit?: number;
+}
+
+/** Source lifecycle state (requirements:197 §16.1; task:5788). */
+export type SourceState = 'ok' | 'degraded' | 'invalid' | 'archived';
+
+/** Source transport type — selects the runner matrix for manifest tasks. */
+export type SourceType = 'http' | 'docker' | 'process' | 'ssh' | 'mcp' | 'internal';
+
+/**
+ * A task source row (`sources` table). Fixed columns are id/type/state/lastError;
+ * everything else (transport config, source ceiling, last digest/manifest,
+ * transport failure counter, sync bookkeeping) lives in `data` JSON.
+ */
+export interface SourceRecord {
+  id: string;
+  type: SourceType;
+  state: SourceState;
+  lastError: string | null;
+  data: Record<string, unknown>;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+/** Push token of a source (`source_tokens` table; task:5788/5791) — plaintext shown once, storage keeps sha256. */
+export interface SourceTokenRecord {
+  id: string;
+  sourceId: string;
+  label: string;
+  tokenHash: string;
+  createdAt: Date;
+  revokedAt: Date | null;
+}
+
+/** Per-task rejected drift digest (`source_task_drift` table; task:5788/5789). */
+export interface SourceTaskDriftRecord {
+  sourceId: string;
+  taskName: string;
+  digest: string;
+  rejectedBy: string | null;
+  rejectedAt: Date;
 }

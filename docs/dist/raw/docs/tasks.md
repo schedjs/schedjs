@@ -37,7 +37,8 @@ tasks are disabled.
 ```
 
 The file has three top-level blocks: `tasks` (the definitions), optional `runners`
-(sandbox ceilings, see [Runner config](#runner-config)) and optional `alerts`
+(sandbox ceilings — the **first-run seed** of the runtime ceiling policy, see
+[Runtime ceiling policy](#runtime-ceiling-policy)) and optional `alerts`
 (platform-level status webhooks — see [Self-hosting → Status alerts](self-hosting#status-alerts)).
 A programmatic `createDaemon({ alerts })` option overrides the file's `alerts` block.
 
@@ -866,10 +867,12 @@ hoisted to that schedule's `tz`.
 
 ## Runner config
 
-Config is opaque to the engine and validated per runner at load time — a bad config
+Config is opaque to the engine and validated per runner at load time — a malformed
+config (e.g. docker `config.image` missing, or `config.allowedTools` not an array)
 aborts the daemon with a clear error instead of failing at runtime. Runners opt in via
-the optional `validateConfig` hook (see [Custom runners](runners/custom)): the docker
-runner, for example, aborts startup when a task's image is outside the runner's allowlist.
+the optional `validateConfig` hook (see [Custom runners](runners/custom)). Ceiling
+(allowlist) violations are runtime policy, not a load-time abort: the run fails at
+start with `error` starting `ceiling:` — see [Runtime ceiling policy](#runtime-ceiling-policy).
 
 - **http** — `url`, `method`, `headers`, `body`, `envelope`, `data`, `auth` — see
 [HTTP runner](runners/http)
@@ -878,6 +881,179 @@ see [Docker runner](runners/docker). Note the runner-level `config.timeoutMs`
 also accepts `-1` = no container timeout (since daemon 0.11.0), mirroring the
 task-level run-deadline `-1`
 - **custom** — whatever your runner's config shape is — see [Custom runners](runners/custom)
+
+## Runtime ceiling policy
+
+Ceilings are a runtime policy stored in the `policy` table (id `global`), not a
+startup snapshot: editing the policy takes effect on the next dispatch, with no
+restart. The `runners` block in `tasks.json` is only the **first-run seed** —
+when no `policy` row exists the daemon seeds `{ runners: { <name>: allowedTools } }`
+from it; from then on storage is the source of truth and a later file change is
+**not applied**. Embedded hosts that pass an explicit `runners` override do not seed from
+the file — they keep whatever policy is in storage. A divergence between the
+file block and the stored policy is
+logged as `WARN policy-drift: …` and surfaced as the `policy-drift` flag
+(`@schedjs/core` → `readPolicyStatus(storage, fileRunners)`), never silently merged.
+
+<table>
+<thead>
+  <tr>
+    <th>
+      Ceiling
+    </th>
+    
+    <th>
+      Shape
+    </th>
+  </tr>
+</thead>
+
+<tbody>
+  <tr>
+    <td>
+      <code>
+        runners.<name>
+      </code>
+    </td>
+    
+    <td>
+      allowedTools patterns (exact or trailing-<code>
+        *
+      </code>
+      
+      ) — same matcher as before, per runner (<code>
+        http
+      </code>
+      
+       matches <code>
+        config.url
+      </code>
+      
+      , <code>
+        docker
+      </code>
+      
+       image<code>
+        @
+      </code>
+      
+      command, <code>
+        process
+      </code>
+      
+      /<code>
+        ssh
+      </code>
+      
+       command head, <code>
+        mcp
+      </code>
+      
+       <code>
+        server:tool
+      </code>
+      
+      )
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        httpBlockPrivate
+      </code>
+    </td>
+    
+    <td>
+      <code>
+        true
+      </code>
+      
+       → reject loopback/private/link-local http targets (SSRF guard, opt-in; default <code>
+        false
+      </code>
+      
+      )
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        secrets
+      </code>
+    </td>
+    
+    <td>
+      <code>
+        { pattern?: regex-source, deny?: string[] }
+      </code>
+      
+       — permitted secret names / always-denied names
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        manifest
+      </code>
+    </td>
+    
+    <td>
+      <code>
+        { maxBytes?, maxTasks? }
+      </code>
+      
+       — manifest limits
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      source ceiling
+    </td>
+    
+    <td>
+      subset of global + <code>
+        maxParallelRuns
+      </code>
+      
+      , <code>
+        timeoutMsCeiling
+      </code>
+      
+      , <code>
+        pullIntervalMs
+      </code>
+      
+      , <code>
+        degradedAfter
+      </code>
+      
+      , <code>
+        secretsAllowlist
+      </code>
+    </td>
+  </tr>
+</tbody>
+</table>
+
+Enforcement happens at **run start**: a run whose task breaks the ceiling is
+recorded `failed` with `error` starting with `ceiling:` — the runner is never
+invoked, no retry is planned, and it does not count as a source transport error.
+A malformed stored ceiling document fails closed (`ceiling: … malformed`).
+`timeoutMsCeiling` bounds an **explicit** task `timeoutMs` (an omitted value keeps
+the engine default and is not treated as a violation).
+Legacy `tasks.json`/API tasks are checked against the global ceiling only. A
+source ceiling must be a subset of global (`sourceCeilingViolations` /
+`globalChangeConflicts` — a narrowing global edit returns the conflicting source
+ids) and is enforced on import and on run once sources land.
+
+```ts
+const status = await readPolicyStatus(storage, readTasksJsonRunnersSync('tasks.json'));
+// status.global — stored ceiling (null if not initialized), status.drift — file ≠ storage
+```
 
 ## Incoming webhooks (`webhooks[]`)
 
@@ -982,3 +1158,69 @@ via the admin API — `POST /tasks` (full definition, `schedules: [...]` support
 restart). Runtime-registered tasks are **not** file-managed: sync never disables them
 (they survive live re-syncs and restarts) — remove one with `DELETE /tasks/:name`. See
 [Admin API → Runtime registration](admin-api#runtime-registration-post-tasks).
+
+## Source manifests (`sched.manifest/v1`)
+
+Tasks can also arrive from a **source** manifest instead of `tasks.json`. The
+full guide (transports, sync states, ownership, ceilings, secrets, embedded
+hosts) is on the [Task sources](sources) page. The
+manifest is a JSON document `{ schema: "sched.manifest/v1", title?, description?, tasks: [...] }`;
+`validateManifest()` in `@schedjs/core` accepts only that schema, fails fast on
+unknown fields and returns typed reasons (`schema` | `field` | `runner` |
+`refs` | `duplicate-id` | `validate-config`).
+
+- **Task ids** are slugs (`[a-z0-9._-]+`), unique in the manifest; imported task
+names are `<source-id>:<task-id>` (a colon is reserved for source tasks).
+- **Runner matrix** per source type: `http→http`, `docker→docker`,
+`process→process`, `ssh→ssh`, `internal→internal`; an `mcp` source always runs
+`mcp` and must not declare a `runner` field.
+- **Secrets**: config strings may reference `secret:<name>` only — `env:` refs
+and malformed ref-looking values are rejected (`reason=refs`). Runner
+`validateConfig` runs on shape-neutral placeholders, never on secret values.
+- **Digest**: `sha256` of the canonical JSON of the normalized manifest (keys
+sorted recursively, no whitespace) — the idempotency key for sync (the same
+digest is a no-op; a changed one is a diff).
+- **Sync states** (`syncSource` / `createSourceSyncService`): a validation error
+puts the source in `invalid` with `lastError` (the transport counter and the
+last good manifest stay untouched, no degraded alert); a transport error bumps
+the consecutive counter and after N (source ceiling `degradedAfter`, default 3)
+turns the source `degraded` with an alert + WARN; any successful valid sync
+returns it to `ok`, clears the counter/`lastError`. A repeated digest while
+healthy is a zero-write no-op. Tasks are imported as `<source-id>:<id>` with
+`origin=source:<source-id>` (ceiling violations are skipped and reported; a
+name clash with a foreign origin is never overwritten), and `tasks.json`/API
+names with `:` are rejected. The daemon runs the per-source pull loop when
+given a `sourceFetcher` (`sourcePullTickMs`, default 60 s tick, per-source
+interval from the source ceiling, default 5 min).
+- **Ownership** (`task.meta`, `schedule.owner`; task:5789): the manifest owns
+`config`/`inputSchema`/`timeoutMs` — sync applies them silently (audit). A
+task `meta.pinned` holds those three fields and reports drift; accepting the
+recommendation applies them and clears the pin, rejecting records
+`drift_rejected[digest]` (`source_task_drift`) so drift stays hidden until a
+new manifest digest. `schedule.owner=manifest` updates the firing rule
+silently; `owner=operator` holds it and shows the recommendation (accept
+applies and keeps `owner=operator`, reject hides per digest). An operator
+edit (or a new imperative schedule) via `POST`/`PATCH /schedules` on a source
+task sets `owner=operator` (audit `source.task.schedule_operator`), so the
+next pull never reverts the host's schedule change. Drift is
+compared against the per-task last accepted definition
+(`meta.lastAccepted`, including `schedules[]`). A task missing from the
+manifest becomes `meta.orphaned` — schedules keep `enabled`/`paused`/`owner`
+exactly as the operator left them, the engine starts no new runs (a running
+run finishes, a queued slot does not start); returning to the manifest clears
+`orphaned` without auto-enabling. `deleteSource` is soft (`archived` +
+orphaned tasks) with explicit `purgeTasks`/`purgeSourceTask`; re-registering
+the same source id revives it and picks its tasks up again.
+- **Manifest transports** (`createManifestFetcher`, `src/manifest-transports/`;
+task:5790): one fetcher per source type — `http` GETs `data.url` with
+ETag/If-None-Match (304 reuses the cached manifest → no-op); `docker` reads
+`/sched/manifest.json` via `docker run --rm <image> cat` (`data.pull` pulls
+the tag first); `process` reads `data.file` or the stdout of `data.command`;
+`ssh` runs `cat <data.file>` (or `data.command`) with env-ref auth
+(`keyFromEnv`/`passwordFromEnv`) and host-key pins; `mcp` maps `tools/list`
+to tasks (`id` = tool name, `config = { server, tool }`, `inputSchema`,
+no `runner` field); `internal` calls the host's in-process provider
+(`data.provider` or source id). The daemon uses `createManifestFetcher()` by
+default (override `sourceFetcher` to plug internal providers). Any transport
+failure rejects the fetch → `syncSource` counts it as transport (never
+`invalid`).

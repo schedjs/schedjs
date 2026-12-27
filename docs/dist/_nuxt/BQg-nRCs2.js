@@ -1,0 +1,1 @@
+import{n as e}from"./BpQH8Ho1.js";import{b as t,mt as n}from"./B4b-2GOK.js";import{t as r}from"./BDNMzG2s2.js";var i=e({default:()=>s}),a={};function o(e,r){return n(),t(`div`)}var s=Object.assign(r(a,[[`render`,o]]),{__name:`AssistantChat`});export{i as n,s as t};

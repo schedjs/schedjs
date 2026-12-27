@@ -1,0 +1,44 @@
+{
+  "name": "tooltip",
+  "type": "registry:component",
+  "title": "Tooltip",
+  "description": "A short hint that appears on hover or keyboard focus, with arrow and shortcut parts.",
+  "docs": "https://schedjs.github.io/schedjs/docs/ui/tooltip",
+  "version": "1.0.0",
+  "records": {
+    "react": {
+      "dependencies": [
+        "lucide-react@1.94.0",
+        "@schedjs/ui-headless@1.0.0"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/react@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "react/tooltip.tsx",
+          "target": "components/ui/tooltip.tsx"
+        }
+      ]
+    },
+    "vue": {
+      "dependencies": [
+        "@lucide/vue@1.94.0",
+        "@schedjs/ui-headless@1.0.0"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/vue@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "vue/tooltip.vue",
+          "target": "components/ui/tooltip.vue"
+        }
+      ]
+    }
+  }
+}

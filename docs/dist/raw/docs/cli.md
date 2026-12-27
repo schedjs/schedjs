@@ -458,15 +458,139 @@ schedd [--tasks tasks.json] [--db sched.db] [--lock-ttl SECONDS]
     </td>
     
     <td>
-      Bearer key for the admin API/UI. Unset → API open (bind private host!). With a key set, the web UI accepts it via the <strong>
-        admin key
-      </strong>
+      Bearer key for the admin API/UI (mode <code>
+        both
+      </code>
       
-       field in the header (saved to localStorage) or <code>
+      ; the web UI takes it via <code>
         ?token=…
       </code>
       
-       on the shell URL
+       on the shell URL, or sign in with a user login/password from <code>
+        sched users add
+      </code>
+      
+      ). Empty string = unset
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        SCHED_ADMIN_PROXY_TLS
+      </code>
+    </td>
+    
+    <td>
+      <code>
+        1
+      </code>
+      
+       = a TLS-terminating reverse proxy sits in front: trust <code>
+        X-Forwarded-Proto: https
+      </code>
+      
+       for the <code>
+        Secure
+      </code>
+      
+       cookie flag and the CSRF expected origin (<code>
+        https://host
+      </code>
+      
+      ). Needed for cookie login behind traefik/nginx
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        SCHED_AUTH_MODE
+      </code>
+    </td>
+    
+    <td>
+      Auth mode when <code>
+        SCHED_ADMIN_KEY
+      </code>
+      
+       is unset: <code>
+        users
+      </code>
+      
+       | <code>
+        keys
+      </code>
+      
+       | <code>
+        both
+      </code>
+      
+       | <code>
+        trusted-proxy
+      </code>
+      
+       | <code>
+        none
+      </code>
+      
+      . Unset → <code>
+        none
+      </code>
+      
+       with a warning (open API). Invalid value fails startup
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        SCHED_TRUSTED_PROXY_SECRET
+      </code>
+    </td>
+    
+    <td>
+      HMAC secret for <code>
+        trusted-proxy
+      </code>
+      
+       mode (required in that mode; rotate to revoke trust)
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        SCHED_TRUSTED_PROXY_CIDRS
+      </code>
+    </td>
+    
+    <td>
+      Comma-separated source CIDR allowlist for <code>
+        trusted-proxy
+      </code>
+      
+       (required; IPv4/IPv6)
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        SCHED_TRUSTED_PROXY_HEADER
+      </code>
+    </td>
+    
+    <td>
+      Header carrying the signed identity payload (default <code>
+        x-sched-proxy
+      </code>
+      
+      ; signature in <code>
+        <header>-signature
+      </code>
+      
+      )
     </td>
   </tr>
   
@@ -825,9 +949,9 @@ Then the admin api answers on [http://127.0.0.1:8080/api/](http://127.0.0.1:8080
 # Operator CLI — `sched`
 
 `@schedjs/cli` — a thin projection of the admin REST API ([Admin API](admin-api)):
-status, runs, tasks, schedules, trigger, pause/resume. Zero dependencies
-(`node:fetch` only); the daemon stays the single owner of state. Machine output
-is `--json`; tables are for TTY eyes only.
+status, runs, tasks, schedules, trigger, pause/resume — plus the local access
+commands (`users add`, `keys create|list|revoke`, `audit prune`) that talk to
+SQLite Storage directly. Machine output is `--json`; tables are for TTY eyes only.
 
 ## Install
 
@@ -838,7 +962,7 @@ npm install -g @schedjs/cli
 ## Usage
 
 ```text
-sched <command> [args] [--admin-url URL] [--api-key KEY] [--json]
+sched <command> [args] [--admin-url URL] [--api-key KEY] [--db PATH] [--json]
 
 Commands:
   status                   daemon health + queue state + task/schedule/run counts
@@ -852,6 +976,12 @@ Commands:
   pause <task> | pause --schedule <id>
   resume <task> | resume --schedule <id>
   check-worker <url> [--api-key KEY] [--timeout SECONDS]
+  users add <login> --role admin|operator|viewer
+  keys create --scope admin|operator|viewer|trigger:<task> --label LABEL
+              [--expires ISO | --no-expiry]
+  keys list [--scope S] [--task T] [--limit N] [--offset N]
+  keys revoke <id>
+  audit prune [--before ISO]
 ```
 
 `runs` filters: `task`, `status`, `limit`, `offset` plus the R4 window
@@ -939,6 +1069,42 @@ Global flags:
   <tr>
     <td>
       <code>
+        --db PATH
+      </code>
+    </td>
+    
+    <td>
+      <code>
+        SCHED_DB_PATH
+      </code>
+    </td>
+    
+    <td>
+      <code>
+        sched.db
+      </code>
+    </td>
+    
+    <td>
+      SQLite database file for <code>
+        users
+      </code>
+      
+      /<code>
+        keys
+      </code>
+      
+      /<code>
+        audit
+      </code>
+      
+       (local commands, no daemon)
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
         --json
       </code>
     </td>
@@ -1017,6 +1183,172 @@ bounded failed-runs fetch, and lists the five soonest `nextRunAt` schedules. The
 queue line is `queue: active` or `queue: paused (since …, start-paused)` — the
 `start-paused` marker distinguishes a `SCHED_START_PAUSED` boot freeze from an
 operator pause. A host without a queue accessor prints `queue: n/a`.
+
+## Local access commands (no daemon)
+
+`users`, `keys` and `audit` open the SQLite database directly (`--db` /
+`SCHED_DB_PATH`, default `sched.db`) and never call the admin API — they work
+with the daemon stopped. Bootstrap a fresh install (create the first admin) or
+break-glass when the daemon is down. Rules match the HTTP routes: the same
+validation, scrypt password hashing, key scheme, 90-day role-key TTL and audit
+events (`user.create`, `key.issue`, `key.revoke`).
+
+```bash
+# password from stdin (or a hidden prompt on a TTY) — NEVER in argv
+echo "$SCHED_PW" | sched users add alice --role admin --db sched.db
+
+sched keys create --scope trigger:sync-seller --label bot --db sched.db
+sched keys create --scope viewer --label ci --no-expiry --db sched.db
+sched keys list --db sched.db --json
+sched keys revoke <id> --db sched.db
+sched audit prune --before 2026-01-01T00:00:00Z --db sched.db
+```
+
+<table>
+<thead>
+  <tr>
+    <th>
+      Command
+    </th>
+    
+    <th>
+      Behavior
+    </th>
+  </tr>
+</thead>
+
+<tbody>
+  <tr>
+    <td>
+      <code>
+        users add <login> --role admin|operator|viewer
+      </code>
+    </td>
+    
+    <td>
+      Login <code>
+        ^[a-z0-9._-]{3,64}$
+      </code>
+      
+       or an email address (max 254 chars), password ≥ 12 chars, duplicate login → error. The password is read from stdin or an interactive hidden prompt; passing it in argv is a usage error (exit 2). Never echoed or logged
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        keys create --scope … --label …
+      </code>
+    </td>
+    
+    <td>
+      Scope <code>
+        admin|operator|viewer|trigger:<task>
+      </code>
+      
+      . Role keys default to a 90-day expiry; <code>
+        --expires ISO
+      </code>
+      
+       sets it explicitly; <code>
+        --no-expiry
+      </code>
+      
+       (local operator = storage owner) stores <code>
+        expiresAt = null
+      </code>
+      
+       and audits <code>
+        noExpiry: true
+      </code>
+      
+      . The plaintext (<code>
+        sched_…
+      </code>
+      
+      ) is printed <strong>
+        once
+      </strong>
+      
+      ; Storage keeps only its sha256. <code>
+        trigger:<task>
+      </code>
+      
+       also dual-writes the legacy <code>
+        trigger_tokens
+      </code>
+      
+       row
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        keys list [--scope S] [--task T] [--limit N] [--offset N]
+      </code>
+    </td>
+    
+    <td>
+      Keys ordered by id ASC — never plaintext or key hash. <code>
+        --json
+      </code>
+      
+       → <code>
+        { keys: [...] }
+      </code>
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        keys revoke <id>
+      </code>
+    </td>
+    
+    <td>
+      Sets <code>
+        revokedAt
+      </code>
+      
+       (instant on the next request); unknown id is a no-op success (<code>
+        revoked: false
+      </code>
+      
+      ). Audit <code>
+        key.revoke
+      </code>
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        audit prune [--before ISO]
+      </code>
+    </td>
+    
+    <td>
+      Deletes audit rows strictly older than <code>
+        --before
+      </code>
+      
+      ; default retention is <strong>
+        90 days
+      </strong>
+      
+      . <code>
+        --json
+      </code>
+      
+       → <code>
+        { ok, deleted, before }
+      </code>
+    </td>
+  </tr>
+</tbody>
+</table>
 
 ## PowerShell note
 

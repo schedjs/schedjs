@@ -1,0 +1,27 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "cron-field",
+  "type": "registry:component",
+  "title": "Cron field",
+  "description": "Cron expression field with validation, human-readable description and upcoming runs.",
+  "dependencies": [
+    "@lucide/vue@1.94.0",
+    "@schedjs/ui-headless@1.0.0",
+    "cron-parser@5.10.0"
+  ],
+  "peerDependencies": [
+    "@ui-sdk/core@0.1.0-beta.25",
+    "@ui-sdk/vue@0.1.0-beta.25"
+  ],
+  "registryDependencies": [],
+  "files": [
+    {
+      "path": "vue/cron-field.vue",
+      "target": "components/ui/cron-field.vue",
+      "type": "registry:component",
+      "content": "<!--\n  Provenance: origin=own-work, license=MIT\n-->\n<script setup lang=\"ts\">\nimport { computed, ref } from \"vue\";\nimport { Field, FieldDescription, FieldError, FieldLabel } from \"@ui-sdk/vue/field\";\nimport { Input } from \"@ui-sdk/vue/input\";\nimport { describeCron, nextRuns, validateCron } from \"@schedjs/ui-headless\";\n\nexport interface Props {\n  value?: string;\n  defaultValue?: string;\n  timezone?: string;\n  count?: number;\n  disabled?: boolean;\n  error?: string;\n  loading?: boolean;\n  label?: string;\n}\n\nconst props = withDefaults(defineProps<Props>(), {\n  defaultValue: \"*/15 * * * *\",\n  timezone: \"UTC\",\n  count: 3,\n  disabled: false,\n  loading: false,\n  label: \"Cron expression\",\n});\n\nconst emit = defineEmits<{\n  (event: \"update:value\", value: string): void;\n  (event: \"change\", value: string): void;\n}>();\n\nconst internal = ref(props.value ?? props.defaultValue);\nconst current = computed(() => props.value ?? internal.value);\nconst empty = computed(() => current.value.trim().length === 0);\n\nfunction handleChange(next: string, _details?: unknown) {\n  if (props.value === undefined) internal.value = next;\n  emit(\"update:value\", next);\n  emit(\"change\", next);\n}\n\nconst validation = computed(() =>\n  props.loading || empty.value ? null : validateCron(current.value, { timezone: props.timezone }),\n);\nconst fieldError = computed(\n  () => props.error ?? (validation.value && !validation.value.ok ? validation.value.error : undefined),\n);\nconst description = computed(() =>\n  props.loading\n    ? \"Loading schedule…\"\n    : empty.value\n      ? \"Enter a cron expression.\"\n      : validation.value?.ok\n        ? describeCron(current.value)\n        : \"\",\n);\nconst runs = computed(() => {\n  if (props.loading || props.error || empty.value || !validation.value?.ok) return [];\n  try {\n    return nextRuns(current.value, { count: props.count, timezone: props.timezone });\n  } catch {\n    return [];\n  }\n});\n\nfunction formatRun(date: Date): string {\n  try {\n    return new Intl.DateTimeFormat(\"en-GB\", {\n      timeZone: props.timezone,\n      dateStyle: \"medium\",\n      timeStyle: \"short\",\n    }).format(date);\n  } catch {\n    return date.toISOString();\n  }\n}\n</script>\n\n<template>\n  <div\n    class=\"sched-cron-field flex flex-col gap-2\"\n    :data-state=\"loading ? 'loading' : fieldError ? 'error' : empty ? 'empty' : disabled ? 'disabled' : 'ready'\"\n  >\n    <Field name=\"cron\" class=\"flex flex-col gap-1.5\" :invalid=\"fieldError ? true : undefined\" :disabled=\"disabled\">\n      <FieldLabel class=\"text-sm font-medium leading-none\">{{ label }}</FieldLabel>\n      <Input\n        class=\"rounded-md border border-input bg-background px-3 py-1.5 font-mono text-sm text-foreground\"\n        :value=\"current\"\n        placeholder=\"*/15 * * * *\"\n        :disabled=\"disabled\"\n        @value-change=\"handleChange\"\n      />\n      <FieldDescription class=\"text-sm text-muted-foreground\">{{ description }}</FieldDescription>\n      <FieldError v-if=\"fieldError\" class=\"text-sm text-destructive\" match>{{ fieldError }}</FieldError>\n    </Field>\n    <p v-if=\"loading\" class=\"text-sm text-muted-foreground\" role=\"status\">Loading schedule…</p>\n    <ul v-else-if=\"runs.length > 0\" class=\"sched-cron-field-runs flex flex-col gap-1 text-sm text-muted-foreground\" aria-label=\"Upcoming runs\">\n      <li v-for=\"date in runs\" :key=\"date.toISOString()\">{{ formatRun(date) }}</li>\n    </ul>\n  </div>\n</template>\n"
+    }
+  ],
+  "docs": "https://schedjs.github.io/schedjs/docs/ui/cron-field",
+  "version": "1.0.0"
+}

@@ -1,0 +1,26 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "field",
+  "type": "registry:component",
+  "title": "Field",
+  "description": "Form field parts: label, control, description, error and field set/group.",
+  "dependencies": [
+    "@lucide/vue@1.94.0",
+    "@schedjs/ui-headless@1.0.0"
+  ],
+  "peerDependencies": [
+    "@ui-sdk/core@0.1.0-beta.25",
+    "@ui-sdk/vue@0.1.0-beta.25"
+  ],
+  "registryDependencies": [],
+  "files": [
+    {
+      "path": "vue/field.vue",
+      "target": "components/ui/field.vue",
+      "type": "registry:component",
+      "content": "<!--\n  Provenance: origin=own-work, license=MIT\n  Adapted from keyframery.com (MIT): registry/components/keyframery/field.tsx\n-->\n<script lang=\"ts\">\nimport { defineComponent, h, type Component } from \"vue\";\nimport {\n  Field as FieldPart,\n  FieldControl as FieldControlPart,\n  FieldDescription as FieldDescriptionPart,\n  FieldError as FieldErrorPart,\n  FieldGroup as FieldGroupPart,\n  FieldLabel as FieldLabelPart,\n  FieldLegend as FieldLegendPart,\n  FieldSet as FieldSetPart,\n} from \"@ui-sdk/vue/field\";\n\nexport { useFieldControl } from \"@ui-sdk/vue/field\";\n\nfunction cx(...parts: Array<string | false | null | undefined>): string {\n  return parts.filter(Boolean).join(\" \");\n}\n\nconst FIELD_BOX =\n  \"h-9 w-full min-w-0 rounded-[10px] bg-background px-3 text-[13px] text-foreground \" +\n  \"outline-0 outline-ring aria-invalid:outline-destructive \" +\n  \"shadow-[0_0_0_1px_var(--input-line,var(--input)),0_1px_2px_rgb(0_0_0/0.05)] \" +\n  \"hover:[--input-line:var(--muted-foreground)] placeholder:text-muted-foreground \" +\n  \"focus-visible:outline-[3px] focus-visible:outline-ring/30 focus-visible:[--input-line:var(--ring)] \" +\n  \"aria-invalid:[--input-line:var(--destructive)] aria-invalid:focus-visible:outline-destructive/30 \" +\n  \"disabled:cursor-not-allowed disabled:bg-muted disabled:text-muted-foreground\";\n\nfunction wrap(name: string, part: Component, base: string) {\n  return defineComponent({\n    name,\n    setup(_, { attrs, slots }) {\n      return () =>\n        h(\n          part as never,\n          {\n            ...attrs,\n            class: cx(base, (attrs as { class?: string }).class),\n          },\n          slots,\n        );\n    },\n  });\n}\n\nexport const Field = wrap(\"Field\", FieldPart as never, \"sched-field flex min-w-0 flex-col gap-1.5\");\nexport const FieldLabel = wrap(\n  \"FieldLabel\",\n  FieldLabelPart as never,\n  \"w-fit text-[13px] leading-4 font-medium text-foreground data-disabled:opacity-50\",\n);\nexport const FieldControl = wrap(\"FieldControl\", FieldControlPart as never, `sched-field-control ${FIELD_BOX}`);\nexport const FieldDescription = wrap(\n  \"FieldDescription\",\n  FieldDescriptionPart as never,\n  \"text-xs leading-4 text-muted-foreground data-disabled:opacity-50\",\n);\nexport const FieldError = wrap(\"FieldError\", FieldErrorPart as never, \"text-xs leading-4 font-medium text-destructive\");\nexport const FieldSet = wrap(\"FieldSet\", FieldSetPart as never, \"m-0 flex min-w-0 flex-col gap-4 border-0 p-0\");\nexport const FieldLegend = wrap(\n  \"FieldLegend\",\n  FieldLegendPart as never,\n  \"float-left w-full p-0 text-[15px] leading-5 font-semibold tracking-tight text-foreground\",\n);\nexport const FieldGroup = wrap(\"FieldGroup\", FieldGroupPart as never, \"flex min-w-0 flex-col gap-4\");\n\nexport default Field;\n</script>\n"
+    }
+  ],
+  "docs": "https://schedjs.github.io/schedjs/docs/ui/field",
+  "version": "1.0.0"
+}

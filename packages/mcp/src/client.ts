@@ -51,9 +51,11 @@ export class AdminApiClient {
       ...(reqBody !== undefined ? { body: JSON.stringify(reqBody) } : {}),
     });
     if (res.status === 204) return undefined as T;
-    const body = (await res.json().catch(() => null)) as { error?: string } | null;
+    const body = (await res.json().catch(() => null)) as { error?: string; conflicts?: string[] } | null;
     if (!res.ok) {
-      throw new AdminApiError(res.status, body?.error ?? `admin api responded ${res.status}`);
+      const base = body?.error ?? `admin api responded ${res.status}`;
+      const conflicts = Array.isArray(body?.conflicts) && body.conflicts.length > 0 ? `: ${body.conflicts.join(', ')}` : '';
+      throw new AdminApiError(res.status, `${base}${conflicts}`);
     }
     return body as T;
   }
@@ -218,5 +220,94 @@ export class AdminApiClient {
     const qs = params.toString();
     const body = await this.req<{ deliveries: Array<Record<string, unknown>> }>('GET', `/deliveries${qs ? `?${qs}` : ''}`);
     return body.deliveries;
+  }
+
+  // --- sources / secrets / policy (task:5792) ---
+
+  async listSources(): Promise<Array<Record<string, unknown>>> {
+    const body = await this.req<{ sources: Array<Record<string, unknown>> }>('GET', '/sources');
+    return body.sources;
+  }
+
+  async getSource(sourceId: string): Promise<Record<string, unknown>> {
+    const body = await this.req<{ source: Record<string, unknown> }>('GET', `/sources/${encodeURIComponent(sourceId)}`);
+    return body.source;
+  }
+
+  async createSource(payload: { id: string; type: string; data?: Record<string, unknown>; ceiling?: Record<string, unknown> }): Promise<Record<string, unknown>> {
+    const body = await this.req<{ source: Record<string, unknown> }>('POST', '/sources', payload);
+    return body.source;
+  }
+
+  async updateSource(sourceId: string, patch: { data?: Record<string, unknown>; ceiling?: Record<string, unknown> | null; type?: string }): Promise<Record<string, unknown>> {
+    const body = await this.req<{ source: Record<string, unknown> }>('PATCH', `/sources/${encodeURIComponent(sourceId)}`, patch);
+    return body.source;
+  }
+
+  async deleteSource(sourceId: string, purgeTasks = false): Promise<Record<string, unknown>> {
+    return this.req<Record<string, unknown>>(
+      'DELETE',
+      `/sources/${encodeURIComponent(sourceId)}${purgeTasks ? '?purgeTasks=true' : ''}`,
+    );
+  }
+
+  async refreshSource(sourceId: string): Promise<Record<string, unknown>> {
+    return this.req<Record<string, unknown>>('POST', `/sources/${encodeURIComponent(sourceId)}/refresh`);
+  }
+
+  async listSourceTasks(sourceId: string): Promise<Array<Record<string, unknown>>> {
+    const body = await this.req<{ tasks: Array<Record<string, unknown>> }>(
+      'GET',
+      `/sources/${encodeURIComponent(sourceId)}/tasks`,
+    );
+    return body.tasks;
+  }
+
+  async acceptSourceDrift(sourceId: string, taskId: string): Promise<Record<string, unknown>> {
+    const body = await this.req<{ task: Record<string, unknown> }>(
+      'POST',
+      `/sources/${encodeURIComponent(sourceId)}/tasks/${encodeURIComponent(taskId)}/accept`,
+    );
+    return body.task;
+  }
+
+  async rejectSourceDrift(sourceId: string, taskId: string): Promise<Record<string, unknown>> {
+    return this.req<Record<string, unknown>>(
+      'POST',
+      `/sources/${encodeURIComponent(sourceId)}/tasks/${encodeURIComponent(taskId)}/reject`,
+    );
+  }
+
+  async pinSourceTask(sourceId: string, taskId: string): Promise<Record<string, unknown>> {
+    const body = await this.req<{ task: Record<string, unknown> }>(
+      'POST',
+      `/sources/${encodeURIComponent(sourceId)}/tasks/${encodeURIComponent(taskId)}/pin`,
+    );
+    return body.task;
+  }
+
+  async unpinSourceTask(sourceId: string, taskId: string): Promise<Record<string, unknown>> {
+    const body = await this.req<{ task: Record<string, unknown> }>(
+      'DELETE',
+      `/sources/${encodeURIComponent(sourceId)}/tasks/${encodeURIComponent(taskId)}/pin`,
+    );
+    return body.task;
+  }
+
+  async listSecrets(): Promise<Array<Record<string, unknown>>> {
+    const body = await this.req<{ secrets: Array<Record<string, unknown>> }>('GET', '/secrets');
+    return body.secrets;
+  }
+
+  async setSecret(name: string, value: string): Promise<Record<string, unknown>> {
+    return this.req<Record<string, unknown>>('PUT', `/secrets/${encodeURIComponent(name)}`, { value });
+  }
+
+  async getPolicy(): Promise<Record<string, unknown>> {
+    return this.req<Record<string, unknown>>('GET', '/policy');
+  }
+
+  async setPolicy(global: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.req<Record<string, unknown>>('PUT', '/policy', { global });
   }
 }

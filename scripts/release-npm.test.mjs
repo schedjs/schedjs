@@ -19,12 +19,13 @@ const WS = [
   { name: '@schedjs/storage-mongo', version: '0.5.1', dir: 'packages/storage-mongo' },
 ];
 
-// Полный workspace (девять пакетов scope) — для проверки «ничего не пропущено».
+// Полный workspace (десять пакетов scope) — для проверки «ничего не пропущено».
 const FULL_WS = [
   ...WS,
   { name: '@schedjs/storage-mysql', version: '0.4.2', dir: 'packages/storage-mysql' },
   { name: '@schedjs/storage-postgres', version: '0.4.2', dir: 'packages/storage-postgres' },
   { name: '@schedjs/ui', version: '0.3.1', dir: 'packages/ui' },
+  { name: '@schedjs/ui-headless', version: '1.0.0', dir: 'packages/ui-headless' },
 ];
 
 describe('planWave', () => {
@@ -86,10 +87,27 @@ describe('planWave', () => {
     expect(plan.publish.every((p) => p.name.startsWith('@schedjs/'))).toBe(true);
   });
 
-  it('PUBLISH_ORDER — все девять пакетов scope, порядок стабилен', () => {
-    expect(PUBLISH_ORDER).toHaveLength(9);
+  it('private-пакеты (§admin-ui, §ui-registry) в план не попадают', () => {
+    const plan = planWave(
+      [
+        ...FULL_WS,
+        { name: '@schedjs/admin-ui', version: '1.0.0', dir: 'apps/admin', private: true },
+        { name: '@schedjs/ui-registry', version: '1.0.0', dir: 'packages/registry', private: true },
+      ],
+      {},
+    );
+    const names = plan.publish.map((p) => p.name);
+    expect(names).toEqual([...PUBLISH_ORDER]);
+    expect(names).not.toContain('@schedjs/admin-ui');
+    expect(names).not.toContain('@schedjs/ui-registry');
+  });
+
+  it('PUBLISH_ORDER — все десять пакетов scope, порядок стабилен', () => {
+    expect(PUBLISH_ORDER).toHaveLength(10);
     expect(PUBLISH_ORDER[0]).toBe('@schedjs/core');
     expect(PUBLISH_ORDER.at(-1)).toBe('@schedjs/cli');
+    // ui-headless нужен registry-items раньше, чем ui (пины в docs/ui/*.md)
+    expect(PUBLISH_ORDER.indexOf('@schedjs/ui-headless')).toBeLessThan(PUBLISH_ORDER.indexOf('@schedjs/ui'));
   });
 });
 

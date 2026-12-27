@@ -1,0 +1,44 @@
+{
+  "name": "date-picker",
+  "type": "registry:component",
+  "title": "Date picker",
+  "description": "Date field with a typed date, a calendar popup, clear and presets.",
+  "docs": "https://schedjs.github.io/schedjs/docs/ui/date-picker",
+  "version": "1.0.0",
+  "records": {
+    "react": {
+      "dependencies": [
+        "lucide-react@1.94.0",
+        "@schedjs/ui-headless@1.0.0"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/react@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "react/date-picker.tsx",
+          "target": "components/ui/date-picker.tsx"
+        }
+      ]
+    },
+    "vue": {
+      "dependencies": [
+        "@lucide/vue@1.94.0",
+        "@schedjs/ui-headless@1.0.0"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/vue@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "vue/date-picker.vue",
+          "target": "components/ui/date-picker.vue"
+        }
+      ]
+    }
+  }
+}

@@ -18,6 +18,7 @@ async function start() {
   const api = createAdminApi({
     engine: { triggerTask: async () => null, retryRun: async () => null, cancelRun: async () => null } as never,
     storage,
+    auth: { mode: 'none' },
   });
   const port = await api.listen(0);
   closers.push(() => api.close());
@@ -73,7 +74,7 @@ describe('MCP webhooks/tokens/deliveries tools (task:5564)', () => {
     const fake = new Proxy(
       {},
       {
-        get: () => async () => ({}),
+        get: (_t, prop) => async () => (String(prop).startsWith('list') ? [] : {}),
       },
     ) as AdminApiClient;
     const sample: Record<string, unknown> = {
@@ -86,6 +87,11 @@ describe('MCP webhooks/tokens/deliveries tools (task:5564)', () => {
       runId: 'r1',
       webhookId: 'w1',
       tokenId: 't1',
+      id: 'src1',
+      sourceId: 'src1',
+      taskId: 't1',
+      type: 'http',
+      policy: {},
       schedule: { interval: '1h' },
     };
     for (const def of TOOL_DEFS) {

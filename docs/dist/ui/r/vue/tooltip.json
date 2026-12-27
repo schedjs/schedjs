@@ -1,0 +1,26 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "tooltip",
+  "type": "registry:component",
+  "title": "Tooltip",
+  "description": "A short hint that appears on hover or keyboard focus, with arrow and shortcut parts.",
+  "dependencies": [
+    "@lucide/vue@1.94.0",
+    "@schedjs/ui-headless@1.0.0"
+  ],
+  "peerDependencies": [
+    "@ui-sdk/core@0.1.0-beta.25",
+    "@ui-sdk/vue@0.1.0-beta.25"
+  ],
+  "registryDependencies": [],
+  "files": [
+    {
+      "path": "vue/tooltip.vue",
+      "target": "components/ui/tooltip.vue",
+      "type": "registry:component",
+      "content": "<!--\n  Provenance: origin=own-work, license=MIT\n  Adapted from keyframery.com (MIT): registry/components/keyframery/tooltip.tsx\n-->\n<script lang=\"ts\">\nimport { defineComponent, h, type PropType } from \"vue\";\nimport {\n  Tooltip as TooltipPart,\n  TooltipArrow as TooltipArrowPart,\n  TooltipContent as TooltipContentPart,\n  TooltipShortcut as TooltipShortcutPart,\n  TooltipTrigger as TooltipTriggerPart,\n} from \"@ui-sdk/vue/tooltip\";\n\nexport { createTooltipController } from \"@ui-sdk/vue/tooltip\";\n\nfunction cx(...parts: Array<string | false | null | undefined>): string {\n  return parts.filter(Boolean).join(\" \");\n}\n\nexport const Tooltip = defineComponent({\n  name: \"Tooltip\",\n  setup(_, { attrs, slots }) {\n    return () => h(TooltipPart, attrs, slots);\n  },\n});\n\nexport const TooltipTrigger = defineComponent({\n  name: \"TooltipTrigger\",\n  setup(_, { attrs, slots }) {\n    return () =>\n      h(\n        TooltipTriggerPart,\n        {\n          ...attrs,\n          class: cx(\n            \"outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background\",\n            (attrs as { class?: string }).class,\n          ),\n        },\n        slots,\n      );\n  },\n});\n\nexport const TooltipContent = defineComponent({\n  name: \"TooltipContent\",\n  props: {\n    sideOffset: { type: Number, default: 6 },\n    className: { type: String as PropType<string>, default: undefined },\n  },\n  setup(props, { attrs, slots }) {\n    return () =>\n      h(\n        TooltipContentPart,\n        {\n          ...attrs,\n          sideOffset: props.sideOffset,\n          class: cx(\n            \"sched-tooltip m-0 flex max-w-64 items-center gap-2 rounded-lg border-0 bg-foreground px-2 py-1.5 text-xs leading-4 font-medium text-background outline-none\",\n            \"shadow-[0_1px_2px_rgb(0_0_0/0.12),0_6px_16px_-4px_rgb(0_0_0/0.24)]\",\n            props.className,\n            (attrs as { class?: string }).class,\n          ),\n        },\n        slots,\n      );\n  },\n});\n\nexport const TooltipArrow = defineComponent({\n  name: \"TooltipArrow\",\n  setup(_, { attrs, slots }) {\n    return () =>\n      h(\n        TooltipArrowPart,\n        { ...attrs, class: cx(\"pointer-events-none fill-foreground text-foreground\", (attrs as { class?: string }).class) },\n        slots,\n      );\n  },\n});\n\nexport const TooltipShortcut = defineComponent({\n  name: \"TooltipShortcut\",\n  setup(_, { attrs, slots }) {\n    return () =>\n      h(\n        TooltipShortcutPart,\n        {\n          ...attrs,\n          class: cx(\"rounded bg-background/15 px-1 py-0.5 text-[11px] leading-none font-medium\", (attrs as { class?: string }).class),\n        },\n        slots,\n      );\n  },\n});\n\nexport default Tooltip;\n</script>\n"
+    }
+  ],
+  "docs": "https://schedjs.github.io/schedjs/docs/ui/tooltip",
+  "version": "1.0.0"
+}

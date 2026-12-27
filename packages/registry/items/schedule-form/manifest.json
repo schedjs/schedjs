@@ -1,0 +1,46 @@
+{
+  "name": "schedule-form",
+  "type": "registry:block",
+  "title": "Schedule form",
+  "description": "Schedule form: cron input with validation and description, upcoming runs preview in a timezone, submit/cancel states.",
+  "docs": "https://schedjs.github.io/schedjs/docs/ui/schedule-form",
+  "version": "1.0.0",
+  "records": {
+    "react": {
+      "dependencies": [
+        "lucide-react@1.94.0",
+        "@schedjs/ui-headless@1.0.0",
+        "cron-parser@5.10.0"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/react@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "react/schedule-form.tsx",
+          "target": "components/ui/schedule-form.tsx"
+        }
+      ]
+    },
+    "vue": {
+      "dependencies": [
+        "@lucide/vue@1.94.0",
+        "@schedjs/ui-headless@1.0.0",
+        "cron-parser@5.10.0"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/vue@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "vue/schedule-form.vue",
+          "target": "components/ui/schedule-form.vue"
+        }
+      ]
+    }
+  }
+}

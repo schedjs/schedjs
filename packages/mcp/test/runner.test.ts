@@ -220,7 +220,7 @@ describe('mcp runner — validateConfig (load-time fail-fast)', () => {
     ).toThrow(/not a subset/);
   });
 
-  it('header env-secrets: missing env var fails at load', () => {
+  it('header refs are a RUN-time concern: load-time validation is shape-only', () => {
     delete process.env.SCHED_MCP_TOKEN;
     const runner = createMcpRunner();
     expect(() =>
@@ -232,22 +232,63 @@ describe('mcp runner — validateConfig (load-time fail-fast)', () => {
           },
         }),
       ),
-    ).toThrow(/SCHED_MCP_TOKEN/);
-  });
-
-  it('header env-secrets: inline ref resolves when the env var exists', () => {
-    process.env.SCHED_MCP_TOKEN = 'sekrit';
-    const runner = createMcpRunner();
+    ).not.toThrow();
     expect(() =>
       runner.validateConfig?.(
         makeTask('t', {
           config: {
-            server: { transport: 'http', url: 'https://mcp.example', headers: { Authorization: 'Bearer ${SCHED_MCP_TOKEN}' } },
+            server: { transport: 'http', url: 'https://mcp.example', headers: { Authorization: 42 } },
             tool: 'echo',
           },
         }),
       ),
-    ).not.toThrow();
+    ).toThrow(/headers/);
+  });
+});
+
+describe('mcp runner — header resolver seam (task:5786: never reads process.env directly)', () => {
+  const headerTask = (headers: Record<string, string>) =>
+    makeTask('t', { config: { server: { transport: 'http', url: 'https://mcp.example', headers }, tool: 'echo' } });
+
+  it('resolves ${NAME} and whole-string env:/secret: refs through hooks.resolve, not process.env', async () => {
+    process.env.SCHED_MCP_TOKEN = 'must-not-be-read';
+    let seenServer: unknown;
+    const runner = createMcpRunner({
+      connect: async (server) => {
+        seenServer = server;
+        return { callTool: async () => ({ content: [{ type: 'text', text: 'ok' }] }), close: async () => {} };
+      },
+    });
+    const out = await runner.run(headerTask({ Authorization: 'Bearer ${SCHED_MCP_TOKEN}', 'X-Env': 'env:SCHED_MCP_TOKEN' }), 'run-1', new Date(), {
+      resolve: (ref) => Promise.resolve(ref === 'env:SCHED_MCP_TOKEN' ? 'FROM-RESOLVER' : ''),
+    });
+    expect(out).toMatchObject({ status: 'succeeded' });
+    expect((seenServer as { headers: Record<string, string> }).headers).toEqual({
+      Authorization: 'Bearer FROM-RESOLVER',
+      'X-Env': 'FROM-RESOLVER',
+    });
+  });
+
+  it('missing resolver / missing value → failed with secret: error even when process.env has the var', async () => {
+    process.env.SCHED_MCP_TOKEN = 'must-not-be-read';
+    const runner = createMcpRunner({
+      connect: async () => ({ callTool: async () => ({ content: [] }), close: async () => {} }),
+    });
+    const noHook = await runner.run(headerTask({ Authorization: 'Bearer ${SCHED_MCP_TOKEN}' }), 'run-1', new Date());
+    expect(noHook.status).toBe('failed');
+    expect(noHook.status === 'failed' ? noHook.error : '').toMatch(/^secret: /);
+
+    const missing = await runner.run(headerTask({ Authorization: 'env:SCHED_MCP_TOKEN' }), 'run-2', new Date(), {
+      resolve: () => Promise.resolve(''),
+    });
+    // whole-string env: refs are resolved by the ENGINE before dispatch; runner passes them through
+    expect(missing.status).toBe('succeeded');
+
+    const denied = await runner.run(headerTask({ Authorization: 'Bearer ${SCHED_MCP_TOKEN}' }), 'run-3', new Date(), {
+      resolve: () => Promise.reject(new Error("secret: env 'SCHED_MCP_TOKEN' is not set")),
+    });
+    expect(denied.status).toBe('failed');
+    expect(denied.status === 'failed' ? denied.error : '').toMatch(/^secret: /);
   });
 });
 

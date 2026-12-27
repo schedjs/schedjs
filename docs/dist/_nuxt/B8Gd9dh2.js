@@ -1,0 +1,1 @@
+var e=e=>e===`start`||e===`end`||e===`inline-start`||e===`inline-end`;function t(e,t=!1){return e===`start`||e===`inline-start`?t?`right`:`left`:e===`end`||e===`inline-end`?t?`left`:`right`:e}var n={top:`bottom`,bottom:`top`,left:`right`,right:`left`};export{n,t as r,e as t};

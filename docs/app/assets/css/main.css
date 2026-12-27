@@ -1,3 +1,31 @@
+@import "@ui-sdk/core/layer.css";
+
+/* Мост токенов: компоненты реестра пишутся на shadcn-токенах (bg-primary,
+   text-muted-foreground, border-border...), доки — на Nuxt UI (--ui-*).
+   Маппим имена shadcn на переменные темы доков; светлая/тёмная тема
+   переключается сама, потому что справа стоят ссылки на --ui-*. */
+@theme inline {
+  --color-background: var(--ui-bg);
+  --color-foreground: var(--ui-text);
+  --color-card: var(--ui-bg-elevated);
+  --color-card-foreground: var(--ui-text);
+  --color-popover: var(--ui-bg-elevated);
+  --color-popover-foreground: var(--ui-text);
+  --color-primary: var(--ui-primary);
+  --color-primary-foreground: var(--ui-bg);
+  --color-secondary: var(--ui-bg-accented);
+  --color-secondary-foreground: var(--ui-text);
+  --color-muted: var(--ui-bg-muted);
+  --color-muted-foreground: var(--ui-text-muted);
+  --color-accent: var(--ui-bg-accented);
+  --color-accent-foreground: var(--ui-text);
+  --color-destructive: var(--ui-error);
+  --color-destructive-foreground: var(--ui-bg);
+  --color-border: var(--ui-border);
+  --color-input: var(--ui-border);
+  --color-ring: var(--ui-primary);
+}
+
 /* Nav link trailing (badges) — the Nuxt UI theme concats `ms-auto` onto the
    linkTrailing slot, pushing page badges (e.g. Admin UI PRE) to the aside
    edge. Reset it so the badge sits right after the label. The app.config

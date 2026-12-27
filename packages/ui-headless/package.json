@@ -1,0 +1,50 @@
+{
+  "name": "@schedjs/ui-headless",
+  "version": "1.0.0",
+  "description": "Headless sched UI domain layer — run statuses, cron math, formatting (framework-free, shared by @schedjs/ui registry items)",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "node ../../scripts/clean.mjs && yarn run -T tsc -p tsconfig.build.json",
+    "test": "yarn run -T vitest run --root ../.. packages/ui-headless/test"
+  },
+  "keywords": [
+    "sched",
+    "cron",
+    "scheduler",
+    "ui",
+    "headless"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/schedjs/schedjs.git"
+  },
+  "homepage": "https://schedjs.github.io/schedjs",
+  "bugs": {
+    "url": "https://github.com/schedjs/schedjs/issues"
+  },
+  "author": {
+    "name": "schedjs",
+    "url": "https://github.com/schedjs"
+  },
+  "dependencies": {
+    "cron-parser": "5.10.0"
+  }
+}

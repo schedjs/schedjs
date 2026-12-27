@@ -56,7 +56,7 @@ function readWorkspacePackages() {
     for (const dir of readdirSync(join(ROOT, group))) {
       try {
         const manifest = JSON.parse(readFileSync(join(ROOT, group, dir, 'package.json'), 'utf8'));
-        if (manifest.name && manifest.version) out.push({ name: manifest.name, version: manifest.version, dir: join(group, dir) });
+        if (manifest.name && manifest.version) out.push({ name: manifest.name, version: manifest.version, dir: join(group, dir), private: manifest.private === true });
       } catch {
         // нет package.json — не воркспейс
       }

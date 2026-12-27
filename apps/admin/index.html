@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <title>sched — admin</title>
+    <script>
+      // History API deep links (decision:125): make relative ./assets/* resolve
+      // against the SPA mount base before the module script loads.
+      (function () {
+        try {
+          var p = new URLSearchParams(location.search);
+          var api = p.get('api') || '/api';
+          var raw = p.get('base');
+          var base = '/';
+          if (raw && /^\/(?!\/)/.test(raw)) base = raw;
+          else if (/^\/(?!\/)/.test(api) && /\/api\/?$/.test(api)) base = api.replace(/\/api\/?$/, '') || '/';
+          var el = document.createElement('base');
+          el.href = base.replace(/\/+$/, '') + '/';
+          document.head.appendChild(el);
+        } catch (e) {
+          /* keep default base */
+        }
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

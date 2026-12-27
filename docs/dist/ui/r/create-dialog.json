@@ -1,0 +1,26 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "create-dialog",
+  "type": "registry:component",
+  "title": "Create dialog",
+  "description": "Modal create dialog over the list: title and description top-left, corner close button, one column of fields and right-aligned dialog actions.",
+  "dependencies": [
+    "lucide-react@1.94.0",
+    "@schedjs/ui-headless@1.0.0"
+  ],
+  "peerDependencies": [
+    "@ui-sdk/core@0.1.0-beta.25",
+    "@ui-sdk/react@0.1.0-beta.25"
+  ],
+  "registryDependencies": [],
+  "files": [
+    {
+      "path": "react/create-dialog.tsx",
+      "target": "components/ui/create-dialog.tsx",
+      "type": "registry:component",
+      "content": "/**\n * Provenance: origin=own-work, license=MIT\n * Adapted from keyframery.com (MIT): dialog anatomy (title top-left, corner X, right-aligned answers).\n */\n\"use client\";\nimport { useEffect, useRef, type ReactNode } from \"react\";\n\nconst ALERT_SURFACE =\n  \"flex w-full items-start gap-2 rounded-[10px] border border-border bg-muted px-3 py-2 text-left text-[14px] leading-[22px] font-medium text-destructive \" +\n  \"[border-color:color-mix(in_srgb,var(--destructive)_28%,transparent)] [background-color:color-mix(in_srgb,var(--destructive)_6%,transparent)]\";\n\n/**\n * Create dialog — a modal <dialog> over the list, laid out like the keyframery\n * dialog: title + description top-left, a corner X to close, fields stacked in\n * one column, and the answers (Cancel + primary) right-aligned at the foot.\n */\nexport interface CreateDialogProps {\n  id: string;\n  title: string;\n  description?: ReactNode;\n  /** Error/notice line above the fields; a string is wrapped in the alert surface. */\n  note?: ReactNode;\n  onClose: () => void;\n  children?: ReactNode;\n}\n\nexport function CreateDialog({ id, title, description, note, onClose, children }: CreateDialogProps) {\n  const ref = useRef<HTMLDialogElement>(null);\n\n  useEffect(() => {\n    const el = ref.current;\n    if (!el) return;\n    if (typeof el.showModal === \"function\") {\n      if (!el.open) el.showModal();\n    } else if (!el.hasAttribute(\"open\")) {\n      el.setAttribute(\"open\", \"\");\n    }\n    return () => {\n      if (typeof el.close === \"function\" && el.open) el.close();\n    };\n  }, []);\n\n  return (\n    <dialog\n      ref={ref}\n      id={id}\n      data-testid={`${id}-dialog`}\n      aria-labelledby={`${id}-heading`}\n      className=\"sched-create-dialog fixed inset-0 m-auto h-fit max-h-[calc(100dvh-32px)] w-[min(520px,calc(100vw-32px))] max-w-none overflow-y-auto overscroll-contain rounded-[18px] border-0 bg-card p-5 text-card-foreground shadow-[0_0_0_1px_rgb(0_0_0/0.06),0_2px_6px_-2px_rgb(0_0_0/0.08),0_24px_56px_-12px_rgb(0_0_0/0.28)] outline-none backdrop:bg-black/25 dark:shadow-[0_0_0_1px_rgb(255_255_255/0.08),0_24px_56px_-12px_rgb(0_0_0/0.8)] dark:backdrop:bg-black/55\"\n      onCancel={(e) => {\n        e.preventDefault();\n        onClose();\n      }}\n      onClick={(e) => {\n        // a click on the ::backdrop lands on the dialog element itself\n        if (e.target === ref.current) onClose();\n      }}\n    >\n      <div className=\"flex flex-col gap-4\">\n        <div className=\"flex flex-col gap-1 pr-10\">\n          <h2 id={`${id}-heading`} className=\"text-[17px] leading-6 font-semibold tracking-tight text-foreground\">\n            {title}\n          </h2>\n          {description ? <p className=\"text-[13px] leading-5 text-muted-foreground\">{description}</p> : null}\n        </div>\n        {typeof note === \"string\" ? note ? <div role=\"alert\" className={ALERT_SURFACE}>{note}</div> : null : note}\n        {children}\n      </div>\n      <button\n        type=\"button\"\n        aria-label=\"Close\"\n        onClick={onClose}\n        className=\"absolute top-3 right-3 grid size-8 cursor-pointer place-items-center rounded-[9px] text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring [&_svg]:size-5\"\n      >\n        <svg viewBox=\"0 0 20 20\" fill=\"none\" stroke=\"currentColor\" strokeWidth=\"1.5\" strokeLinecap=\"round\" aria-hidden=\"true\">\n          <path d=\"M5 5l10 10M15 5L5 15\" />\n        </svg>\n      </button>\n    </dialog>\n  );\n}\n\n/** Right-aligned answers at the foot of a create dialog: Cancel + the primary action. */\nexport function DialogActions({ children }: { children: ReactNode }) {\n  return <div className=\"mt-1 flex items-center justify-end gap-2\">{children}</div>;\n}\n\nexport default CreateDialog;\n"
+    }
+  ],
+  "docs": "https://schedjs.github.io/schedjs/docs/ui/create-dialog",
+  "version": "1.0.0"
+}

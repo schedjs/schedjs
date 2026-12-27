@@ -1,5 +1,6 @@
 import { Client } from 'ssh2';
 import { matchesPattern, isSubsetOf, taskAllowedTools } from '../allowlist.js';
+import { parseSecretRef } from '../secrets.js';
 import type { RunOutcome, Runner, RunnerRunHooks } from '../engine.js';
 import type { TaskRecord } from '../types.js';
 import { ringBuffer } from './exec.js';
@@ -136,7 +137,7 @@ export function makeHostKeyVerifier(
   };
 }
 
-/** Load-time shape check; returns an error string or null. Env vars must exist at load (fail-fast). */
+/** Load-time shape check; returns an error string or null. Env presence is a RUN-time check (resolver seam, task:5786). */
 function configError(cfg: Partial<SshRunnerConfig>): string | null {
   if (!isNonEmptyString(cfg.host)) return 'missing config.host';
   if (!isNonEmptyString(cfg.username)) return 'missing config.username';
@@ -147,12 +148,6 @@ function configError(cfg: Partial<SshRunnerConfig>): string | null {
   }
   if (auth.keyFromEnv && auth.passwordFromEnv) {
     return 'config.auth must have exactly one of keyFromEnv | passwordFromEnv';
-  }
-  if (auth.keyFromEnv && !process.env[auth.keyFromEnv]) {
-    return `auth key env '${auth.keyFromEnv}' not set`;
-  }
-  if (auth.passwordFromEnv && !process.env[auth.passwordFromEnv]) {
-    return `auth password env '${auth.passwordFromEnv}' not set`;
   }
   return null;
 }
@@ -284,13 +279,16 @@ export function createSshRunner(options: SshRunnerOptions = {}): Runner {
       if (err) throw new Error(`ssh runner: task "${task.name}" ${err}`);
       // ceiling fail-fast at load (parity with process/docker/mcp): the actual
       // command's first token must pass the runner ceiling even without a
-      // per-task allowedTools declaration.
-      if (ceiling && ceiling.length > 0 && !matchesPattern(toolOf(cfg.command!), ceiling)) {
+      // per-task allowedTools declaration. A `secret:`/`env:` ref is checked at
+      // RUN time on the resolved value (the load-time check has no secret access).
+      if (ceiling && ceiling.length > 0 && !parseSecretRef(cfg.command!) && !matchesPattern(toolOf(cfg.command!), ceiling)) {
         throw new Error(
           `ssh runner: task "${task.name}": command '${toolOf(cfg.command!)}' not in runner allowedTools ${JSON.stringify(ceiling)}`,
         );
       }
-      const ferr = fingerprintError(cfg.fingerprints);
+      const ferr = fingerprintError(
+        cfg.fingerprints?.filter((f) => !parseSecretRef(f)),
+      );
       if (ferr) throw new Error(`ssh runner: task "${task.name}": ${ferr}`);
     },
 
@@ -316,10 +314,23 @@ export function createSshRunner(options: SshRunnerOptions = {}): Runner {
       }
 
       const auth = cfg.auth as { keyFromEnv?: string; passwordFromEnv?: string };
-      // configError already guaranteed the env vars exist at this point
-      const connectionAuth: SshConnectionAuth = auth.keyFromEnv
-        ? { privateKey: process.env[auth.keyFromEnv]! }
-        : { password: process.env[auth.passwordFromEnv!]! };
+      // Credentials come through the resolver seam (task:5786): the ssh runner
+      // NEVER reads process.env itself — the engine resolves `env:<NAME>` and
+      // audits the name. No hook / missing value → explicit secret failure.
+      const envName = auth.keyFromEnv ?? auth.passwordFromEnv!;
+      let secretValue: string | undefined;
+      try {
+        secretValue = hooks?.resolve ? await hooks.resolve(`env:${envName}`) : undefined;
+      } catch (e) {
+        return { status: 'failed', error: e instanceof Error ? e.message : String(e) };
+      }
+      if (secretValue === undefined || secretValue === '') {
+        return {
+          status: 'failed',
+          error: `secret: env '${envName}' is not set`,
+        };
+      }
+      const connectionAuth: SshConnectionAuth = auth.keyFromEnv ? { privateKey: secretValue } : { password: secretValue };
 
       const timeoutMs = cfg.timeoutMs ?? defaultTimeoutMs;
       const maxChars = (cfg.maxLogKb ?? defaultMaxLogKb) * 1024;

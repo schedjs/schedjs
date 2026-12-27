@@ -1,0 +1,26 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "time-input",
+  "type": "registry:component",
+  "title": "Time input",
+  "description": "Time field with hour and minute segments, on @ui-sdk/core time-input.",
+  "dependencies": [
+    "@lucide/vue@1.94.0",
+    "@schedjs/ui-headless@1.0.0"
+  ],
+  "peerDependencies": [
+    "@ui-sdk/core@0.1.0-beta.25",
+    "@ui-sdk/vue@0.1.0-beta.25"
+  ],
+  "registryDependencies": [],
+  "files": [
+    {
+      "path": "vue/time-input.vue",
+      "target": "components/ui/time-input.vue",
+      "type": "registry:component",
+      "content": "<!--\n  Provenance: origin=own-work, license=MIT\n  Styled time field over the @ui-sdk time-input segmented primitive.\n-->\n<script lang=\"ts\">\nimport { defineComponent, h } from \"vue\";\nimport {\n  TimeInput as TimeInputPart,\n  TimeInputSegment as TimeInputSegmentPart,\n} from \"@ui-sdk/vue/time-input\";\n\nexport { createTimeInputController } from \"@ui-sdk/vue/time-input\";\n\nfunction cx(...parts: Array<string | false | null | undefined>): string {\n  return parts.filter(Boolean).join(\" \");\n}\n\nconst FIELD_BOX =\n  \"rounded-[10px] bg-[var(--time-input-face,var(--background))] text-[13px] \" +\n  \"[--field-line:rgb(0_0_0/0.09)] dark:[--field-line:rgb(255_255_255/0.1)] \" +\n  \"shadow-[0_0_0_1px_var(--field-line),0_1px_2px_rgb(0_0_0/0.05)] dark:shadow-[0_0_0_1px_var(--field-line)] \" +\n  \"hover:[--field-line:rgb(0_0_0/0.16)] dark:hover:[--field-line:rgb(255_255_255/0.18)]\";\n\nconst FIELD =\n  FIELD_BOX +\n  \" flex h-[var(--time-input-height,2.25rem)] w-full min-w-0 cursor-text items-center gap-0 px-3 text-muted-foreground \" +\n  \"has-[input:focus-visible]:ring-[3px] has-[input:focus-visible]:ring-ring/25 has-[input:focus-visible]:[--field-line:var(--ring)] dark:has-[input:focus-visible]:[--field-line:var(--ring)] \" +\n  \"data-invalid:ring-[3px] data-invalid:ring-destructive/25 data-invalid:[--field-line:var(--destructive)] \" +\n  \"data-disabled:cursor-not-allowed data-disabled:bg-muted data-disabled:[--field-line:rgb(0_0_0/0.06)] dark:data-disabled:[--field-line:rgb(255_255_255/0.06)] \" +\n  \"data-readonly:bg-muted/50\";\n\nconst SEGMENT =\n  \"h-full w-[1.4em] min-w-0 shrink-0 bg-transparent p-0 text-center text-[13px] leading-none font-medium \" +\n  \"data-[type=dayPeriod]:w-[3.4em] \" +\n  \"text-[color:var(--time-input-ink,var(--foreground))] tabular-nums outline-none \" +\n  \"placeholder:text-muted-foreground/50 data-disabled:cursor-not-allowed data-disabled:text-muted-foreground\";\n\nconst LITERAL = \"px-0.5 text-[13px] leading-none text-muted-foreground select-none\";\n\nexport const TimeInput = defineComponent({\n  name: \"TimeInput\",\n  inheritAttrs: false,\n  setup(_, { attrs, slots }) {\n    return () =>\n      h(\n        TimeInputPart as never,\n        { ...attrs, class: cx(FIELD, (attrs as { class?: string }).class) },\n        slots.default\n          ? slots\n          : {\n              default: ({ state }: { state: { segments: Array<{ key: string; editable: boolean }> } }) =>\n                state.segments.map((segment) =>\n                  h(TimeInputSegmentPart as never, {\n                    key: segment.key,\n                    segment,\n                    class: segment.editable ? SEGMENT : LITERAL,\n                  }),\n                ),\n            },\n      );\n  },\n});\n\nexport default TimeInput;\n</script>\n"
+    }
+  ],
+  "docs": "https://schedjs.github.io/schedjs/docs/ui/time-input",
+  "version": "1.0.0"
+}

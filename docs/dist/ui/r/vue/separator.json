@@ -1,0 +1,26 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "separator",
+  "type": "registry:component",
+  "title": "Separator",
+  "description": "A hairline between groups of content, horizontal or vertical, with optional label.",
+  "dependencies": [
+    "@lucide/vue@1.94.0",
+    "@schedjs/ui-headless@1.0.0"
+  ],
+  "peerDependencies": [
+    "@ui-sdk/core@0.1.0-beta.25",
+    "@ui-sdk/vue@0.1.0-beta.25"
+  ],
+  "registryDependencies": [],
+  "files": [
+    {
+      "path": "vue/separator.vue",
+      "target": "components/ui/separator.vue",
+      "type": "registry:component",
+      "content": "<!--\n  Provenance: origin=own-work, license=MIT\n  Adapted from keyframery.com (MIT): registry/components/keyframery/separator.tsx\n-->\n<script lang=\"ts\">\nimport { defineComponent, h } from \"vue\";\nimport { Separator as SeparatorPart } from \"@ui-sdk/vue/separator\";\n\nfunction cx(...parts: Array<string | false | null | undefined>): string {\n  return parts.filter(Boolean).join(\" \");\n}\n\nexport const Separator = defineComponent({\n  name: \"Separator\",\n  props: {\n    orientation: { type: String as () => \"horizontal\" | \"vertical\", default: \"horizontal\" },\n    decorative: { type: Boolean, default: false },\n  },\n  setup(props, { attrs }) {\n    return () =>\n      h(SeparatorPart, {\n        orientation: props.orientation,\n        decorative: props.decorative,\n        ...attrs,\n        class: cx(\n          \"sched-separator shrink-0 bg-[var(--separator-line,var(--border))]\",\n          props.orientation === \"vertical\" ? \"w-px self-stretch\" : \"h-px w-full\",\n          (attrs as { class?: string }).class,\n        ),\n      });\n  },\n});\n\nexport const SeparatorLabel = defineComponent({\n  name: \"SeparatorLabel\",\n  setup(_, { attrs, slots }) {\n    return () =>\n      h(\n        \"span\",\n        {\n          ...attrs,\n          \"data-slot\": \"separator-label\",\n          class: cx(\"shrink-0 px-3 text-xs leading-none text-muted-foreground\", (attrs as { class?: string }).class),\n        },\n        slots.default?.(),\n      );\n  },\n});\n\nexport default Separator;\n</script>\n"
+    }
+  ],
+  "docs": "https://schedjs.github.io/schedjs/docs/ui/separator",
+  "version": "1.0.0"
+}

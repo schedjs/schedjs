@@ -1,0 +1,26 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "badge",
+  "type": "registry:component",
+  "title": "Badge",
+  "description": "Status badge with status dot, count and semantic tone variants (secondary = neutral/paused, success, warning, destructive, info; outline/default kept for compat).",
+  "dependencies": [
+    "lucide-react@1.94.0",
+    "@schedjs/ui-headless@1.0.0"
+  ],
+  "peerDependencies": [
+    "@ui-sdk/core@0.1.0-beta.25",
+    "@ui-sdk/react@0.1.0-beta.25"
+  ],
+  "registryDependencies": [],
+  "files": [
+    {
+      "path": "react/badge.tsx",
+      "target": "components/ui/badge.tsx",
+      "type": "registry:component",
+      "content": "/**\n * Provenance: origin=own-work, license=MIT\n * Adapted from keyframery.com (MIT): registry/components/keyframery/badge.tsx\n */\n\"use client\";\nimport type { ReactNode } from \"react\";\nimport { definePrimitive } from \"@ui-sdk/core\";\nimport { createParts } from \"@ui-sdk/react/primitive\";\n\nfunction cx(...parts: Array<string | false | null | undefined>): string {\n  return parts.filter(Boolean).join(\" \");\n}\n\ntype BadgeOptions = {\n  count?: number;\n  max?: number;\n  dot?: boolean;\n  text?: string;\n};\n\nfunction countText(count: number, max?: number): string {\n  return max !== undefined && count > max ? `${max}+` : String(count);\n}\n\nfunction said(o: BadgeOptions): string {\n  return o.count === undefined ? (o.text ?? \"\") : countText(o.count, o.max);\n}\n\nconst badgePrimitive = definePrimitive({\n  name: \"badge\",\n  options: { count: \"number\", max: \"number\", dot: \"boolean\", text: \"string\" },\n  state: (o: BadgeOptions) => ({\n    value: said(o),\n    count: o.count,\n    max: o.max,\n    dot: o.dot ?? false,\n    countText: o.count === undefined ? \"\" : countText(o.count, o.max),\n  }),\n  sync: ((o: BadgeOptions) => ({\n    count: o.count,\n    max: o.max,\n    dot: o.dot ?? false,\n    countText: o.count === undefined ? \"\" : countText(o.count, o.max),\n  })) as any,\n  api: () => ({}),\n  slots: (slot) => ({\n    root: slot({\n      attrs: (state) => ({\n        \"data-dot\": state.dot ? \"\" : undefined,\n        \"data-count\": state.count === undefined ? undefined : String(state.count),\n        \"data-overflow\": state.count !== undefined && state.max !== undefined && state.count > state.max ? \"\" : undefined,\n        \"aria-label\": state.value ? `Badge: ${state.value}` : undefined,\n      }),\n    }),\n    dot: slot({\n      present: (state) => state.dot,\n      attrs: () => ({ \"aria-hidden\": \"true\" }),\n    }),\n  }),\n  agent: { actions: [] },\n});\n\nconst { Root, Dot } = createParts(badgePrimitive, { root: \"span\", dot: \"span\" }) as any;\n\ntype BadgeVariant = \"default\" | \"secondary\" | \"outline\" | \"destructive\" | \"success\" | \"warning\" | \"info\";\n\nconst VARIANTS: Record<BadgeVariant, string> = {\n  default: \"bg-primary text-primary-foreground\",\n  secondary: \"bg-secondary text-secondary-foreground\",\n  outline: \"border border-border bg-background text-foreground\",\n  destructive: \"bg-destructive/10 text-destructive dark:bg-destructive/20\",\n  success: \"bg-emerald-50 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200\",\n  warning: \"bg-amber-50 text-amber-800 dark:bg-amber-950 dark:text-amber-200\",\n  info: \"bg-sky-50 text-sky-800 dark:bg-sky-950 dark:text-sky-200\",\n};\n\nexport interface BadgeProps {\n  variant?: BadgeVariant;\n  dot?: boolean;\n  count?: number;\n  max?: number;\n  text?: string;\n  className?: string;\n  children?: ReactNode;\n  [key: string]: unknown;\n}\n\nexport function Badge({ variant = \"default\", dot = false, count, max, text, className, children, ...rest }: BadgeProps) {\n  return (\n    <Root\n      {...(rest as any)}\n      count={count}\n      max={max}\n      dot={dot}\n      text={text ?? \"\"}\n      data-variant={variant}\n      className={cx(\n        \"sched-badge inline-flex h-5 w-fit shrink-0 items-center justify-center gap-1.5 rounded-full px-2 text-xs leading-none font-medium whitespace-nowrap tabular-nums\",\n        VARIANTS[variant],\n        className,\n      )}\n    >\n      <Dot className=\"inline-block size-1.5 shrink-0 rounded-full bg-current\" />\n      {count !== undefined ? countText(count, max) : null}\n      {children}\n    </Root>\n  );\n}\n\nexport default Badge;\n"
+    }
+  ],
+  "docs": "https://schedjs.github.io/schedjs/docs/ui/badge",
+  "version": "1.0.0"
+}

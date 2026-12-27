@@ -1,8 +1,106 @@
+export { DEFAULT_SCOPE, createScopeResolver, defaultScopeResolver, resolveScope } from './scope.js';
+export type { ScopeResolver } from './scope.js';
+export {
+  SECRET_REF_RE,
+  SECRET_NAME_RE,
+  SecretError,
+  SecretStoreDisabledError,
+  parseSecretRef,
+  findSecretRefs,
+  resolveConfigRefs,
+  secretNameAllowed,
+  assertSecretRefsAllowed,
+  encryptSecret,
+  decryptSecret,
+  createSecretStore,
+} from './secrets.js';
+export type {
+  SecretRef,
+  SecretRefKind,
+  SecretRefResolver,
+  SecretPolicy,
+  SecretStoreOptions,
+  SecretStore,
+} from './secrets.js';
+export {
+  MANIFEST_SCHEMA,
+  MANIFEST_REF_PLACEHOLDER,
+  canonicalJson,
+  manifestDigest,
+  placeholderConfig,
+  validateManifest,
+} from './manifest.js';
+export type {
+  ManifestIssue,
+  ManifestReason,
+  ManifestSourceType,
+  ManifestTask,
+  ManifestValidationOptions,
+  ManifestValidationResult,
+  NormalizedManifest,
+} from './manifest.js';
+export {
+  DEFAULT_SOURCE_PULL_INTERVAL_MS,
+  SourceConflictError,
+  SourceIdError,
+  SourceTaskNotFoundError,
+  acceptSourceTaskDrift,
+  createSource,
+  createSourceSyncService,
+  createSourceToken,
+  deleteSource,
+  getSourceDrifts,
+  hashSourceToken,
+  isSourceType,
+  pinSourceTask,
+  purgeSourceTask,
+  rejectSourceTaskDrift,
+  resolveSourceToken,
+  revokeSourceToken,
+  syncSource,
+  unpinSourceTask,
+} from './sources.js';
+export type {
+  SourceActionOptions,
+  SourceSyncOutcome,
+  SourceSyncResult,
+  SourceSyncService,
+  SourceSyncServiceOptions,
+  SourceSyncTaskError,
+  SourceSyncTrigger,
+  SourceTaskDrift,
+  SyncSourceOptions,
+} from './sources.js';
+export {
+  createDockerManifestTransport,
+  createHttpManifestTransport,
+  createInternalManifestTransport,
+  createManifestFetcher,
+  createMcpManifestTransport,
+  createProcessManifestTransport,
+  createSshManifestTransport,
+} from './manifest-transports/index.js';
+export type {
+  DockerManifestTransportOptions,
+  ExecFileResult,
+  HttpManifestTransportOptions,
+  InternalManifestProvider,
+  InternalManifestTransportOptions,
+  ManifestTransportsOptions,
+  McpManifestTransportOptions,
+  ProcessManifestTransportOptions,
+  SshManifestConnectionAuth,
+  SshManifestConnectionConfig,
+  SshManifestTransport,
+  SshManifestTransportFactory,
+  SshManifestTransportOptions,
+} from './manifest-transports/index.js';
 export { nextRun } from './cron.js';
 export type { NextRunOptions } from './cron.js';
 export { parseSchedule, ScheduleParseError } from './human.js';
 export type { Schedule, ParseScheduleOptions } from './human.js';
 export { createSqliteStorage } from './sqlite.js';
+export type { SqliteStorageOptions } from './sqlite.js';
 export type {
   Storage,
   CompleteResult,
@@ -16,8 +114,12 @@ export type {
   DeliveryListFilter,
   PruneDeliveriesFilter,
   TriggerTokenListFilter,
+  UserListFilter,
+  ApiKeyListFilter,
+  SessionListFilter,
   DeliveryCas,
 } from './storage.js';
+export { assertApiKeyInvariant } from './storage.js';
 export { assertValidInputSchema, applyInputDefaults, validateInput, InputValidationError } from './input-schema.js';
 export type { InputValidationIssue, InputValidationResult } from './input-schema.js';
 export { createEngine, expirePreviousSecrets, mirrorWebhookState, parseDerivedSlotId, truncatePayload, buildDerivedSlot } from './engine.js';
@@ -27,6 +129,20 @@ export type { EventLoggerOptions } from './event-logger.js';
 export { createTaskOps } from './task-ops.js';
 export type { TaskOps } from './task-ops.js';
 export { resolveSchedulePolicy } from './policy.js';
+export {
+  GLOBAL_POLICY_ID,
+  ceilingViolation,
+  ensurePolicyInitialized,
+  globalCeilingFromRunners,
+  globalChangeConflicts,
+  isPrivateHost,
+  policyDrift,
+  readPolicyStatus,
+  sourceCeilingViolations,
+  validateGlobalCeiling,
+  validateSourceCeiling,
+} from './policy-ceilings.js';
+export type { GlobalCeiling, ManifestLimits, PolicyInitResult, SecretsCeiling, SourceCeiling } from './policy-ceilings.js';
 export { createAlerts } from './alerts.js';
 export type { Alerts, AlertsConfig, WebhookChannelConfig } from './alerts.js';
 export { applyTemplate, matchesFilter, validateTemplate, validateFilter, MappingValidationError } from './mapping.js';
@@ -79,4 +195,24 @@ export type {
   DeliveryReasonCode,
   DeliveryRecord,
   TriggerToken,
+  UserRole,
+  UserRecord,
+  ApiKeyScope,
+  ApiKeyRecord,
+  ApiKeyLookup,
+  SessionRecord,
+  SessionLookup,
+  PolicyRecord,
+  SecretRecord,
+  SecretMeta,
+  SourceRecord,
+  SourceState,
+  SourceType,
+  SourceTaskDriftRecord,
+  SourceTokenRecord,
+  TaskMeta,
+  ScheduleOwner,
+  AuditRecord,
+  AuditEntry,
+  AuditFilter,
 } from './types.js';

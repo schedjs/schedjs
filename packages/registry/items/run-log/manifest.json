@@ -1,0 +1,46 @@
+{
+  "name": "run-log",
+  "type": "registry:block",
+  "title": "Run log",
+  "description": "Virtualized run log viewer: 10k lines windowed, follow toggle, load more, loading/empty/error states.",
+  "docs": "https://schedjs.github.io/schedjs/docs/ui/run-log",
+  "version": "1.0.0",
+  "records": {
+    "react": {
+      "dependencies": [
+        "lucide-react@1.94.0",
+        "@schedjs/ui-headless@1.0.0",
+        "@tanstack/react-virtual@3.15.3"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/react@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "react/run-log.tsx",
+          "target": "components/ui/run-log.tsx"
+        }
+      ]
+    },
+    "vue": {
+      "dependencies": [
+        "@lucide/vue@1.94.0",
+        "@schedjs/ui-headless@1.0.0",
+        "@tanstack/vue-virtual@3.14.3"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/vue@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "vue/run-log.vue",
+          "target": "components/ui/run-log.vue"
+        }
+      ]
+    }
+  }
+}

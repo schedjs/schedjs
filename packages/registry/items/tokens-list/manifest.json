@@ -1,0 +1,44 @@
+{
+  "name": "tokens-list",
+  "type": "registry:component",
+  "title": "Tokens list",
+  "description": "Trigger tokens list: label/task/created/last used, two-step revoke with confirmation, empty/loading/error states.",
+  "docs": "https://schedjs.github.io/schedjs/docs/ui/tokens-list",
+  "version": "1.0.0",
+  "records": {
+    "react": {
+      "dependencies": [
+        "lucide-react@1.94.0",
+        "@schedjs/ui-headless@1.0.0"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/react@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "react/tokens-list.tsx",
+          "target": "components/ui/tokens-list.tsx"
+        }
+      ]
+    },
+    "vue": {
+      "dependencies": [
+        "@lucide/vue@1.94.0",
+        "@schedjs/ui-headless@1.0.0"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/vue@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "vue/tokens-list.vue",
+          "target": "components/ui/tokens-list.vue"
+        }
+      ]
+    }
+  }
+}

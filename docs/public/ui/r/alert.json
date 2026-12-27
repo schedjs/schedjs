@@ -1,0 +1,26 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "alert",
+  "type": "registry:component",
+  "title": "Alert",
+  "description": "Destructive alert surface — one error look for app and item errors (role=alert, warning icon, red-tinted box).",
+  "dependencies": [
+    "lucide-react@1.94.0",
+    "@schedjs/ui-headless@1.0.0"
+  ],
+  "peerDependencies": [
+    "@ui-sdk/core@0.1.0-beta.25",
+    "@ui-sdk/react@0.1.0-beta.25"
+  ],
+  "registryDependencies": [],
+  "files": [
+    {
+      "path": "react/alert.tsx",
+      "target": "components/ui/alert.tsx",
+      "type": "registry:component",
+      "content": "/**\n * Provenance: origin=own-work, license=MIT\n * Adapted from keyframery.com (MIT): destructive alert surface.\n */\n\"use client\";\nimport type { ReactNode } from \"react\";\n\nfunction cx(...parts: Array<string | false | null | undefined>): string {\n  return parts.filter(Boolean).join(\" \");\n}\n\n/** One error surface for the whole admin: bordered red-tinted box with a warning icon. */\nexport const ALERT_SURFACE =\n  \"sched-alert flex w-full items-start gap-2 rounded-[10px] border border-border bg-muted px-3 py-2 text-left text-[14px] leading-[22px] font-medium text-destructive \" +\n  \"[border-color:color-mix(in_srgb,var(--destructive)_28%,transparent)] [background-color:color-mix(in_srgb,var(--destructive)_6%,transparent)]\";\n\nexport interface AlertProps {\n  children?: ReactNode;\n  className?: string;\n  [key: string]: unknown;\n}\n\nexport function Alert({ children, className, ...rest }: AlertProps) {\n  return (\n    <div role=\"alert\" {...(rest as any)} className={cx(ALERT_SURFACE, className)}>\n      <svg\n        aria-hidden=\"true\"\n        viewBox=\"0 0 24 24\"\n        fill=\"none\"\n        stroke=\"currentColor\"\n        strokeWidth=\"2.2\"\n        strokeLinecap=\"round\"\n        strokeLinejoin=\"round\"\n        className=\"mt-[3px] size-4 shrink-0\"\n      >\n        <path d=\"M12 3 2 21h20L12 3Z\" />\n        <path d=\"M12 9v5\" />\n        <path d=\"M12 17.5h.01\" />\n      </svg>\n      <span className=\"min-w-0 break-words\">{children}</span>\n    </div>\n  );\n}\n\nexport default Alert;\n"
+    }
+  ],
+  "docs": "https://schedjs.github.io/schedjs/docs/ui/alert",
+  "version": "1.0.0"
+}

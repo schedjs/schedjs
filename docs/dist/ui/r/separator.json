@@ -1,0 +1,26 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "separator",
+  "type": "registry:component",
+  "title": "Separator",
+  "description": "A hairline between groups of content, horizontal or vertical, with optional label.",
+  "dependencies": [
+    "lucide-react@1.94.0",
+    "@schedjs/ui-headless@1.0.0"
+  ],
+  "peerDependencies": [
+    "@ui-sdk/core@0.1.0-beta.25",
+    "@ui-sdk/react@0.1.0-beta.25"
+  ],
+  "registryDependencies": [],
+  "files": [
+    {
+      "path": "react/separator.tsx",
+      "target": "components/ui/separator.tsx",
+      "type": "registry:component",
+      "content": "/**\n * Provenance: origin=own-work, license=MIT\n * Adapted from keyframery.com (MIT): registry/components/keyframery/separator.tsx\n */\n\"use client\";\nimport type { CSSProperties, ReactNode } from \"react\";\nimport { Separator as SeparatorPart } from \"@ui-sdk/react/separator\";\n\nfunction cx(...parts: Array<string | false | null | undefined>): string {\n  return parts.filter(Boolean).join(\" \");\n}\n\nexport interface SeparatorProps {\n  orientation?: \"horizontal\" | \"vertical\";\n  decorative?: boolean;\n  className?: string;\n  style?: CSSProperties;\n}\n\nexport interface SeparatorLabelProps {\n  className?: string;\n  children?: ReactNode;\n}\n\nexport function Separator({ orientation = \"horizontal\", decorative = false, className, style }: SeparatorProps) {\n  return (\n    <SeparatorPart\n      orientation={orientation}\n      decorative={decorative}\n      style={style}\n      className={cx(\n        \"sched-separator shrink-0 bg-[var(--separator-line,var(--border))]\",\n        orientation === \"vertical\" ? \"w-px self-stretch\" : \"h-px w-full\",\n        className,\n      )}\n    />\n  );\n}\n\nexport function SeparatorLabel({ className, children }: SeparatorLabelProps) {\n  return (\n    <span\n      data-slot=\"separator-label\"\n      className={cx(\"shrink-0 px-3 text-xs leading-none text-muted-foreground\", className)}\n    >\n      {children}\n    </span>\n  );\n}\n\nexport default Separator;\n"
+    }
+  ],
+  "docs": "https://schedjs.github.io/schedjs/docs/ui/separator",
+  "version": "1.0.0"
+}

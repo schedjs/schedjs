@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>ui-gate react harness</title>
+  </head>
+  <body>
+    <script>window.addEventListener("error", (e) => { window.__gateError = String(e.message) + " @ " + e.filename + ":" + e.lineno; }); window.addEventListener("unhandledrejection", (e) => { window.__gateError = "rejection: " + String(e.reason); });</script>
+    <main id="item"></main>
+    <script type="module" src="./react-entry.tsx"></script>
+  </body>
+</html>

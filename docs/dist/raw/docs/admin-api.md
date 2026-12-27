@@ -2,35 +2,18 @@
 
 > REST reference — health, runs, tasks, schedules, queue, webhooks, trigger tokens and deliveries
 
-The daemon serves a small JSON API under `--admin-port` (mount point `/api`). Bearer auth
-is required when `SCHED_ADMIN_KEY` is set:
-
-```text
-Authorization: Bearer <SCHED_ADMIN_KEY>
-```
-
-Unauthenticated requests get `401 { "error": "unauthorized" }`. When no key is configured,
-the API is open (bind to a private host in that case).
-
-**Exception: GET /health is always open** — even with a key configured, the health
-probe answers without credentials (compose healthchecks / LB probes carry none, and the
-payload has no secrets). Every other route 401s without the key.
-
-**Three access levels** (also declared as `securitySchemes` in the OpenAPI spec):
+The daemon serves a small JSON API under `--admin-port` (mount point `/api`).
+Auth is explicit (requirements:209/212, task:5829/5831) — `createAdminApi`**throws** without `auth: { mode }`; there is no silent dev-open.
 
 <table>
 <thead>
   <tr>
     <th>
-      Level
+      Mode
     </th>
     
     <th>
-      Credential
-    </th>
-    
-    <th>
-      Access
+      Credentials
     </th>
   </tr>
 </thead>
@@ -38,75 +21,279 @@ payload has no secrets). Every other route 401s without the key.
 <tbody>
   <tr>
     <td>
-      admin (<code>
-        adminKey
-      </code>
-      
-      )
-    </td>
-    
-    <td>
       <code>
-        Authorization: Bearer <SCHED_ADMIN_KEY>
+        users
       </code>
     </td>
     
     <td>
-      every route
-    </td>
-  </tr>
-  
-  <tr>
-    <td>
-      trigger token (<code>
-        triggerToken
+      cookie session from <code>
+        POST /auth/login
       </code>
       
-      )
-    </td>
-    
-    <td>
-      <code>
-        Authorization: Bearer <plaintext from POST /tokens>
-      </code>
-    </td>
-    
-    <td>
-      only <code>
-        POST /tasks/{name}/run
+       (<code>
+        sched_session
       </code>
       
-       of its own task; 403 on any other path/task or a paused/disabled task, 404 when the task is missing, 401 for expired/revoked/unknown tokens
-    </td>
-  </tr>
-  
-  <tr>
-    <td>
-      anonymous (<code>
-        devOpen
+      , HttpOnly, SameSite=Lax, <code>
+        Path=<apiPrefix>
       </code>
       
-      )
-    </td>
-    
-    <td>
-      none
-    </td>
-    
-    <td>
-      <code>
-        GET /health
-      </code>
-      
-      , plus the whole API when <code>
+      ); <code>
         SCHED_ADMIN_KEY
       </code>
       
-       is unset (dev mode, warned in the log)
+       ignored (+warning, bearer → 401)
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        keys
+      </code>
+    </td>
+    
+    <td>
+      <code>
+        Authorization: Bearer <api key>
+      </code>
+      
+       (role key or legacy trigger key) + <code>
+        SCHED_ADMIN_KEY
+      </code>
+      
+       (required)
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        both
+      </code>
+    </td>
+    
+    <td>
+      users + keys (<code>
+        SCHED_ADMIN_KEY
+      </code>
+      
+       required)
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        trusted-proxy
+      </code>
+    </td>
+    
+    <td>
+      signed proxy header: source CIDRs + HMAC-SHA256 + ±60 s ts + one-shot nonce (required; see below)
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        none
+      </code>
+    </td>
+    
+    <td>
+      explicit open API (warning in the log; every credential ignored)
     </td>
   </tr>
 </tbody>
 </table>
+
+Credential checks are enforced on the constructor: `keys`/`both` without a
+non-empty `apiKey` → throw; `trusted-proxy` without `cidrs`/`secret`/`header` →
+throw. Daemon env: `SCHED_ADMIN_KEY` set → mode `both` (wins over
+`SCHED_AUTH_MODE`); else `SCHED_AUTH_MODE` (`users|keys|both|trusted-proxy|none`,
+invalid → fail fast); neither → `none` + warning. An empty `SCHED_ADMIN_KEY`
+counts as unset. Trusted-proxy env: `SCHED_TRUSTED_PROXY_SECRET`,
+`SCHED_TRUSTED_PROXY_CIDRS` (comma-separated), `SCHED_TRUSTED_PROXY_HEADER`
+(default `x-sched-proxy`).
+
+**Trusted-proxy wire format.** The embedding host vouches for its user with two
+headers:
+
+```text
+<sched-proxy-header>:           <len(login)>:<login>|<role>|<ts-ms>|<nonce-hex-16>
+<sched-proxy-header>-signature: hex(HMAC-SHA256(secret, <header value>))
+```
+
+- canonical payload is UTF-8, exactly 4 `|`-separated fields; login `^[a-z0-9._-]{3,64}$`
+and `<len(login)>` must equal its length (bytes = chars), role `admin|operator|viewer`,
+`ts-ms` within ±60 s of the server clock, `nonce-hex-16` lowercase hex;
+- source socket IP must be inside `cidrs` (IPv4/IPv6 CIDR or bare IP);
+- nonce is one-shot: in-memory cache TTL 120 s, cap 10 000 — overflow → anon
+(fail-closed, no eviction). Single-instance only: multi-instance needs a shared
+nonce store (out of scope);
+- anything off (foreign source, bad signature, stale ts, replay, malformed
+payload) → anon → `401` on protected routes. Subject is `actor='proxy:<login>'`,
+`detail.kind='proxy'`; no `users` row is created (revoke trust = rotate `secret`).
+
+**Cookie attributes.** `sched_session` — HttpOnly, SameSite=Lax, `Path` = API
+mount prefix (daemon `/api`; `createAdminApi({ apiPrefix })`, default `/`),
+`Secure` when the request is direct https or `X-Forwarded-Proto: https` **from a
+trusted-proxy CIDR**. Behind a TLS-terminating proxy configure `auth.trustedProxy`
+(cidrs, even in `users`/`both` mode) so the forwarded proto and the CSRF
+`expectedOrigin` are trusted; without it the proxy origin looks like plain http
+and cookie mutations behind https are rejected as `csrf`.
+
+**Exception: GET /health, POST /auth/login, POST /auth/logout and
+POST /sources/{id}/push are always open** — health probes and the push
+webhook carry no admin credentials. Everything else resolves a subject by the
+priority table: Bearer `SCHED_ADMIN_KEY` / ApiKey (role or trigger) -> cookie
+session -> trusted-proxy -> anon (401). An invalid Bearer ALWAYS fails closed
+(401) — a cookie never rescues it.
+
+**Default-deny role matrix** (`viewer` < `operator` < `admin`, requirements:209):
+every route has an explicit minimum role; a `(method, path)` pair that is not in
+the matrix is `404`. A trigger key reaches ONLY `POST /tasks/{name}/run` of its
+own task (403 on any other path/task, 404 when the task is missing, 401 for
+expired/revoked/unknown); paused/disabled own task -> 403. Unknown route with
+valid credentials -> 404; without credentials -> 401.
+
+<table>
+<thead>
+  <tr>
+    <th>
+      Minimum role
+    </th>
+    
+    <th>
+      Routes
+    </th>
+  </tr>
+</thead>
+
+<tbody>
+  <tr>
+    <td>
+      viewer
+    </td>
+    
+    <td>
+      <code>
+        GET /queue
+      </code>
+      
+      , <code>
+        /runs*
+      </code>
+      
+      , <code>
+        /schedules*
+      </code>
+      
+      , <code>
+        /tasks*
+      </code>
+      
+      , <code>
+        /sources*
+      </code>
+      
+      , <code>
+        /deliveries
+      </code>
+      
+      , <code>
+        /webhooks*
+      </code>
+      
+      , <code>
+        /policy
+      </code>
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      operator
+    </td>
+    
+    <td>
+      mutations of queue/runs/schedules/tasks/sources (<code>
+        POST
+      </code>
+      
+      /<code>
+        PATCH
+      </code>
+      
+      /<code>
+        PUT
+      </code>
+      
+      /<code>
+        DELETE
+      </code>
+      
+      , actions pause/resume/retry/cancel/refresh/drift/pin)
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      admin
+    </td>
+    
+    <td>
+      <code>
+        /secrets*
+      </code>
+      
+      , <code>
+        PUT /policy
+      </code>
+      
+      , <code>
+        DELETE /sources/{id}/purge
+      </code>
+      
+      , source push tokens <code>
+        /sources/{id}/tokens
+      </code>
+      
+      , <code>
+        /webhooks
+      </code>
+      
+       CRUD + actions, <code>
+        /tokens*
+      </code>
+      
+      , <code>
+        /keys*
+      </code>
+      
+      , <code>
+        /users*
+      </code>
+      
+      , <code>
+        /sessions/{id}
+      </code>
+      
+      , <code>
+        /audit
+      </code>
+    </td>
+  </tr>
+</tbody>
+</table>
+
+**CSRF (cookie-auth only):** every mutating method (`POST`/`PUT`/`PATCH`/`DELETE`)
+must carry `Origin` equal to the request's `scheme://host` — missing, `null` or a
+foreign Origin -> `403 { "error": "csrf" }`. Bearer requests need no Origin; `GET`
+never mutates. Login rate-limit: 5 failures per `(login, ip)` in 60 s -> `429 { "error": "too-many-requests", "retryAfter": N }` + `Retry-After` (lock
+`60 * 2^(n-5)` s, cap 900 s, reset on success/expiry; in-process counter).
 
 > **Machine-readable contract.** An OpenAPI 3.1 spec ships with the server package:
 > `@schedjs/admin-api/openapi.json` — generate a client in any language with
@@ -327,8 +514,10 @@ run that started before `since` is not in the window even if it failed inside it
 (see [Runs → Filtering run history](runs#filtering-run-history)).
 
 ```json
-{ "runs": [ { "id": "...", "taskName": "greet", "status": "failed", ... } ] }
+{ "runs": [ { "id": "...", "taskName": "greet", "status": "failed", ... } ], "total": 123 }
 ```
+
+`total` is the number of rows under the same filters (ignoring `limit`/`offset`); the UI pager uses it to show the real page count. The field is additive; an older server does not send it.
 
 ```text
 GET /runs/:id          → the RunRecord, or 404
@@ -574,7 +763,9 @@ answers `201`. Without a `dedupKey` every POST creates a new schedule.
 - Validation is identical to `tasks.json` (fail-fast): unknown task → `404`; a malformed
 schedule, bad tz, invalid policy → `400`.
 - Created schedules are **runtime-owned** (`fileManaged: false`) — sync never disables
-them; remove one with `DELETE /schedules/:id`.
+them; remove one with `DELETE /schedules/:id`. On a source-imported task the
+created/upserted schedule is operator-owned (`owner=operator`) and audited as
+`source.task.schedule_operator`, so manifest sync never removes/overwrites it.
 
 ### GET /schedules
 
@@ -612,7 +803,10 @@ effective tz changed; runtime state (lock, fail count, retry count, last run) is
 preserved. Body: `{ schedule: { cron | interval | once, timezone?, data?, externalId?, dedupKey?, retry?, priority? }, tz? }` — same entry shape as
 `POST /schedules`, so a rule-only patch like `{ "schedule": { "cron": "0 9 * * *" } }`
 updates the rule and leaves `data`/`dedupKey`/`retry` untouched. 404 on unknown
-id, 400 on a bad rule/tz.
+id, 400 on a bad rule/tz. Any edit (rule, tz or data) of a schedule of a
+source-imported task (`origin=source:<id>`) claims it for the operator: `owner`
+becomes `operator`, manifest sync holds the schedule and only reports its
+recommendation — audited as `source.task.schedule_operator`.
 
 `DELETE /schedules/:id` removes the schedule but **keeps its runs** — the audit trail
 survives. `POST /schedules/:id/pause|resume` toggles only the schedule-level flag
@@ -783,6 +977,11 @@ completion / skip branches / webhook delete (at-least-once on crash).
 
 ## Trigger tokens
 
+`/tokens` is an alias of `/keys` fixed to `scope=trigger` (requirements:211):
+new keys get the `sched_` prefix (32 random bytes base64url; `prefix`
+field = first 8 chars of the secret) and are dual-written to the legacy
+`trigger_tokens` table.
+
 <table>
 <thead>
   <tr>
@@ -829,7 +1028,11 @@ completion / skip branches / webhook delete (at-least-once on crash).
     </td>
     
     <td>
-      metadata only (no plaintext, no hash)
+      <code>
+        scope=trigger
+      </code>
+      
+       keys metadata only (no plaintext, no hash)
     </td>
   </tr>
   
@@ -841,7 +1044,11 @@ completion / skip branches / webhook delete (at-least-once on crash).
     </td>
     
     <td>
-      revoke immediately (→ 401 on the next call)
+      revoke immediately (200 <code>
+        {ok,id,revokedAt}
+      </code>
+      
+      ; unknown id → 204 no-op)
     </td>
   </tr>
 </tbody>
@@ -852,6 +1059,384 @@ from the path): other path/task → 403, paused/disabled own task → 403, missi
 task → 404, bad/expired/revoked token → 401. `triggeredBy` becomes
 `token:<label>` (a body `triggeredBy` is ignored) and `lastUsedAt` is touched
 best-effort.
+
+## Users, keys, audit
+
+<table>
+<thead>
+  <tr>
+    <th>
+      Route
+    </th>
+    
+    <th>
+      Min role
+    </th>
+    
+    <th>
+      Description
+    </th>
+  </tr>
+</thead>
+
+<tbody>
+  <tr>
+    <td>
+      <code>
+        POST /auth/login
+      </code>
+    </td>
+    
+    <td>
+      anon (users/both only)
+    </td>
+    
+    <td>
+      body <code>
+        { login, password }
+      </code>
+      
+       → 200 <code>
+        { user }
+      </code>
+      
+       + <code>
+        Set-Cookie: sched_session=...; HttpOnly; SameSite=Lax
+      </code>
+      
+      ; bad creds/disabled → 401; 404 in other modes
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        POST /auth/logout
+      </code>
+    </td>
+    
+    <td>
+      anon (users/both only)
+    </td>
+    
+    <td>
+      204 no-op without credentials; with a live session — revoke + clear cookie
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        GET /me
+      </code>
+    </td>
+    
+    <td>
+      viewer (any authenticated principal; trigger keys → 403)
+    </td>
+    
+    <td>
+      current subject <code>
+        { subject: { kind, role, login?, userId?, actor?, keyId?, label? } }
+      </code>
+      
+       — no key/session material; 401 without credentials
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        GET /users?limit=&offset=
+      </code>
+    </td>
+    
+    <td>
+      admin
+    </td>
+    
+    <td>
+      metadata only (never <code>
+        passwordHash
+      </code>
+      
+      )
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        POST /users
+      </code>
+    </td>
+    
+    <td>
+      admin
+    </td>
+    
+    <td>
+      body <code>
+        { login, password, role }
+      </code>
+      
+       → 201 <code>
+        { user }
+      </code>
+      
+      ; login <code>
+        ^[a-z0-9._-]{3,64}$
+      </code>
+      
+      , password >= 12, duplicate → 409
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        GET /users/{id}
+      </code>
+    </td>
+    
+    <td>
+      admin
+    </td>
+    
+    <td>
+      one user (bare record); 404 when missing
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        PUT /users/{id}
+      </code>
+    </td>
+    
+    <td>
+      admin
+    </td>
+    
+    <td>
+      partial <code>
+        { role?, disabled? }
+      </code>
+      
+       → 200 <code>
+        { user }
+      </code>
+      
+      ; role change/disable revokes all sessions (revoke first, fail-safe); disabling/demoting the last active admin → 409 <code>
+        { error: 'last-admin' }
+      </code>
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        POST /users/{id}/password
+      </code>
+    </td>
+    
+    <td>
+      admin
+    </td>
+    
+    <td>
+      body <code>
+        { password }
+      </code>
+      
+       (>= 12) → 204; revokes all sessions of the user
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        POST /users/{id}/sessions/revoke
+      </code>
+    </td>
+    
+    <td>
+      admin
+    </td>
+    
+    <td>
+      revoke every session of one user → 204 (unknown user → 204 no-op)
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        DELETE /sessions/{id}
+      </code>
+    </td>
+    
+    <td>
+      admin
+    </td>
+    
+    <td>
+      revoke one session → 204 (unknown → 204 no-op)
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        GET /keys?scope=&taskName=&subjectUserId=&limit=&offset=
+      </code>
+    </td>
+    
+    <td>
+      admin
+    </td>
+    
+    <td>
+      API keys metadata (never hash/plaintext)
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        POST /keys
+      </code>
+    </td>
+    
+    <td>
+      admin
+    </td>
+    
+    <td>
+      body <code>
+        { label, scope, taskName?, expiresAt? }
+      </code>
+      
+       → 201 <code>
+        { key, plaintext }
+      </code>
+      
+       (plaintext shown once); prefix <code>
+        sched_
+      </code>
+      
+       (the type is <code>
+        scope
+      </code>
+      
+       in the record, not a second token prefix); role keys default <code>
+        expiresAt = now + 90d
+      </code>
+      
+      ; explicit <code>
+        expiresAt: null
+      </code>
+      
+       (no expiry) is admin-only and audited <code>
+        key.issue
+      </code>
+      
+       <code>
+        detail.noExpiry=true
+      </code>
+      
+      ; <code>
+        scope=trigger
+      </code>
+      
+       requires non-empty <code>
+        taskName
+      </code>
+      
+       (and is dual-written to <code>
+        trigger_tokens
+      </code>
+      
+      )
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        POST /keys/{id}/revoke
+      </code>
+    </td>
+    
+    <td>
+      admin
+    </td>
+    
+    <td>
+      revoke immediately → 204 (unknown → 204 no-op)
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        GET /audit?actor=&action=&from=&to=&limit=
+      </code>
+    </td>
+    
+    <td>
+      admin
+    </td>
+    
+    <td>
+      audit journal (<code>
+        { events }
+      </code>
+      
+      ): filters by actor/action/inclusive time window; events: <code>
+        auth.login.ok/fail
+      </code>
+      
+      , <code>
+        auth.logout
+      </code>
+      
+      , <code>
+        user.create/role/disable/enable/password.reset
+      </code>
+      
+      , <code>
+        key.issue/revoke/used_after_revoke
+      </code>
+      
+      , <code>
+        session.revoke
+      </code>
+      
+      , <code>
+        trigger.revoke
+      </code>
+      
+      , <code>
+        secret.set/delete
+      </code>
+      
+      , <code>
+        policy.update
+      </code>
+      
+      , <code>
+        webhook.rotate
+      </code>
+    </td>
+  </tr>
+</tbody>
+</table>
+
+Session model (requirements:210): idle 24 h, absolute 7 days; role/login/disabled
+state are read from Storage on every request. Secrets, passwords and key
+material never appear in responses or audit details.
 
 ## Deliveries
 
@@ -1056,6 +1641,400 @@ until `previousSecretExpiresAt`.
 
 ## Errors
 
-- `404` — unknown resource
-- `405` — method not allowed on a route
+- `400` — validation (body/shape/password <12/login/role/scope/ISO `expiresAt`)
+- `401 { "error": "unauthorized" }` — missing/invalid/expired/revoked credentials or disabled owner (no distinction)
+- `403 { "error": "forbidden" }` — role below the matrix / trigger key outside its own task
+- `403 { "error": "csrf" }` — cookie-auth mutation without a same-origin `Origin`
+- `404` — unknown route, wrong method, or missing entity
+- `409 { "error": "last-admin" }` — disabling/demoting the last active admin
+- `429 { "error": "too-many-requests", "retryAfter": N }` + `Retry-After` — login rate-limit
 - `500` — internal error with the message in `{ "error": "..." }`
+
+Revoking an unknown key/session is an idempotent `204` no-op.
+
+## Sources, secrets, policy
+
+Concept overview — manifest format, transports, sync states, ownership,
+ceilings and embedding: [Task sources](sources).
+
+<table>
+<thead>
+  <tr>
+    <th>
+      Route
+    </th>
+    
+    <th>
+      What it does
+    </th>
+  </tr>
+</thead>
+
+<tbody>
+  <tr>
+    <td>
+      <code>
+        GET /sources
+      </code>
+    </td>
+    
+    <td>
+      list sources; each carries <code>
+        state
+      </code>
+      
+       (<code>
+        ok|degraded|invalid|archived
+      </code>
+      
+      ), <code>
+        lastError
+      </code>
+      
+       and <code>
+        policyDrift
+      </code>
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        POST /sources
+      </code>
+    </td>
+    
+    <td>
+      create a source (<code>
+        id
+      </code>
+      
+      , <code>
+        type
+      </code>
+      
+      , <code>
+        data
+      </code>
+      
+      , <code>
+        ceiling
+      </code>
+      
+      ); bad id/type → 400, duplicate → 409, ceiling outside global → 409 <code>
+        policy-conflict
+      </code>
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        GET /sources/{id}
+      </code>
+    </td>
+    
+    <td>
+      one source (404 when missing)
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        PATCH /sources/{id}
+      </code>
+    </td>
+    
+    <td>
+      update <code>
+        data
+      </code>
+      
+      /<code>
+        ceiling
+      </code>
+      
+      /<code>
+        type
+      </code>
+      
+      ; <code>
+        id
+      </code>
+      
+       is immutable (400); ceiling outside global → 409 <code>
+        policy-conflict
+      </code>
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        DELETE /sources/{id}
+      </code>
+    </td>
+    
+    <td>
+      soft delete: source archived + tasks orphaned (<code>
+        ?purgeTasks=true
+      </code>
+      
+       purges the task rows)
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        POST /sources/{id}/refresh
+      </code>
+    </td>
+    
+    <td>
+      sync the manifest now; returns the sync result (<code>
+        outcome
+      </code>
+      
+      , <code>
+        state
+      </code>
+      
+      , <code>
+        applied
+      </code>
+      
+      , <code>
+        orphaned
+      </code>
+      
+      , <code>
+        restored
+      </code>
+      
+      , <code>
+        drifted
+      </code>
+      
+      )
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        GET /sources/{id}/manifest
+      </code>
+    </td>
+    
+    <td>
+      last accepted manifest + digest (404 when never synced)
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        GET /sources/{id}/tasks
+      </code>
+    </td>
+    
+    <td>
+      imported tasks with <code>
+        orphaned
+      </code>
+      
+       and <code>
+        pinned
+      </code>
+      
+       flags
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        GET /sources/{id}/drift
+      </code>
+    </td>
+    
+    <td>
+      pending ownership drift (pinned fields, operator-owned schedules)
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        POST /sources/{id}/tasks/{taskId}/accept
+      </code>
+    </td>
+    
+    <td>
+      accept the recommendation (pin cleared, <code>
+        schedule.owner
+      </code>
+      
+       stays <code>
+        operator
+      </code>
+      
+      ); editing a source task's schedule via <code>
+        POST
+      </code>
+      
+      /<code>
+        PATCH /schedules
+      </code>
+      
+       claims <code>
+        owner=operator
+      </code>
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        POST /sources/{id}/tasks/{taskId}/reject
+      </code>
+    </td>
+    
+    <td>
+      hide drift for the current digest (<code>
+        source_task_drift
+      </code>
+      
+      )
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        POST
+      </code>
+      
+      /<code>
+        DELETE /sources/{id}/tasks/{taskId}/pin
+      </code>
+    </td>
+    
+    <td>
+      pin / unpin a task (sync holds config/inputSchema/timeoutMs)
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        DELETE /sources/{id}/purge
+      </code>
+    </td>
+    
+    <td>
+      purge all task rows of a source explicitly
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        POST /sources/{id}/tokens
+      </code>
+    </td>
+    
+    <td>
+      create a push token (plaintext returned once); <code>
+        DELETE …/tokens?tokenId=
+      </code>
+      
+       revokes it
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        POST /sources/{id}/push
+      </code>
+    </td>
+    
+    <td>
+      push webhook authenticated by the source push token only (401 without/foreign/revoked)
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        GET /secrets
+      </code>
+    </td>
+    
+    <td>
+      secret names/meta only — write-only, values/ciphertext never returned
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        PUT /secrets/{name}
+      </code>
+    </td>
+    
+    <td>
+      set a secret value (<code>
+        {value}
+      </code>
+      
+      ); 501 when the secret store has no master key
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        DELETE /secrets/{name}
+      </code>
+    </td>
+    
+    <td>
+      delete a secret
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        GET /policy
+      </code>
+    </td>
+    
+    <td>
+      stored global ceiling + <code>
+        drift
+      </code>
+      
+       (tasks.json runners vs storage)
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        PUT /policy
+      </code>
+    </td>
+    
+    <td>
+      replace the global ceiling; narrowing that breaks a source → 409 <code>
+        {error:'policy-conflict', conflicts:[...]}
+      </code>
+    </td>
+  </tr>
+</tbody>
+</table>

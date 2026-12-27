@@ -9,20 +9,24 @@ import {
   createEventLogger,
   createHttpRunner,
   createIngestionHandler,
+  createManifestFetcher,
   createProcessRunner,
+  createSourceSyncService,
   createSqliteStorage,
   createSshRunner,
+  ensurePolicyInitialized,
   loadTasksJson,
+  readPolicyStatus,
   readTasksJsonAlertsSync,
   readTasksJsonTaskAlertsSync,
   readTasksJsonRunnersSync,
   syncTasks,
 } from '@schedjs/core';
-import { createAdminApi } from '@schedjs/admin-api';
+import { createAdminApi, type AdminAuthConfig } from '@schedjs/admin-api';
 import { createMcpRunner } from '@schedjs/mcp';
 import { createIngressServer, type HookHandler, type IngressLimits, type IngressServer } from './ingress.js';
 import type { AdminApi } from '@schedjs/admin-api';
-import type { Engine, Runner, Storage } from '@schedjs/core';
+import type { Engine, Runner, SourceRecord, SourceSyncService, Storage } from '@schedjs/core';
 
 /** @schedjs/daemon version — reported via /health (the shell footer shows it). */
 const DAEMON_VERSION = (() => {
@@ -41,8 +45,82 @@ export interface DaemonAdminOptions {
   port: number;
   /** Bind host. Default: 127.0.0.1. */
   host?: string;
-  /** Required Bearer token (SCHED_ADMIN_KEY). Unset → open (dev mode). */
+  /** Bearer admin key (SCHED_ADMIN_KEY). Set without `mode` → mode 'both'. */
   apiKey?: string;
+  /** Explicit auth mode (SCHED_AUTH_MODE). Without key and mode → 'none' + warning. */
+  mode?: AdminAuthConfig['mode'];
+  /** Signed trusted-proxy header (SCHED_TRUSTED_PROXY_*). */
+  trustedProxy?: { header: string; secret: string; cidrs: string[] };
+  trustedProxyMaxSkewMs?: number;
+  /** TLS-terminating proxy in front (env SCHED_ADMIN_PROXY_TLS=1): trust X-Forwarded-Proto: https. */
+  proxyTls?: boolean;
+}
+
+const AUTH_MODES: readonly AdminAuthConfig['mode'][] = ['users', 'keys', 'both', 'trusted-proxy', 'none'];
+
+/**
+ * Env → explicit AdminAuthConfig (requirements:212, task:5831):
+ *   SCHED_ADMIN_KEY set → mode 'both' (+ that key);
+ *   else SCHED_AUTH_MODE (required for users|keys|both|trusted-proxy);
+ *   neither → mode 'none' (createAdminApi logs the open-API warning).
+ * Empty SCHED_ADMIN_KEY counts as unset. trusted-proxy reads
+ * SCHED_TRUSTED_PROXY_SECRET + SCHED_TRUSTED_PROXY_CIDRS (+ optional _HEADER).
+ * Credential checks (keys/both need a key; trusted-proxy needs cidrs+secret)
+ * are enforced by createAdminApi on the constructor.
+ */
+export function resolveAdminAuth(
+  admin: Pick<DaemonAdminOptions, 'apiKey' | 'mode' | 'trustedProxy' | 'trustedProxyMaxSkewMs' | 'proxyTls'> | undefined,
+  env: NodeJS.ProcessEnv = {},
+): AdminAuthConfig {
+  const nonEmpty = (v: string | undefined): string | undefined => {
+    const t = typeof v === 'string' ? v.trim() : '';
+    return t.length > 0 ? t : undefined;
+  };
+  const apiKey = nonEmpty(admin?.apiKey) ?? nonEmpty(env.SCHED_ADMIN_KEY);
+  let mode: AdminAuthConfig['mode'];
+  if (admin?.mode !== undefined) {
+    if (!(AUTH_MODES as readonly string[]).includes(admin.mode)) {
+      throw new Error(
+        `daemon admin.mode must be users|keys|both|trusted-proxy|none (got '${String(admin.mode)}')`,
+      );
+    }
+    mode = admin.mode;
+  } else if (apiKey !== undefined) {
+    mode = 'both';
+  } else {
+    const raw = (env.SCHED_AUTH_MODE ?? '').trim();
+    if (raw.length === 0) {
+      mode = 'none';
+    } else if ((AUTH_MODES as readonly string[]).includes(raw)) {
+      mode = raw as AdminAuthConfig['mode'];
+    } else {
+      throw new Error(
+        `SCHED_AUTH_MODE must be users|keys|both|trusted-proxy|none (got '${raw}')`,
+      );
+    }
+  }
+  let trustedProxy = admin?.trustedProxy;
+  if (trustedProxy === undefined && mode === 'trusted-proxy') {
+    trustedProxy = {
+      header: (env.SCHED_TRUSTED_PROXY_HEADER ?? '').trim() || 'x-sched-proxy',
+      secret: env.SCHED_TRUSTED_PROXY_SECRET ?? '',
+      cidrs: (env.SCHED_TRUSTED_PROXY_CIDRS ?? '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0),
+    };
+  }
+  const rawProxyTls = (env.SCHED_ADMIN_PROXY_TLS ?? '').trim().toLowerCase();
+  const proxyTls =
+    admin?.proxyTls === true ||
+    (admin?.proxyTls === undefined && (rawProxyTls === '1' || rawProxyTls === 'true' || rawProxyTls === 'yes'));
+  return {
+    mode,
+    ...(apiKey !== undefined ? { apiKey } : {}),
+    ...(trustedProxy !== undefined ? { trustedProxy } : {}),
+    ...(admin?.trustedProxyMaxSkewMs !== undefined ? { trustedProxyMaxSkewMs: admin.trustedProxyMaxSkewMs } : {}),
+    ...(proxyTls ? { proxyTls: true } : {}),
+  };
 }
 
 export interface DaemonOptions {
@@ -60,6 +138,8 @@ export interface DaemonOptions {
   runners?: Record<string, Runner>;
   /** Admin control plane: JSON api under /api/* + morda at / (same origin). */
   admin?: DaemonAdminOptions;
+  /** Environment for auth wiring (default process.env; test seam). */
+  env?: NodeJS.ProcessEnv;
   /** Incoming-webhook ingress listener (K2/K3, task:5561): default off. */
   ingress?: {
     port: number;
@@ -129,6 +209,11 @@ export interface DaemonOptions {
    * deliberately no CLI flag (the env covers compose / Portainer).
    */
   startPaused?: boolean;
+  /** Source manifest fetcher (task:5788 pull loop; task:5790 built-in transports
+   * are the default). Override to plug internal in-process providers. */
+  sourceFetcher?: (source: SourceRecord) => Promise<unknown>;
+  /** Source pull-loop tick cadence (ms). Default 60 s; 0 disables the loop. */
+  sourcePullTickMs?: number;
 }
 
 export interface Daemon {
@@ -172,15 +257,17 @@ export function createDaemon(options: DaemonOptions): Daemon {
   const db = options.storage ? null : new DatabaseSync(options.dbPath!);
   const storage = options.storage ?? createSqliteStorage(db!);
   // Runners: an explicit embedded override wins; otherwise the default registry
-  // is built with the sandbox ceilings from tasks.json `runners` (read sync —
-  // createDaemon is sync, start() is where the async load happens).
+  // is built WITHOUT baked-in sandbox ceilings — ceilings are runtime policy in
+  // storage (seeded from tasks.json `runners` on first start, task:5785), so
+  // editing them never needs a restart. `fileRunners` is still read sync here
+  // (createDaemon is sync) for the first-run policy seed + drift check.
   const fileRunners = options.runners ? undefined : readTasksJsonRunnersSync(options.tasksPath);
   const runners = options.runners ?? {
     http: createHttpRunner(),
-    docker: createDockerRunner(fileRunners?.docker),
-    process: createProcessRunner(fileRunners?.process),
-    ssh: createSshRunner(fileRunners?.ssh),
-    mcp: createMcpRunner(fileRunners?.mcp),
+    docker: createDockerRunner(),
+    process: createProcessRunner(),
+    ssh: createSshRunner(),
+    mcp: createMcpRunner(),
   };
 
   // Dispatcher: the engine holds a single Runner seam; per-task selection
@@ -237,6 +324,19 @@ export function createDaemon(options: DaemonOptions): Daemon {
   const cancelEventLogger = createEventLogger({
     filter: ['cancel-sent', 'cancel-ack', 'cancel-failed', 'cancel-no-channel'],
   });
+
+  const sourceFetcher = options.sourceFetcher ?? createManifestFetcher();
+  const serviceSourceSync: SourceSyncService = createSourceSyncService({
+        storage,
+        fetchManifest: sourceFetcher,
+        validateConfigFor: (runnerName) => {
+          const impl = runners[runnerName];
+          return impl?.validateConfig ? (t) => impl.validateConfig!(t) : undefined;
+        },
+        ...(alerts ? { onAlert: (event) => alerts.handleEvent(event as never) } : {}),
+        ...(options.now ? { now: options.now } : {}),
+        ...(options.sourcePullTickMs !== undefined ? { tickIntervalMs: options.sourcePullTickMs } : {}),
+      });
 
   const engine = createEngine({
     storage,
@@ -302,9 +402,14 @@ export function createDaemon(options: DaemonOptions): Daemon {
       // R2: the pause flag lives in the engine — hand the API the accessor so
       // GET/POST /queue drive the real queue, not a daemon-side mirror.
       queue: engine,
+      sourceSync: serviceSourceSync,
+      policyDrift: async () =>
+        (await readPolicyStatus(storage, readTasksJsonRunnersSync(options.tasksPath))).drift,
       version: DAEMON_VERSION,
+      apiPrefix: '/api',
+      // requirements:212 — explicit auth always; env resolved once here.
+      auth: resolveAdminAuth(options.admin, options.env ?? process.env),
       ...(options.artifactsS3 ? { artifactsReader: await createS3ArtifactReader(options.artifactsS3) } : {}),
-      ...(options.admin.apiKey ? { auth: { apiKey: options.admin.apiKey } } : {}),
     });
     adminServer = createServer((req, res) => {
       const url = new URL(req.url ?? '/', 'http://localhost');
@@ -343,6 +448,15 @@ export function createDaemon(options: DaemonOptions): Daemon {
     getIngressServer: () => ingressServer?.server,
     async start() {
       try {
+        // First-run policy seed (first run wins): tasks.json `runners` becomes
+        // the global ceiling in storage; later starts never overwrite it and a
+        // file divergence is WARN-logged as policy-drift (API/UI flag comes
+        // from readPolicyStatus). Embedded hosts (explicit runners override)
+        // do not seed from the file — they keep whatever policy is in storage.
+        // Seeded BEFORE startAdmin so an admin request never sees an unseeded policy.
+        if (fileRunners !== undefined) {
+          await ensurePolicyInitialized(storage, fileRunners, { warn: (message) => console.warn(message) });
+        }
         await startAdmin();
         const defs = await loadTasksJson(options.tasksPath);
       const registered = new Set(Object.keys(runners));
@@ -382,6 +496,7 @@ export function createDaemon(options: DaemonOptions): Daemon {
             void daemon.runSyncOnce();
           }, syncIntervalMs);
         }
+        serviceSourceSync?.start();
       } catch (err) {
         // a failed start (bad tasks.json, port in use) must not leak the admin
         // server / engine / sqlite handle it already opened
@@ -395,6 +510,7 @@ export function createDaemon(options: DaemonOptions): Daemon {
     async stop() {
       if (syncTimer) clearInterval(syncTimer);
       syncTimer = null;
+      serviceSourceSync?.stop();
       engine.stop();
       if (adminServer) adminServer.close();
       const closeDb = () => {

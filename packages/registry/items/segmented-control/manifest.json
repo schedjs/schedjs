@@ -1,0 +1,44 @@
+{
+  "name": "segmented-control",
+  "type": "registry:component",
+  "title": "Segmented control",
+  "description": "A row of options where exactly one is on, with a sliding indicator.",
+  "docs": "https://schedjs.github.io/schedjs/docs/ui/segmented-control",
+  "version": "1.0.0",
+  "records": {
+    "react": {
+      "dependencies": [
+        "lucide-react@1.94.0",
+        "@schedjs/ui-headless@1.0.0"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/react@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "react/segmented-control.tsx",
+          "target": "components/ui/segmented-control.tsx"
+        }
+      ]
+    },
+    "vue": {
+      "dependencies": [
+        "@lucide/vue@1.94.0",
+        "@schedjs/ui-headless@1.0.0"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/vue@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "vue/segmented-control.vue",
+          "target": "components/ui/segmented-control.vue"
+        }
+      ]
+    }
+  }
+}

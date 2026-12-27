@@ -1,0 +1,26 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "button",
+  "type": "registry:component",
+  "title": "Button",
+  "description": "Button with variants, sizes and pending state, on @ui-sdk/core button.",
+  "dependencies": [
+    "@lucide/vue@1.94.0",
+    "@schedjs/ui-headless@1.0.0"
+  ],
+  "peerDependencies": [
+    "@ui-sdk/core@0.1.0-beta.25",
+    "@ui-sdk/vue@0.1.0-beta.25"
+  ],
+  "registryDependencies": [],
+  "files": [
+    {
+      "path": "vue/button.vue",
+      "target": "components/ui/button.vue",
+      "type": "registry:component",
+      "content": "<!--\n  Provenance: origin=own-work, license=MIT\n  Adapted from keyframery.com (MIT): registry/components/keyframery/button.tsx\n-->\n<script lang=\"ts\">\nimport { defineComponent, h } from \"vue\";\nimport { Button as ButtonPart } from \"@ui-sdk/vue/button\";\n\nfunction cx(...parts: Array<string | false | null | undefined>): string {\n  return parts.filter(Boolean).join(\" \");\n}\n\ntype ButtonVariant = \"default\" | \"primary\" | \"ghost\" | \"destructive\";\ntype ButtonSize = \"sm\" | \"md\" | \"lg\" | \"icon\" | \"icon-sm\" | \"icon-lg\";\n\nconst VARIANTS: Record<ButtonVariant, string> = {\n  default: \"border border-border bg-background text-foreground shadow-sm hover:bg-accent hover:text-accent-foreground\",\n  primary: \"border border-primary bg-primary text-primary-foreground shadow-sm hover:bg-primary/90\",\n  ghost: \"bg-transparent text-foreground hover:bg-accent hover:text-accent-foreground\",\n  destructive: \"border border-border bg-background text-destructive shadow-sm hover:bg-destructive/10\",\n};\n\nconst SIZES: Record<ButtonSize, string> = {\n  sm: \"h-7 gap-1.5 rounded-[8px] px-2.5 text-xs [&_svg]:size-3.5\",\n  md: \"h-8 gap-1.5 rounded-[9px] px-3 text-[13px] [&_svg]:size-4\",\n  lg: \"h-9 gap-2 rounded-[10px] px-4 text-sm [&_svg]:size-4\",\n  \"icon-sm\": \"size-7 rounded-[8px] [&_svg]:size-3.5\",\n  icon: \"size-8 rounded-[9px] [&_svg]:size-4\",\n  \"icon-lg\": \"size-9 rounded-[10px] [&_svg]:size-4\",\n};\n\nexport const Button = defineComponent({\n  name: \"Button\",\n  props: {\n    variant: { type: String as () => ButtonVariant, default: \"default\" },\n    size: { type: String as () => ButtonSize, default: \"md\" },\n  },\n  setup(props, { attrs, slots }) {\n    return () =>\n      h(\n        ButtonPart,\n        {\n          ...attrs,\n          \"data-variant\": props.variant,\n          \"data-size\": props.size,\n          class: cx(\n            \"sched-button inline-flex shrink-0 cursor-pointer items-center justify-center leading-none font-medium whitespace-nowrap outline-none select-none\",\n            \"transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background\",\n            \"disabled:pointer-events-none disabled:opacity-50 data-pending:cursor-progress\",\n            \"[&_svg]:pointer-events-none [&_svg]:shrink-0\",\n            VARIANTS[props.variant],\n            SIZES[props.size],\n            (attrs as { class?: string }).class,\n          ),\n        },\n        slots,\n      );\n  },\n});\n\nexport const ButtonIcon = defineComponent({\n  name: \"ButtonIcon\",\n  setup(_, { attrs, slots }) {\n    return () =>\n      h(\n        \"span\",\n        {\n          ...attrs,\n          \"data-slot\": \"button-icon\",\n          \"aria-hidden\": \"true\",\n          class: cx(\"inline-grid shrink-0 place-items-center\", (attrs as { class?: string }).class),\n        },\n        slots.default?.(),\n      );\n  },\n});\n\nexport default Button;\n</script>\n"
+    }
+  ],
+  "docs": "https://schedjs.github.io/schedjs/docs/ui/button",
+  "version": "1.0.0"
+}

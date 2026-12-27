@@ -1,7 +1,16 @@
 import type { Pool, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import { createPool } from 'mysql2/promise';
+import { randomUUID } from 'node:crypto';
+import { assertApiKeyInvariant, defaultScopeResolver, resolveScope } from '@schedjs/core';
 import type {
+  ScopeResolver,
+  ApiKeyLookup,
+  ApiKeyRecord,
+  ApiKeyScope,
   ArtifactRef,
+  AuditRecord,
+  SourceRecord,
+  SourceTokenRecord,
   CompleteResult,
   DeliveryRecord,
   DisabledBy,
@@ -14,10 +23,14 @@ import type {
   Schedule,
   ScheduleListFilter,
   ScheduleRecord,
+  SessionLookup,
+  SessionRecord,
   Storage,
   TaskListFilter,
   TaskRecord,
   TriggerToken,
+  UserRecord,
+  UserRole,
   RunUpdate,
   WebhookRecord,
 } from '@schedjs/core';
@@ -67,6 +80,8 @@ interface TaskRow {
   disabled: number;
   disabled_by: string | null;
   file_managed: number;
+  origin?: string | null;
+  meta_json?: string | null;
   created_at: number;
   updated_at: number;
 }
@@ -92,6 +107,7 @@ interface ScheduleRow {
   disabled: number;
   disabled_by: string | null;
   file_managed: number;
+  owner?: string | null;
   created_at: number;
   updated_at: number;
 }
@@ -165,6 +181,103 @@ interface TriggerTokenRow {
   last_used_at: number | null;
 }
 
+interface UserRow {
+  id: string;
+  login: string;
+  password_hash: string;
+  role: string;
+  created_at: number;
+  disabled_at: number | null;
+  last_login_at: number | null;
+}
+
+interface ApiKeyRow {
+  id: string;
+  label: string;
+  key_hash: string;
+  prefix: string | null;
+  key_scope: string;
+  task_name: string | null;
+  subject_user_id: string | null;
+  created_by: string | null;
+  created_at: number;
+  expires_at: number | null;
+  revoked_at: number | null;
+  last_used_at: number | null;
+  subject_disabled?: number | null;
+}
+
+interface SessionRow {
+  id: string;
+  user_id: string;
+  token_hash: string;
+  created_at: number;
+  last_seen_at: number;
+  expires_at: number;
+  revoked_at: number | null;
+  ip: string | null;
+  user_agent: string | null;
+  u_login?: string | null;
+  u_role?: string | null;
+  u_disabled_at?: number | null;
+}
+
+function rowToUser(row: UserRow): UserRecord {
+  return {
+    id: row.id,
+    login: row.login,
+    passwordHash: row.password_hash,
+    role: row.role as UserRole,
+    createdAt: new Date(Number(row.created_at)),
+    disabledAt: row.disabled_at === null || row.disabled_at === undefined ? null : new Date(Number(row.disabled_at)),
+    lastLoginAt: row.last_login_at === null || row.last_login_at === undefined ? null : new Date(Number(row.last_login_at)),
+  };
+}
+
+function rowToApiKey(row: ApiKeyRow): ApiKeyRecord {
+  return {
+    id: row.id,
+    label: row.label,
+    keyHash: row.key_hash,
+    prefix: row.prefix,
+    scope: row.key_scope as ApiKeyScope,
+    taskName: row.task_name,
+    subjectUserId: row.subject_user_id,
+    createdBy: row.created_by,
+    createdAt: new Date(Number(row.created_at)),
+    expiresAt: row.expires_at === null || row.expires_at === undefined ? null : new Date(Number(row.expires_at)),
+    revokedAt: row.revoked_at === null || row.revoked_at === undefined ? null : new Date(Number(row.revoked_at)),
+    lastUsedAt: row.last_used_at === null || row.last_used_at === undefined ? null : new Date(Number(row.last_used_at)),
+  };
+}
+
+function apiKeyToTriggerToken(key: ApiKeyRecord): TriggerToken {
+  return {
+    id: key.id,
+    taskName: key.taskName ?? '',
+    label: key.label,
+    tokenHash: key.keyHash,
+    createdAt: key.createdAt,
+    expiresAt: key.expiresAt,
+    revokedAt: key.revokedAt,
+    lastUsedAt: key.lastUsedAt,
+  };
+}
+
+function rowToSession(row: SessionRow): SessionRecord {
+  return {
+    id: row.id,
+    userId: row.user_id,
+    tokenHash: row.token_hash,
+    createdAt: new Date(Number(row.created_at)),
+    lastSeenAt: new Date(Number(row.last_seen_at)),
+    expiresAt: new Date(Number(row.expires_at)),
+    revokedAt: row.revoked_at === null || row.revoked_at === undefined ? null : new Date(Number(row.revoked_at)),
+    ip: row.ip,
+    userAgent: row.user_agent,
+  };
+}
+
 const epoch = (d: Date | null): number | null => (d ? d.getTime() : null);
 const date = (n: number | null): Date | null => (n === null ? null : new Date(n));
 /** Safe JSON read: a corrupt row (foreign writer, manual edit) must never crash the tick. */
@@ -202,6 +315,8 @@ function rowToTask(row: TaskRow): TaskRecord {
     disabled: row.disabled === 1,
     disabledBy: (row.disabled_by as DisabledBy | null) ?? null,
     fileManaged: row.file_managed === 1,
+    origin: row.origin ?? null,
+    ...(row.meta_json ? { meta: (json(row.meta_json) as TaskRecord['meta']) ?? null } : {}),
   };
 }
 
@@ -236,6 +351,7 @@ function rowToSchedule(row: ScheduleRow): ScheduleRecord {
     disabled: row.disabled === 1,
     disabledBy: (row.disabled_by as DisabledBy | null) ?? null,
     fileManaged: row.file_managed === 1,
+    ...(row.owner ? { owner: row.owner as NonNullable<ScheduleRecord['owner']> } : {}),
   };
 }
 
@@ -287,7 +403,7 @@ function runValues(r: RunRecord): Array<string | number | null> {
   ];
 }
 
-/** Schedule column values in upsert binding order — 19: id + 18 non-id. */
+/** Schedule column values in upsert binding order — 20: id + 19 non-id (created_at/updated_at/scope bound by the caller). */
 function scheduleValues(s: ScheduleRecord): Array<string | number | null> {
   return [
     s.id,
@@ -310,6 +426,7 @@ function scheduleValues(s: ScheduleRecord): Array<string | number | null> {
     s.disabled ? 1 : 0,
     s.disabledBy ?? null,
     s.fileManaged === false ? 0 : 1,
+    s.owner ?? null,
   ];
 }
 
@@ -430,7 +547,9 @@ function isDuplicateKey(err: unknown): boolean {
  * cleanly instead of failing with "duplicate column". MySQL has no
  * `ADD COLUMN IF NOT EXISTS` (MariaDB-only), hence the INFORMATION_SCHEMA guard.
  */
-type MigrationStep = string | { sql: string; guard: { table: string; column: string } } | ((pool: Pool) => Promise<void>);
+/** Migration steps only need query/execute — a PoolConnection satisfies this. */
+type MigrationDb = Pick<Pool, 'query' | 'execute'>;
+type MigrationStep = string | { sql: string; guard: { table: string; column: string } } | ((db: MigrationDb) => Promise<void>);
 
 const MIGRATIONS: Array<{ version: number; up: MigrationStep[] }> = [
   {
@@ -715,39 +834,239 @@ const MIGRATIONS: Array<{ version: number; up: MigrationStep[] }> = [
       },
     ],
   },
+  {
+    // v12 — scope seam (requirements:197 §16.3, task:5784): `scope` column
+    // DEFAULT 'default' (never in a PK/unique key) on every scoped table, plus
+    // the source/secret/policy/audit tables created already carrying it.
+    // ADD COLUMN keeps every existing row (backfill = default); each guard
+    // makes a re-run after a partial migration clean. `scope` is INSERT-only:
+    // never add it to ON DUPLICATE KEY UPDATE or the *_COLUMNS patch maps —
+    // scope is ownership and must not move on updates. utf8mb4 index budget:
+    // source_task_drift PK (255+255+64)*4 = 2296 bytes < 3072 InnoDB limit.
+    version: 12,
+    up: [
+      { sql: `ALTER TABLE scheduled_tasks ADD COLUMN scope VARCHAR(64) NOT NULL DEFAULT 'default'`, guard: { table: 'scheduled_tasks', column: 'scope' } },
+      { sql: `ALTER TABLE schedules ADD COLUMN scope VARCHAR(64) NOT NULL DEFAULT 'default'`, guard: { table: 'schedules', column: 'scope' } },
+      { sql: `ALTER TABLE task_runs ADD COLUMN scope VARCHAR(64) NOT NULL DEFAULT 'default'`, guard: { table: 'task_runs', column: 'scope' } },
+      { sql: `ALTER TABLE webhooks ADD COLUMN scope VARCHAR(64) NOT NULL DEFAULT 'default'`, guard: { table: 'webhooks', column: 'scope' } },
+      { sql: `ALTER TABLE deliveries ADD COLUMN scope VARCHAR(64) NOT NULL DEFAULT 'default'`, guard: { table: 'deliveries', column: 'scope' } },
+      { sql: `ALTER TABLE trigger_tokens ADD COLUMN scope VARCHAR(64) NOT NULL DEFAULT 'default'`, guard: { table: 'trigger_tokens', column: 'scope' } },
+      `CREATE TABLE IF NOT EXISTS sources (
+        id          VARCHAR(255) PRIMARY KEY,
+        scope       VARCHAR(64)  NOT NULL DEFAULT 'default',
+        type        VARCHAR(32)  NOT NULL,
+        state       VARCHAR(16)  NOT NULL DEFAULT 'ok',
+        last_error  TEXT,
+        data        MEDIUMTEXT   NOT NULL,
+        created_at  BIGINT       NOT NULL,
+        updated_at  BIGINT       NOT NULL,
+        KEY idx_sources_scope (scope)
+      )`,
+      `CREATE TABLE IF NOT EXISTS source_tokens (
+        id          VARCHAR(255) PRIMARY KEY,
+        scope       VARCHAR(64)  NOT NULL DEFAULT 'default',
+        source_id   VARCHAR(255) NOT NULL,
+        label       VARCHAR(255) NOT NULL,
+        token_hash  VARCHAR(64)  NOT NULL UNIQUE,
+        created_at  BIGINT       NOT NULL,
+        revoked_at  BIGINT,
+        KEY idx_source_tokens_source (source_id),
+        KEY idx_source_tokens_scope (scope)
+      )`,
+      `CREATE TABLE IF NOT EXISTS secrets (
+        name         VARCHAR(255) PRIMARY KEY,
+        scope        VARCHAR(64)  NOT NULL DEFAULT 'default',
+        ciphertext   TEXT         NOT NULL,
+        key_version  INT          NOT NULL DEFAULT 1,
+        updated_by   VARCHAR(255),
+        created_at   BIGINT       NOT NULL,
+        updated_at   BIGINT       NOT NULL,
+        KEY idx_secrets_scope (scope)
+      )`,
+      `CREATE TABLE IF NOT EXISTS policy (
+        id          VARCHAR(255) PRIMARY KEY,
+        scope       VARCHAR(64)  NOT NULL DEFAULT 'default',
+        data        MEDIUMTEXT   NOT NULL,
+        updated_at  BIGINT       NOT NULL,
+        KEY idx_policy_scope (scope)
+      )`,
+      `CREATE TABLE IF NOT EXISTS source_audit (
+        id           VARCHAR(255) PRIMARY KEY,
+        scope        VARCHAR(64)  NOT NULL DEFAULT 'default',
+        at           BIGINT       NOT NULL,
+        actor        VARCHAR(255),
+        action       VARCHAR(64)  NOT NULL,
+        source_id    VARCHAR(255),
+        task_name    VARCHAR(255),
+        digest_from  VARCHAR(64),
+        digest_to    VARCHAR(64),
+        detail       MEDIUMTEXT,
+        KEY idx_source_audit_source_at (source_id, at),
+        KEY idx_source_audit_at (at),
+        KEY idx_source_audit_scope (scope)
+      )`,
+      `CREATE TABLE IF NOT EXISTS source_task_drift (
+        source_id    VARCHAR(255) NOT NULL,
+        task_name    VARCHAR(255) NOT NULL,
+        digest       VARCHAR(64)  NOT NULL,
+        scope        VARCHAR(64)  NOT NULL DEFAULT 'default',
+        rejected_at  BIGINT       NOT NULL,
+        rejected_by  VARCHAR(255),
+        PRIMARY KEY (source_id, task_name, digest),
+        KEY idx_source_task_drift_scope (scope)
+      )`,
+    ],
+  },
+  {
+    // v13 — task origin (task:5788): 'tasks.json' | 'api' | 'source:<id>',
+    // NULL = legacy/manual row. Additive ADD COLUMN, existing rows keep NULL.
+    version: 13,
+    up: [
+      { sql: `ALTER TABLE scheduled_tasks ADD COLUMN origin VARCHAR(255)`, guard: { table: 'scheduled_tasks', column: 'origin' } },
+    ],
+  },
+  {
+    // v14 — source ownership (task:5789): task meta JSON (orphaned/pinned/
+    // lastAccepted) and schedule owner (manifest | operator).
+    version: 14,
+    up: [
+      { sql: `ALTER TABLE scheduled_tasks ADD COLUMN meta_json MEDIUMTEXT`, guard: { table: 'scheduled_tasks', column: 'meta_json' } },
+      { sql: `ALTER TABLE schedules ADD COLUMN owner VARCHAR(16)`, guard: { table: 'schedules', column: 'owner' } },
+    ],
+  },
+  {
+    // v15 — manageable access (intent:81, requirements:210/211): users, api_keys
+    // (trigger tokens = scope=trigger; key_scope avoids colliding with the
+    // tenant `scope` seam column), sessions. Additive CREATE TABLEs only.
+    version: 15,
+    up: [
+      `CREATE TABLE IF NOT EXISTS users (
+        id            VARCHAR(255) PRIMARY KEY,
+        scope         VARCHAR(64)  NOT NULL DEFAULT 'default',
+        login         VARCHAR(64)  NOT NULL UNIQUE,
+        password_hash TEXT         NOT NULL,
+        role          VARCHAR(16)  NOT NULL,
+        created_at    BIGINT       NOT NULL,
+        disabled_at   BIGINT,
+        last_login_at BIGINT,
+        KEY idx_users_scope (scope)
+      )`,
+      `CREATE TABLE IF NOT EXISTS api_keys (
+        id              VARCHAR(255) PRIMARY KEY,
+        scope           VARCHAR(64)  NOT NULL DEFAULT 'default',
+        label           VARCHAR(255) NOT NULL,
+        key_hash        VARCHAR(64)  NOT NULL UNIQUE,
+        prefix          VARCHAR(64),
+        key_scope       VARCHAR(16)  NOT NULL,
+        task_name       VARCHAR(255),
+        subject_user_id VARCHAR(255),
+        created_by      VARCHAR(255),
+        created_at      BIGINT       NOT NULL,
+        expires_at      BIGINT,
+        revoked_at      BIGINT,
+        last_used_at    BIGINT,
+        KEY idx_api_keys_scope (scope),
+        KEY idx_api_keys_task_name (task_name),
+        KEY idx_api_keys_subject (subject_user_id)
+      )`,
+      `CREATE TABLE IF NOT EXISTS sessions (
+        id           VARCHAR(255) PRIMARY KEY,
+        scope        VARCHAR(64)  NOT NULL DEFAULT 'default',
+        user_id      VARCHAR(255) NOT NULL,
+        token_hash   VARCHAR(64)  NOT NULL UNIQUE,
+        created_at   BIGINT       NOT NULL,
+        last_seen_at BIGINT       NOT NULL,
+        expires_at   BIGINT       NOT NULL,
+        revoked_at   BIGINT,
+        ip           VARCHAR(64),
+        user_agent   VARCHAR(512),
+        KEY idx_sessions_scope (scope),
+        KEY idx_sessions_user (user_id)
+      )`,
+    ],
+  },
+  {
+    // v16 — trigger tokens migrated into api_keys (task:5827, requirements:211
+    // AC7): legacy rows become scope=trigger, key_hash=token_hash, prefix/
+    // subject_user_id/created_by NULL, every other field as-is. Idempotent:
+    // rows already present in api_keys (same key_hash or id) are left untouched.
+    // trigger_tokens is NOT dropped (next-major decision).
+    version: 16,
+    up: [
+      `INSERT IGNORE INTO api_keys (id, scope, label, key_hash, prefix, key_scope, task_name, subject_user_id, created_by, created_at, expires_at, revoked_at, last_used_at)
+       SELECT t.id, t.scope, t.label, t.token_hash, NULL, 'trigger', t.task_name, NULL, NULL, t.created_at, t.expires_at, t.revoked_at, t.last_used_at
+       FROM trigger_tokens t
+       WHERE NOT EXISTS (SELECT 1 FROM api_keys k WHERE k.key_hash = t.token_hash)
+         AND NOT EXISTS (SELECT 1 FROM api_keys k WHERE k.id = t.id)`,
+    ],
+  },
 ];
 
 async function migrate(pool: Pool): Promise<void> {
-  await pool.query(`CREATE TABLE IF NOT EXISTS sched_schema_version (version INT NOT NULL PRIMARY KEY)`);
-  const rows = (await pool.query(`SELECT version FROM sched_schema_version LIMIT 1`))[0] as RowDataPacket[];
-  const current = rows.length ? Number(rows[0]!.version) : 0;
-  let version = current;
-  for (const m of MIGRATIONS) {
-    if (m.version <= version) continue;
-    for (const step of m.up) {
-      if (typeof step === 'function') {
-        await step(pool);
-        continue;
-      }
-      if (typeof step === 'string') {
-        await pool.query(step);
-      } else {
-        const rows = (await pool.query(
-          `SELECT COUNT(*) AS c FROM INFORMATION_SCHEMA.COLUMNS
-           WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?`,
-          [step.guard.table, step.guard.column],
-        ))[0] as RowDataPacket[];
-        if (Number((rows[0] as { c: number | string }).c) === 0) await pool.query(step.sql);
-      }
+  const conn = await pool.getConnection();
+  try {
+    // Session-level advisory lock FIRST: MySQL DDL implicitly commits, which
+    // would release a row lock mid-migration; GET_LOCK survives the implicit
+    // commits for the whole session. The version row is also locked FOR UPDATE
+    // inside the transaction (belt + braces, task:5827). Lock name is
+    // per-database: one server hosts several sched DBs (tests, apps).
+    const [lockRows] = (await conn.query(
+      `SELECT GET_LOCK(CONCAT('sched_schema_migration:', DATABASE()), 300) AS got`,
+    )) as unknown as [Array<{ got: number | string | null }>, unknown];
+    if (Number(lockRows[0]?.got) !== 1) {
+      throw new Error(
+        'sched: could not acquire the schema migration lock (timeout or server error) — another process may hold it',
+      );
     }
-    version = m.version; // track within the loop — a single INSERT below, never one per migration
-  }
-  if (version > current) {
-    if (current === 0) {
-      await pool.query(`INSERT INTO sched_schema_version (version) VALUES (?)`, [version]);
-    } else {
-      await pool.query(`UPDATE sched_schema_version SET version = ?`, [version]);
+    // Under the lock: create the version table + the single version row.
+    await conn.query(`CREATE TABLE IF NOT EXISTS sched_schema_version (version INT NOT NULL PRIMARY KEY)`);
+    await conn.query(
+      `INSERT IGNORE INTO sched_schema_version (version)
+       SELECT 0 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM sched_schema_version)`,
+    );
+    await conn.beginTransaction();
+    const rows = (await conn.query(`SELECT version FROM sched_schema_version LIMIT 1 FOR UPDATE`))[0] as RowDataPacket[];
+    const current = Number(rows[0]!.version);
+    let version = current;
+    for (const m of MIGRATIONS) {
+      if (m.version <= version) continue;
+      for (const step of m.up) {
+        if (typeof step === 'function') {
+          // pass the SAME locked connection (never a fresh pool connection)
+          await step(conn);
+          continue;
+        }
+        if (typeof step === 'string') {
+          await conn.query(step);
+        } else {
+          const cols = (await conn.query(
+            `SELECT COUNT(*) AS c FROM INFORMATION_SCHEMA.COLUMNS
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?`,
+            [step.guard.table, step.guard.column],
+          ))[0] as RowDataPacket[];
+          if (Number((cols[0] as { c: number | string }).c) === 0) await conn.query(step.sql);
+        }
+      }
+      version = m.version; // track within the loop — a single UPDATE below, never one per migration
     }
+    if (version > current) {
+      await conn.query(`UPDATE sched_schema_version SET version = ?`, [version]);
+    }
+    await conn.commit();
+  } catch (err) {
+    try {
+      await conn.rollback();
+    } catch {
+      // transaction may already have been implicitly committed by DDL
+    }
+    throw err;
+  } finally {
+    try {
+      await conn.query(`SELECT RELEASE_LOCK(CONCAT('sched_schema_migration:', DATABASE()))`);
+    } catch {
+      // connection already gone — the lock dies with the session
+    }
+    conn.release();
   }
 }
 
@@ -765,8 +1084,16 @@ async function migrate(pool: Pool): Promise<void> {
  * Migrations are applied on open from the versioned list above — the daemon
  * self-migrates an existing database (e.g. books' MariaDB) on first start.
  */
-export async function createMysqlStorage(pool: Pool): Promise<Storage> {
+export interface MysqlStorageOptions {
+  /** Scope resolver for the scope seam; OSS default resolves the constant 'default'. */
+  scopeResolver?: ScopeResolver;
+}
+
+export async function createMysqlStorage(pool: Pool, options: MysqlStorageOptions = {}): Promise<Storage> {
   await migrate(pool);
+  const scopeResolver = options.scopeResolver ?? defaultScopeResolver;
+  /** Resolved per write (a commercial resolver may vary per call). */
+  const currentScope = (): string => resolveScope(scopeResolver);
 
   const now = () => Date.now();
 
@@ -789,6 +1116,7 @@ export async function createMysqlStorage(pool: Pool): Promise<Storage> {
   }
 
   /** Column map for patch-only UPDATEs (webhooks). */
+  // NOTE: no `scope` entry here on purpose — patches must never move a row's scope.
   const WEBHOOK_COLUMNS: Record<string, { col: string; val: (v: unknown) => string | number | null }> = {
     taskName: { col: 'task_name', val: (v) => v as string },
     provider: { col: 'provider', val: (v) => v as string },
@@ -841,9 +1169,9 @@ export async function createMysqlStorage(pool: Pool): Promise<Storage> {
   async function insertWebhookRow(w: WebhookRecord): Promise<void> {
     await pool.query(
       `INSERT INTO webhooks
-        (id, task_name, provider, provider_config, secret, previous_secret, previous_secret_expires_at, filter_json, template_json, priority, retry_json, dedup_key, paused, disabled, disabled_by, file_managed, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      webhookValues(w),
+        (id, task_name, provider, provider_config, secret, previous_secret, previous_secret_expires_at, filter_json, template_json, priority, retry_json, dedup_key, paused, disabled, disabled_by, file_managed, created_at, updated_at, scope)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [...webhookValues(w), currentScope()],
     );
   }
   async function updateWebhookAll(w: WebhookRecord): Promise<void> {
@@ -867,8 +1195,8 @@ export async function createMysqlStorage(pool: Pool): Promise<Storage> {
   async function upsertScheduleRow(s: ScheduleRecord): Promise<void> {
     await pool.query(
       `INSERT INTO schedules
-        (id, task_name, schedule_json, tz, data, external_id, dedup_key, next_run_at, last_run_at, locked_at, fail_count, priority, retry_json, on_overlap, retry_count, last_run_id, paused, disabled, disabled_by, file_managed, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        (id, task_name, schedule_json, tz, data, external_id, dedup_key, next_run_at, last_run_at, locked_at, fail_count, priority, retry_json, on_overlap, retry_count, last_run_id, paused, disabled, disabled_by, file_managed, owner, created_at, updated_at, scope)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON DUPLICATE KEY UPDATE
         task_name     = VALUES(task_name),
         schedule_json = VALUES(schedule_json),
@@ -889,8 +1217,9 @@ export async function createMysqlStorage(pool: Pool): Promise<Storage> {
         disabled      = VALUES(disabled),
         disabled_by   = VALUES(disabled_by),
         file_managed  = VALUES(file_managed),
+        owner         = VALUES(owner),
         updated_at    = VALUES(updated_at)`,
-      [...scheduleValues(s), Date.now(), Date.now()],
+      [...scheduleValues(s), Date.now(), Date.now(), currentScope()],
     );
   }
 
@@ -909,8 +1238,8 @@ export async function createMysqlStorage(pool: Pool): Promise<Storage> {
     async upsertTask(task) {
       await pool.query(
         `INSERT INTO scheduled_tasks
-          (name, runner, schedule_json, tz, config_json, input_schema, label, description, next_run_at, last_run_at, locked_at, fail_count, priority, retry_json, on_overlap, retry_count, last_run_id, timeout_ms, paused, disabled, disabled_by, file_managed, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          (name, runner, schedule_json, tz, config_json, input_schema, label, description, next_run_at, last_run_at, locked_at, fail_count, priority, retry_json, on_overlap, retry_count, last_run_id, timeout_ms, paused, disabled, disabled_by, file_managed, origin, meta_json, created_at, updated_at, scope)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON DUPLICATE KEY UPDATE
           runner        = VALUES(runner),
           schedule_json = VALUES(schedule_json),
@@ -933,6 +1262,8 @@ export async function createMysqlStorage(pool: Pool): Promise<Storage> {
           disabled      = VALUES(disabled),
           disabled_by   = VALUES(disabled_by),
           file_managed  = VALUES(file_managed),
+          origin        = VALUES(origin),
+          meta_json     = VALUES(meta_json),
           updated_at    = VALUES(updated_at)`,
         [
           task.name,
@@ -957,8 +1288,11 @@ export async function createMysqlStorage(pool: Pool): Promise<Storage> {
           task.disabled ? 1 : 0,
           task.disabledBy ?? null,
           task.fileManaged === false ? 0 : 1,
+          task.origin ?? null,
+          jsonString(task.meta ?? null),
           now(),
           now(),
+          currentScope(),
         ],
       );
     },
@@ -1157,9 +1491,9 @@ export async function createMysqlStorage(pool: Pool): Promise<Storage> {
     async createRun(run) {
       await pool.query(
         `INSERT INTO task_runs
-          (id, task_name, runner, started_at, finished_at, status, data, result, error, progress, log, artifacts, worker_ref, attempt, \`trigger\`, triggered_by, schedule_id, temporary, retry_of)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [run.id, ...runValues(run)],
+          (id, task_name, runner, started_at, finished_at, status, data, result, error, progress, log, artifacts, worker_ref, attempt, \`trigger\`, triggered_by, schedule_id, temporary, retry_of, scope)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [run.id, ...runValues(run), currentScope()],
       );
     },
 
@@ -1215,6 +1549,38 @@ export async function createMysqlStorage(pool: Pool): Promise<Storage> {
       params.push(Math.min(filter.limit ?? 100, 1000), filter.offset ?? 0);
       const rows = (await pool.query(sql, params))[0] as RowDataPacket[];
       return (rows as unknown as RunRow[]).map(rowToRun);
+    },
+
+    async countRuns(filter: RunFilter = {}) {
+      const where: string[] = [];
+      const params: Array<string | number> = [];
+      if (filter.taskName !== undefined) {
+        where.push('task_name = ?');
+        params.push(filter.taskName);
+      }
+      if (filter.status !== undefined) {
+        where.push('status = ?');
+        params.push(filter.status);
+      }
+      if (filter.runner !== undefined) {
+        where.push('runner = ?');
+        params.push(filter.runner);
+      }
+      if (filter.scheduleId !== undefined) {
+        where.push('schedule_id = ?');
+        params.push(filter.scheduleId);
+      }
+      if (filter.since !== undefined) {
+        where.push('started_at >= ?');
+        params.push(filter.since.getTime());
+      }
+      if (filter.until !== undefined) {
+        where.push('started_at <= ?');
+        params.push(filter.until.getTime());
+      }
+      const sql = `SELECT COUNT(*) AS c FROM task_runs ${where.length ? 'WHERE ' + where.join(' AND ') : ''}`;
+      const rows = (await pool.query(sql, params))[0] as Array<{ c?: number | string }>;
+      return Number(rows[0]?.c ?? 0);
     },
 
     async updateRun(runId, patch: RunUpdate) {
@@ -1286,9 +1652,9 @@ export async function createMysqlStorage(pool: Pool): Promise<Storage> {
       try {
         await pool.query(
           `INSERT INTO deliveries
-            (id, webhook_id, delivery_id, received_at, status, reason, reason_code, payload_digest, payload_size, payload, schedule_id, data)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [delivery.id, ...deliveryValues(delivery)],
+            (id, webhook_id, delivery_id, received_at, status, reason, reason_code, payload_digest, payload_size, payload, schedule_id, data, scope)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [delivery.id, ...deliveryValues(delivery), currentScope()],
         );
         return { created: true };
       } catch (err) {
@@ -1361,9 +1727,9 @@ export async function createMysqlStorage(pool: Pool): Promise<Storage> {
       try {
         await pool.query(
           `INSERT INTO schedules
-            (id, task_name, schedule_json, tz, data, external_id, dedup_key, next_run_at, last_run_at, locked_at, fail_count, priority, retry_json, on_overlap, retry_count, last_run_id, paused, disabled, disabled_by, file_managed, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [...scheduleValues(schedule), Date.now(), Date.now()],
+            (id, task_name, schedule_json, tz, data, external_id, dedup_key, next_run_at, last_run_at, locked_at, fail_count, priority, retry_json, on_overlap, retry_count, last_run_id, paused, disabled, disabled_by, file_managed, owner, created_at, updated_at, scope)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [...scheduleValues(schedule), Date.now(), Date.now(), currentScope()],
         );
         return { created: true };
       } catch (err) {
@@ -1384,11 +1750,242 @@ export async function createMysqlStorage(pool: Pool): Promise<Storage> {
       return (res as ResultSetHeader).affectedRows;
     },
 
-    // --- trigger tokens ---
-    async createTriggerToken(token) {
+    // --- users (access, requirements:210) ---
+    async createUser(user) {
       await pool.query(
-        `INSERT INTO trigger_tokens (id, task_name, label, token_hash, created_at, expires_at, revoked_at, last_used_at)
+        `INSERT INTO users (id, scope, login, password_hash, role, created_at, disabled_at, last_login_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          user.id,
+          currentScope(),
+          user.login,
+          user.passwordHash,
+          user.role,
+          user.createdAt.getTime(),
+          epoch(user.disabledAt),
+          epoch(user.lastLoginAt),
+        ],
+      );
+    },
+
+    async getUserById(id) {
+      const [rows] = await pool.query(`SELECT * FROM users WHERE id = ?`, [id]);
+      const row = (rows as UserRow[])[0];
+      return row ? rowToUser(row) : null;
+    },
+
+    async getUserByLogin(login) {
+      const [rows] = await pool.query(`SELECT * FROM users WHERE login = ?`, [login]);
+      const row = (rows as UserRow[])[0];
+      return row ? rowToUser(row) : null;
+    },
+
+    async listUsers(filter = {}) {
+      const limit = Math.min(filter.limit ?? 100, 1000);
+      const offset = filter.offset ?? 0;
+      const [rows] = await pool.query(`SELECT * FROM users ORDER BY id LIMIT ? OFFSET ?`, [limit, offset]);
+      return (rows as unknown as UserRow[]).map(rowToUser);
+    },
+
+    async updateUser(user) {
+      await pool.query(
+        `UPDATE users SET password_hash = ?, role = ?, disabled_at = ?, last_login_at = ? WHERE id = ?`,
+        [user.passwordHash, user.role, epoch(user.disabledAt), epoch(user.lastLoginAt), user.id],
+      );
+    },
+
+    // --- API keys (access, requirements:211; trigger tokens = scope=trigger) ---
+    async createApiKey(key) {
+      assertApiKeyInvariant(key);
+      await pool.query(
+        `INSERT INTO api_keys (id, scope, label, key_hash, prefix, key_scope, task_name, subject_user_id, created_by, created_at, expires_at, revoked_at, last_used_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          key.id,
+          currentScope(),
+          key.label,
+          key.keyHash,
+          key.prefix,
+          key.scope,
+          key.taskName,
+          key.subjectUserId,
+          key.createdBy,
+          key.createdAt.getTime(),
+          epoch(key.expiresAt),
+          epoch(key.revokedAt),
+          epoch(key.lastUsedAt),
+        ],
+      );
+    },
+
+    async getApiKeyByHash(keyHash) {
+      const [rows] = await pool.query(
+        `SELECT k.*, CASE WHEN k.subject_user_id IS NULL THEN 0 ELSE COALESCE((SELECT CASE WHEN u.disabled_at IS NOT NULL THEN 1 ELSE 0 END FROM users u WHERE u.id = k.subject_user_id), 0) END AS subject_disabled
+         FROM api_keys k WHERE k.key_hash = ?`,
+        [keyHash],
+      );
+      const row = (rows as ApiKeyRow[])[0];
+      if (!row) return null;
+      return { key: rowToApiKey(row), subjectDisabledAt: Number(row.subject_disabled ?? 0) === 1 };
+    },
+
+    async listApiKeys(filter = {}) {
+      const limit = Math.min(filter.limit ?? 100, 1000);
+      const where: string[] = [];
+      const params: unknown[] = [];
+      if (filter.scope !== undefined) {
+        where.push('key_scope = ?');
+        params.push(filter.scope);
+      }
+      if (filter.taskName !== undefined) {
+        where.push('task_name = ?');
+        params.push(filter.taskName);
+      }
+      if (filter.subjectUserId !== undefined) {
+        where.push('subject_user_id = ?');
+        params.push(filter.subjectUserId);
+      }
+      const [rows] = await pool.query(
+        `SELECT * FROM api_keys${where.length > 0 ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY id LIMIT ? OFFSET ?`,
+        [...params, limit, filter.offset ?? 0],
+      );
+      return (rows as unknown as ApiKeyRow[]).map(rowToApiKey);
+    },
+
+    async revokeApiKey(id, revokedAt = new Date()) {
+      await pool.query(`UPDATE api_keys SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`, [
+        revokedAt.getTime(),
+        id,
+      ]);
+    },
+
+    async touchApiKey(id, at) {
+      await pool.query(`UPDATE api_keys SET last_used_at = ? WHERE id = ?`, [at.getTime(), id]);
+    },
+
+    // --- sessions (access, requirements:210) ---
+    async createSession(session) {
+      await pool.query(
+        `INSERT INTO sessions (id, scope, user_id, token_hash, created_at, last_seen_at, expires_at, revoked_at, ip, user_agent)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          session.id,
+          currentScope(),
+          session.userId,
+          session.tokenHash,
+          session.createdAt.getTime(),
+          session.lastSeenAt.getTime(),
+          session.expiresAt.getTime(),
+          epoch(session.revokedAt),
+          session.ip,
+          session.userAgent,
+        ],
+      );
+    },
+
+    async getSessionByHash(tokenHash) {
+      const [rows] = await pool.query(
+        `SELECT s.*, u.login AS u_login, u.role AS u_role, u.disabled_at AS u_disabled_at
+         FROM sessions s LEFT JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?`,
+        [tokenHash],
+      );
+      const row = (rows as SessionRow[])[0];
+      if (!row || row.u_login === null || row.u_login === undefined) return null;
+      return {
+        session: rowToSession(row),
+        login: row.u_login,
+        role: row.u_role as UserRole,
+        subjectDisabledAt: row.u_disabled_at !== null && row.u_disabled_at !== undefined,
+      };
+    },
+
+    async touchSession(id, at) {
+      await pool.query(`UPDATE sessions SET last_seen_at = ? WHERE id = ?`, [at.getTime(), id]);
+    },
+
+    async listSessions(filter = {}) {
+      const limit = Math.min(filter.limit ?? 100, 1000);
+      const where: string[] = [];
+      const params: unknown[] = [];
+      if (filter.userId !== undefined) {
+        where.push('user_id = ?');
+        params.push(filter.userId);
+      }
+      const [rows] = await pool.query(
+        `SELECT * FROM sessions${where.length > 0 ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY id LIMIT ? OFFSET ?`,
+        [...params, limit, filter.offset ?? 0],
+      );
+      return (rows as unknown as SessionRow[]).map(rowToSession);
+    },
+
+    async revokeSession(id, revokedAt = new Date()) {
+      await pool.query(`UPDATE sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`, [
+        revokedAt.getTime(),
+        id,
+      ]);
+    },
+
+    async revokeUserSessions(userId, revokedAt = new Date()) {
+      const [res] = await pool.query(
+        `UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL`,
+        [revokedAt.getTime(), userId],
+      );
+      return Number((res as ResultSetHeader).affectedRows);
+    },
+
+    // --- trigger tokens (legacy aliases over api_keys scope=trigger; dual-write to trigger_tokens) ---
+    async createTriggerToken(token) {
+      assertApiKeyInvariant({ scope: 'trigger', taskName: token.taskName });
+      try {
+        await pool.query(
+          `INSERT INTO api_keys (id, scope, label, key_hash, prefix, key_scope, task_name, subject_user_id, created_by, created_at, expires_at, revoked_at, last_used_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            token.id,
+            currentScope(),
+            token.label,
+            token.tokenHash,
+            null,
+            'trigger',
+            token.taskName,
+            null,
+            null,
+            token.createdAt.getTime(),
+            epoch(token.expiresAt),
+            epoch(token.revokedAt),
+            epoch(token.lastUsedAt),
+          ],
+        );
+      } catch (err) {
+        // partial-failure retry (task:5827): the api_keys step may already have
+        // landed for this exact token — continue to the trigger_tokens step.
+        if (!isDuplicateKey(err)) throw err;
+        const [rows] = await pool.query(`SELECT id, key_scope, task_name FROM api_keys WHERE key_hash = ?`, [
+          token.tokenHash,
+        ]);
+        const existing = (rows as Array<{ id: string; key_scope: string; task_name: string | null }>)[0];
+        // the retry must be for the SAME trigger token — a divergent taskName is
+        // a real conflict, not a partial-failure retry
+        if (
+          !existing ||
+          existing.id !== token.id ||
+          existing.key_scope !== 'trigger' ||
+          existing.task_name !== token.taskName
+        ) {
+          throw err;
+        }
+      }
+      // upsert on id — an update never overwrites the stored token_hash;
+      // a stale mirror hash is preserved (api_keys is the source of truth)
+      await pool.query(
+        `INSERT INTO trigger_tokens (id, task_name, label, token_hash, created_at, expires_at, revoked_at, last_used_at, scope)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE
+           task_name = VALUES(task_name),
+           label = VALUES(label),
+           expires_at = VALUES(expires_at),
+           revoked_at = VALUES(revoked_at),
+           last_used_at = VALUES(last_used_at)`,
         [
           token.id,
           token.taskName,
@@ -1398,11 +1995,18 @@ export async function createMysqlStorage(pool: Pool): Promise<Storage> {
           epoch(token.expiresAt),
           epoch(token.revokedAt),
           epoch(token.lastUsedAt),
+          currentScope(),
         ],
       );
     },
 
     async getTriggerTokenByHash(tokenHash) {
+      const [keyRows] = await pool.query(
+        `SELECT * FROM api_keys WHERE key_hash = ? AND key_scope = 'trigger'`,
+        [tokenHash],
+      );
+      const keyRow = (keyRows as ApiKeyRow[])[0];
+      if (keyRow) return apiKeyToTriggerToken(rowToApiKey(keyRow));
       const [rows] = await pool.query(`SELECT * FROM trigger_tokens WHERE token_hash = ?`, [tokenHash]);
       const row = (rows as TriggerTokenRow[])[0];
       return row ? rowToTriggerToken(row) : null;
@@ -1411,16 +2015,341 @@ export async function createMysqlStorage(pool: Pool): Promise<Storage> {
     async listTriggerTokens(filter = {}) {
       const limit = Math.min(filter.limit ?? 100, 1000);
       const offset = filter.offset ?? 0;
-      const [rows] = await pool.query(`SELECT * FROM trigger_tokens ORDER BY id LIMIT ? OFFSET ?`, [limit, offset]);
-      return (rows as unknown as TriggerTokenRow[]).map(rowToTriggerToken);
+      const [keyRows] = await pool.query(`SELECT * FROM api_keys WHERE key_scope = 'trigger' ORDER BY id`);
+      const keys = (keyRows as ApiKeyRow[]).map((r) => apiKeyToTriggerToken(rowToApiKey(r)));
+      const known = new Set(keys.map((k) => k.id));
+      const [legacyRows] = await pool.query(`SELECT * FROM trigger_tokens ORDER BY id`);
+      const legacy = (legacyRows as unknown as TriggerTokenRow[]).map(rowToTriggerToken).filter((t) => !known.has(t.id));
+      const all = [...keys, ...legacy].sort((a, b) => a.id.localeCompare(b.id));
+      return all.slice(offset, offset + limit);
     },
 
     async revokeTriggerToken(id, revokedAt = new Date()) {
-      await pool.query(`UPDATE trigger_tokens SET revoked_at = ? WHERE id = ?`, [revokedAt.getTime(), id]);
+      await pool.query(`UPDATE api_keys SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`, [
+        revokedAt.getTime(),
+        id,
+      ]);
+      await pool.query(`UPDATE trigger_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`, [
+        revokedAt.getTime(),
+        id,
+      ]);
     },
 
     async touchTriggerToken(id, at) {
+      await pool.query(`UPDATE api_keys SET last_used_at = ? WHERE id = ?`, [at.getTime(), id]);
       await pool.query(`UPDATE trigger_tokens SET last_used_at = ? WHERE id = ?`, [at.getTime(), id]);
     },
+
+    // --- runtime policy (task:5785) ---
+    async getPolicy(id) {
+      const [rows] = await pool.query(`SELECT id, data, updated_at FROM policy WHERE id = ?`, [id]);
+      const row = (rows as Array<{ id: string; data: string; updated_at: number }>)[0];
+      if (!row) return null;
+      return { id: row.id, data: json(row.data), updatedAt: new Date(Number(row.updated_at)) };
+    },
+
+    async putPolicy(policy) {
+      await pool.query(
+        `INSERT INTO policy (id, data, updated_at, scope) VALUES (?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE data = VALUES(data), updated_at = VALUES(updated_at)`,
+        [policy.id, JSON.stringify(policy.data ?? null), Date.now(), currentScope()],
+      );
+    },
+
+    // --- secret store (task:5786) ---
+    async putSecret(secret) {
+      await pool.query(
+        `INSERT INTO secrets (name, scope, ciphertext, key_version, updated_by, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE ciphertext = VALUES(ciphertext), key_version = VALUES(key_version),
+           updated_by = VALUES(updated_by), updated_at = VALUES(updated_at)`,
+        [
+          secret.name,
+          currentScope(),
+          secret.ciphertext,
+          secret.keyVersion,
+          secret.updatedBy,
+          secret.createdAt.getTime(),
+          secret.updatedAt.getTime(),
+        ],
+      );
+    },
+
+    async getSecret(name) {
+      const [rows] = await pool.query(
+        `SELECT name, ciphertext, key_version, updated_by, created_at, updated_at FROM secrets WHERE name = ?`,
+        [name],
+      );
+      const row = (rows as Array<{
+        name: string;
+        ciphertext: string;
+        key_version: number;
+        updated_by: string | null;
+        created_at: number;
+        updated_at: number;
+      }>)[0];
+      if (!row) return null;
+      return {
+        name: row.name,
+        ciphertext: row.ciphertext,
+        keyVersion: Number(row.key_version),
+        updatedBy: row.updated_by,
+        createdAt: new Date(Number(row.created_at)),
+        updatedAt: new Date(Number(row.updated_at)),
+      };
+    },
+
+    async listSecrets() {
+      const [rows] = await pool.query(
+        `SELECT name, ciphertext, key_version, updated_by, created_at, updated_at FROM secrets ORDER BY name`,
+      );
+      return (
+        rows as Array<{
+          name: string;
+          ciphertext: string;
+          key_version: number;
+          updated_by: string | null;
+          created_at: number;
+          updated_at: number;
+        }>
+      ).map((row) => ({
+        name: row.name,
+        ciphertext: row.ciphertext,
+        keyVersion: Number(row.key_version),
+        updatedBy: row.updated_by,
+        createdAt: new Date(Number(row.created_at)),
+        updatedAt: new Date(Number(row.updated_at)),
+      }));
+    },
+
+    async deleteSecret(name) {
+      await pool.query(`DELETE FROM secrets WHERE name = ?`, [name]);
+    },
+
+    // --- audit journal (task:5786) ---
+    async appendAudit(entry) {
+      const record: AuditRecord = {
+        id: randomUUID(),
+        at: entry.at ?? new Date(),
+        actor: entry.actor ?? null,
+        action: entry.action,
+        sourceId: entry.sourceId ?? null,
+        taskName: entry.taskName ?? null,
+        digestFrom: entry.digestFrom ?? null,
+        digestTo: entry.digestTo ?? null,
+        detail: entry.detail ?? null,
+      };
+      await pool.query(
+        `INSERT INTO source_audit (id, scope, at, actor, action, source_id, task_name, digest_from, digest_to, detail)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          record.id,
+          currentScope(),
+          record.at.getTime(),
+          record.actor,
+          record.action,
+          record.sourceId,
+          record.taskName,
+          record.digestFrom,
+          record.digestTo,
+          record.detail,
+        ],
+      );
+      return record;
+    },
+
+    async listAudit(filter = {}) {
+      const limit = Math.min(filter.limit ?? 100, 1000);
+      const where: string[] = [];
+      const params: unknown[] = [];
+      if (filter.action !== undefined) {
+        where.push('action = ?');
+        params.push(filter.action);
+      }
+      if (filter.taskName !== undefined) {
+        where.push('task_name = ?');
+        params.push(filter.taskName);
+      }
+      if (filter.sourceId !== undefined) {
+        where.push('source_id = ?');
+        params.push(filter.sourceId);
+      }
+      if (filter.actor !== undefined) {
+        where.push('actor = ?');
+        params.push(filter.actor);
+      }
+      if (filter.from !== undefined) {
+        where.push('at >= ?');
+        params.push(filter.from.getTime());
+      }
+      if (filter.to !== undefined) {
+        where.push('at <= ?');
+        params.push(filter.to.getTime());
+      }
+      const [rows] = await pool.query(
+        `SELECT id, at, actor, action, source_id, task_name, digest_from, digest_to, detail FROM source_audit${
+          where.length > 0 ? ` WHERE ${where.join(' AND ')}` : ''
+        } ORDER BY at DESC, id DESC LIMIT ?`,
+        [...params, limit],
+      );
+      return (rows as Array<Record<string, unknown>>).map((r) => ({
+        id: String(r.id),
+        at: new Date(Number(r.at)),
+        actor: (r.actor as string | null) ?? null,
+        action: String(r.action),
+        sourceId: (r.source_id as string | null) ?? null,
+        taskName: (r.task_name as string | null) ?? null,
+        digestFrom: (r.digest_from as string | null) ?? null,
+        digestTo: (r.digest_to as string | null) ?? null,
+        detail: (r.detail as string | null) ?? null,
+      }));
+    },
+
+    async pruneAudit(before) {
+      const [res] = await pool.query(`DELETE FROM source_audit WHERE at < ?`, [before.getTime()]);
+      return Number((res as ResultSetHeader).affectedRows);
+    },
+
+    // --- sources (task:5788) ---
+    async putSource(source) {
+      await pool.query(
+        `INSERT INTO sources (id, scope, type, state, last_error, data, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE type = VALUES(type), state = VALUES(state),
+           last_error = VALUES(last_error), data = VALUES(data), updated_at = VALUES(updated_at)`,
+        [
+          source.id,
+          currentScope(),
+          source.type,
+          source.state,
+          source.lastError,
+          JSON.stringify(source.data ?? {}),
+          source.createdAt.getTime(),
+          source.updatedAt.getTime(),
+        ],
+      );
+    },
+
+    async getSource(id) {
+      const [rows] = await pool.query(
+        `SELECT id, type, state, last_error, data, created_at, updated_at FROM sources WHERE id = ?`,
+        [id],
+      );
+      const row = (rows as Array<Record<string, unknown>>)[0];
+      return row ? rowToSource(row) : null;
+    },
+
+    async listSources() {
+      const [rows] = await pool.query(
+        `SELECT id, type, state, last_error, data, created_at, updated_at FROM sources ORDER BY id`,
+      );
+      return (rows as Array<Record<string, unknown>>).map(rowToSource);
+    },
+
+    async deleteSource(id) {
+      await pool.query(`DELETE FROM sources WHERE id = ?`, [id]);
+    },
+
+    // --- source push tokens (task:5791) ---
+    async putSourceToken(token) {
+      await pool.query(
+        `INSERT INTO source_tokens (id, scope, source_id, label, token_hash, created_at, revoked_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE label = VALUES(label), revoked_at = VALUES(revoked_at)`,
+        [
+          token.id,
+          currentScope(),
+          token.sourceId,
+          token.label,
+          token.tokenHash,
+          token.createdAt.getTime(),
+          token.revokedAt === null ? null : token.revokedAt.getTime(),
+        ],
+      );
+    },
+
+    async getSourceTokenByHash(tokenHash) {
+      const [rows] = await pool.query(`SELECT * FROM source_tokens WHERE token_hash = ?`, [tokenHash]);
+      const row = (rows as Array<Record<string, unknown>>)[0];
+      return row ? rowToSourceToken(row) : null;
+    },
+
+    async listSourceTokens(sourceId) {
+      const [rows] =
+        sourceId === undefined
+          ? await pool.query(`SELECT * FROM source_tokens ORDER BY id`)
+          : await pool.query(`SELECT * FROM source_tokens WHERE source_id = ? ORDER BY id`, [sourceId]);
+      return (rows as Array<Record<string, unknown>>).map(rowToSourceToken);
+    },
+
+    async revokeSourceToken(id, revokedAt = new Date()) {
+      await pool.query(`UPDATE source_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`, [
+        revokedAt.getTime(),
+        id,
+      ]);
+    },
+
+    // --- source task drift ---
+    async putSourceTaskDrift(record) {
+      await pool.query(
+        `INSERT INTO source_task_drift (source_id, task_name, digest, scope, rejected_at, rejected_by)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE rejected_at = VALUES(rejected_at), rejected_by = VALUES(rejected_by)`,
+        [
+          record.sourceId,
+          record.taskName,
+          record.digest,
+          currentScope(),
+          record.rejectedAt.getTime(),
+          record.rejectedBy,
+        ],
+      );
+    },
+
+    async listSourceTaskDrift(sourceId) {
+      const sql =
+        sourceId === undefined
+          ? `SELECT source_id, task_name, digest, rejected_at, rejected_by FROM source_task_drift ORDER BY source_id, task_name, digest`
+          : `SELECT source_id, task_name, digest, rejected_at, rejected_by FROM source_task_drift WHERE source_id = ? ORDER BY task_name, digest`;
+      const [rows] = await pool.query(sql, sourceId === undefined ? [] : [sourceId]);
+      return (rows as Array<Record<string, unknown>>).map((r) => ({
+        sourceId: String(r.source_id),
+        taskName: String(r.task_name),
+        digest: String(r.digest),
+        rejectedBy: (r.rejected_by as string | null) ?? null,
+        rejectedAt: new Date(Number(r.rejected_at)),
+      }));
+    },
+
+    async deleteSourceTaskDrift(sourceId, taskName, digest) {
+      await pool.query(`DELETE FROM source_task_drift WHERE source_id = ? AND task_name = ? AND digest = ?`, [
+        sourceId,
+        taskName,
+        digest,
+      ]);
+    },
+  };
+}
+
+function rowToSourceToken(row: Record<string, unknown>): SourceTokenRecord {
+  return {
+    id: String(row.id),
+    sourceId: String(row.source_id),
+    label: String(row.label),
+    tokenHash: String(row.token_hash),
+    createdAt: new Date(Number(row.created_at)),
+    revokedAt: row.revoked_at === null || row.revoked_at === undefined ? null : new Date(Number(row.revoked_at)),
+  };
+}
+
+function rowToSource(row: Record<string, unknown>): SourceRecord {
+  return {
+    id: String(row.id),
+    type: String(row.type) as SourceRecord['type'],
+    state: String(row.state) as SourceRecord['state'],
+    lastError: (row.last_error as string | null) ?? null,
+    data: (json(row.data as string) as Record<string, unknown>) ?? {},
+    createdAt: new Date(Number(row.created_at)),
+    updatedAt: new Date(Number(row.updated_at)),
   };
 }

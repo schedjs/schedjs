@@ -1,0 +1,26 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "input",
+  "type": "registry:component",
+  "title": "Input",
+  "description": "Text input and input group with clear button, on @ui-sdk/core input.",
+  "dependencies": [
+    "lucide-react@1.94.0",
+    "@schedjs/ui-headless@1.0.0"
+  ],
+  "peerDependencies": [
+    "@ui-sdk/core@0.1.0-beta.25",
+    "@ui-sdk/react@0.1.0-beta.25"
+  ],
+  "registryDependencies": [],
+  "files": [
+    {
+      "path": "react/input.tsx",
+      "target": "components/ui/input.tsx",
+      "type": "registry:component",
+      "content": "/**\n * Provenance: origin=own-work, license=MIT\n * Adapted from keyframery.com (MIT): registry/components/keyframery/input.tsx\n */\n\"use client\";\nimport type { ReactNode } from \"react\";\nimport {\n  Input as InputPart,\n  InputClear as InputClearPart,\n  InputGroup as InputGroupPart,\n} from \"@ui-sdk/react/input\";\n\nexport { createInputController } from \"@ui-sdk/react/input\";\n\nfunction cx(...parts: Array<string | false | null | undefined>): string {\n  return parts.filter(Boolean).join(\" \");\n}\n\nconst FIELD_BOX =\n  \"h-9 w-full min-w-0 rounded-[10px] bg-background px-3 text-[13px] text-foreground \" +\n  \"outline-0 outline-ring aria-invalid:outline-destructive \" +\n  \"shadow-[0_0_0_1px_var(--input-line,var(--input)),0_1px_2px_rgb(0_0_0/0.05)] \" +\n  \"hover:[--input-line:var(--muted-foreground)] \" +\n  \"placeholder:text-muted-foreground \" +\n  \"focus-visible:outline-[3px] focus-visible:outline-ring/30 focus-visible:[--input-line:var(--ring)] \" +\n  \"aria-invalid:[--input-line:var(--destructive)] aria-invalid:focus-visible:outline-destructive/30 \" +\n  \"disabled:cursor-not-allowed disabled:bg-muted disabled:text-muted-foreground\";\n\nexport interface InputProps {\n  className?: string;\n  placeholder?: string;\n  defaultValue?: string;\n  value?: string;\n  disabled?: boolean;\n  readOnly?: boolean;\n  id?: string;\n  type?: string;\n  autoComplete?: string;\n  \"aria-label\"?: string;\n  \"aria-invalid\"?: boolean;\n  [key: string]: unknown;\n}\n\nexport function Input({ className, ...props }: InputProps) {\n  return <InputPart {...(props as any)} className={cx(\"sched-input\", FIELD_BOX, className)} />;\n}\n\nexport function InputGroup({ className, children, ...props }: { className?: string; children?: ReactNode; [key: string]: unknown }) {\n  return (\n    <InputGroupPart\n      {...(props as any)}\n      className={cx(\n        \"sched-input-group relative flex h-9 w-full min-w-0 cursor-text items-center gap-2 rounded-[10px] bg-background px-3 text-muted-foreground select-none\",\n        \"shadow-[0_0_0_1px_var(--input-line,var(--input)),0_1px_2px_rgb(0_0_0/0.05)] hover:[--input-line:var(--muted-foreground)]\",\n        \"has-[input:focus-visible]:outline-[3px] has-[input:focus-visible]:outline-ring/30 has-[input:focus-visible]:[--input-line:var(--ring)]\",\n        \"[&_svg]:size-4 [&_svg]:shrink-0\",\n        \"[&_[data-slot=input]]:h-full [&_[data-slot=input]]:flex-1 [&_[data-slot=input]]:rounded-none [&_[data-slot=input]]:bg-transparent [&_[data-slot=input]]:px-0 [&_[data-slot=input]]:pr-7 [&_[data-slot=input]]:shadow-none [&_[data-slot=input]]:outline-0\",\n        className,\n      )}\n    >\n      {children}\n    </InputGroupPart>\n  );\n}\n\nexport function InputClear({ className, children, ...props }: { className?: string; children?: ReactNode; [key: string]: unknown }) {\n  return (\n    <InputClearPart\n      {...(props as any)}\n      className={cx(\n        \"absolute top-1/2 right-2 grid size-6 -translate-y-1/2 cursor-pointer place-items-center rounded-[7px] text-muted-foreground outline-none\",\n        \"hover:bg-foreground/10 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring\",\n        \"[&_svg]:size-3.5\",\n        className,\n      )}\n    >\n      {children ?? (\n        <svg viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" strokeWidth=\"1.5\" strokeLinecap=\"round\" aria-hidden=\"true\">\n          <path d=\"m4.5 4.5 7 7m0-7-7 7\" />\n        </svg>\n      )}\n    </InputClearPart>\n  );\n}\n\nexport default Input;\n"
+    }
+  ],
+  "docs": "https://schedjs.github.io/schedjs/docs/ui/input",
+  "version": "1.0.0"
+}

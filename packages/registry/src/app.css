@@ -1,0 +1,130 @@
+@import "@ui-sdk/core/layer.css";
+@import "tailwindcss";
+@import "./tokens.css";
+
+@source "../items/**/*.{tsx,vue}";
+@source "../../../apps/admin/src/**/*.{ts,tsx}";
+
+body {
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  /* shadcn/keyframery base: 16px text, 24px line-height */
+  font-size: 1rem;
+  line-height: 1.5rem;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+/* Readable text scale for the admin app: xs 14px, sm 16px (body copy/table).
+   Registry items hardcode 11-15px classes, so bump those too — unlayered
+   rules beat Tailwind's @layer utilities. */
+@theme {
+  --text-xs: 0.875rem;
+  --text-xs--line-height: 1.25rem;
+  --text-sm: 1rem;
+  --text-sm--line-height: 1.5rem;
+  /* one monospace stack for identifiers and code (Windows: Cascadia/Consolas) */
+  --font-mono: ui-monospace, "Cascadia Mono", Consolas, "Liberation Mono", Menlo, monospace;
+}
+
+.text-\[11px\] {
+  font-size: 13px;
+}
+
+.text-\[13px\] {
+  font-size: 15px;
+}
+
+.text-\[15px\] {
+  font-size: 17px;
+}
+
+/* RunStatus pill must stay badge-sized: text-xs line-height (20px) made it
+   taller than sched-badge (h-5); leading-none keeps both at 20px. */
+.sched-run-status {
+  line-height: 1;
+}
+
+html {
+  color-scheme: light;
+}
+
+html.dark {
+  color-scheme: dark;
+}
+
+@theme inline {
+  --color-background: var(--bg);
+  --color-foreground: var(--fg);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-fg);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-fg);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-fg);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-fg);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-fg);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-fg);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-fg);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+}
+
+/* One error look everywhere: registry item error slots, FieldError and Alert. */
+[role="alert"].text-destructive {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+  box-sizing: border-box;
+  width: 100%;
+  border: 1px solid var(--border);
+  background: var(--muted);
+  color: var(--destructive);
+  border-radius: 10px;
+  padding: 0.5rem 0.75rem;
+  font-size: 0.875rem;
+  line-height: 1.375rem;
+  font-weight: 500;
+  text-align: left;
+}
+
+@supports (color: color-mix(in srgb, red, red)) {
+  [role="alert"].text-destructive {
+    border-color: color-mix(in srgb, var(--destructive) 28%, transparent);
+    background: color-mix(in srgb, var(--destructive) 6%, transparent);
+  }
+}
+
+[role="alert"].text-destructive::before {
+  content: "";
+  flex: 0 0 auto;
+  width: 1rem;
+  height: 1rem;
+  margin-top: 0.1875rem;
+  background-color: currentColor;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 3 2 21h20L12 3Z'/%3E%3Cpath d='M12 9v5'/%3E%3Cpath d='M12 17.5h.01'/%3E%3C/svg%3E") center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 3 2 21h20L12 3Z'/%3E%3Cpath d='M12 9v5'/%3E%3Cpath d='M12 17.5h.01'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+
+/* Control rhythm: inputs, selects, segmented controls and md buttons share one
+   height so form rows line up on a single baseline. */
+:root {
+  --control-h: 2.25rem;
+}
+.sched-button[data-size="md"] {
+  height: var(--control-h);
+}
+.sched-button[data-size="sm"] {
+  height: 2rem;
+}
+.sched-segmented-control {
+  height: var(--control-h);
+  padding: 0.1875rem;
+}
+.sched-segmented-control > button {
+  height: 100%;
+}

@@ -70,6 +70,7 @@ describe('openapi.json — route parity with the router', () => {
         cancelRun: async () => null,
       } as never,
       storage,
+      auth: { mode: path.startsWith('/auth/') ? ('users' as const) : ('none' as const) },
     });
     const port = await api.listen(0);
     servers.push({ close: () => api.close() });
@@ -80,8 +81,15 @@ describe('openapi.json — route parity with the router', () => {
 
   it('covers the canonical endpoint list (docstring-parity)', () => {
     expect(Object.keys(SPEC.paths).sort()).toEqual([
+      '/audit',
+      '/auth/login',
+      '/auth/logout',
       '/deliveries',
       '/health',
+      '/keys',
+      '/keys/{id}/revoke',
+      '/me',
+      '/policy',
       '/queue',
       '/queue/pause',
       '/queue/resume',
@@ -96,6 +104,21 @@ describe('openapi.json — route parity with the router', () => {
       '/schedules/{id}',
       '/schedules/{id}/pause',
       '/schedules/{id}/resume',
+      '/secrets',
+      '/secrets/{name}',
+      '/sessions/{id}',
+      '/sources',
+      '/sources/{id}',
+      '/sources/{id}/drift',
+      '/sources/{id}/manifest',
+      '/sources/{id}/purge',
+      '/sources/{id}/push',
+      '/sources/{id}/refresh',
+      '/sources/{id}/tasks',
+      '/sources/{id}/tasks/{taskId}/accept',
+      '/sources/{id}/tasks/{taskId}/pin',
+      '/sources/{id}/tasks/{taskId}/reject',
+      '/sources/{id}/tokens',
       '/tasks',
       '/tasks/{name}',
       '/tasks/{name}/pause',
@@ -103,6 +126,10 @@ describe('openapi.json — route parity with the router', () => {
       '/tasks/{name}/run',
       '/tokens',
       '/tokens/{id}/revoke',
+      '/users',
+      '/users/{id}',
+      '/users/{id}/password',
+      '/users/{id}/sessions/revoke',
       '/webhooks',
       '/webhooks/{id}',
       '/webhooks/{id}/disable',
@@ -171,9 +198,9 @@ describe('openapi.json — response shapes match the server (F&F openapi-client 
     for (const p of ['kind', 'cron', 'timezone', 'ms', 'at']) expect(props[p]).toBeDefined();
   });
 
-  it('task:5566: three access-level securitySchemes + per-operation security', () => {
+  it('task:5566: access-level securitySchemes + per-operation security', () => {
     const schemes = Object.keys((SPEC as any).components.securitySchemes).sort();
-    expect(schemes).toEqual(['adminKey', 'devOpen', 'triggerToken']);
+    expect(schemes).toEqual(['adminKey', 'devOpen', 'sourcePushToken', 'triggerToken']);
     // global default is the admin key; health stays open; trigger run accepts admin OR trigger token
     expect((SPEC as any).security).toEqual([{ adminKey: [] }]);
     expect(op('/health', 'get').security).toEqual([]);

@@ -373,6 +373,164 @@ export const TOOL_DEFS: McpToolDef[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'list_sources',
+    description: 'List task sources: id, type, state (ok|degraded|invalid|archived), lastError, policyDrift.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'get_source',
+    description: 'Get one source by id (state, lastError, data, policyDrift). Never returns secret values.',
+    inputSchema: {
+      type: 'object',
+      properties: { sourceId: { type: 'string', description: 'Source id' } },
+      required: ['sourceId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'create_source',
+    description: 'Register a task source (mutation): id, type (http|docker|process|ssh|mcp|internal), transport data, optional ceiling.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Source id (slug [a-z0-9._-], no colon)' },
+        type: { type: 'string', enum: ['http', 'docker', 'process', 'ssh', 'mcp', 'internal'] },
+        data: { type: 'object', description: 'Transport config (url, image, file, server, …)' },
+        ceiling: { type: 'object', description: 'Source ceiling (subset of the global policy)' },
+      },
+      required: ['id', 'type'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'update_source',
+    description: 'Update a source (mutation): data (shallow merge), ceiling, type. Source id is immutable.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sourceId: { type: 'string' },
+        type: { type: 'string', enum: ['http', 'docker', 'process', 'ssh', 'mcp', 'internal'] },
+        data: { type: 'object' },
+        ceiling: { type: ['object', 'null'] },
+      },
+      required: ['sourceId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'delete_source',
+    description: 'Delete a source (mutation, soft): archived + its tasks orphaned. purgeTasks=true purges task rows explicitly.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sourceId: { type: 'string' },
+        purgeTasks: { type: 'boolean', description: 'Also purge the task rows (default false)' },
+      },
+      required: ['sourceId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'refresh_source',
+    description: 'Sync a source manifest now (mutation): returns the sync result (outcome, state, applied, orphaned, drifted).',
+    inputSchema: {
+      type: 'object',
+      properties: { sourceId: { type: 'string' } },
+      required: ['sourceId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'list_sources_tasks',
+    description:
+      'Tasks imported from one source: name, id, orphaned, drifted, pinned, owner (manifest|operator).',
+    inputSchema: {
+      type: 'object',
+      properties: { sourceId: { type: 'string' } },
+      required: ['sourceId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'accept_drift',
+    description: 'Accept the source recommendation for a task (mutation): applies held values, clears pin, keeps schedule.owner=operator.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sourceId: { type: 'string' },
+        taskId: { type: 'string', description: 'Manifest task id (without <source>: prefix)' },
+      },
+      required: ['sourceId', 'taskId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'reject_drift',
+    description: 'Reject the source recommendation for a task (mutation): hides drift until a new manifest digest.',
+    inputSchema: {
+      type: 'object',
+      properties: { sourceId: { type: 'string' }, taskId: { type: 'string' } },
+      required: ['sourceId', 'taskId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'pin_task',
+    description: 'Pin a source task (mutation): sync holds config/inputSchema/timeoutMs and shows drift.',
+    inputSchema: {
+      type: 'object',
+      properties: { sourceId: { type: 'string' }, taskId: { type: 'string' } },
+      required: ['sourceId', 'taskId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'unpin_task',
+    description: 'Unpin a source task (mutation).',
+    inputSchema: {
+      type: 'object',
+      properties: { sourceId: { type: 'string' }, taskId: { type: 'string' } },
+      required: ['sourceId', 'taskId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'set_secret',
+    description: 'Set a secret value (mutation, write-only): the value is never returned or listed again.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: 'Secret name ([A-Za-z0-9._-]+)' },
+        value: { type: 'string', description: 'Secret value' },
+      },
+      required: ['name', 'value'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'list_secrets',
+    description: 'List secret names and metadata only (never values or ciphertext).',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'get_policy',
+    description: 'Read the runtime global policy ceiling and the policy-drift flag.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'set_policy',
+    description:
+      'Replace the global policy ceiling (mutation). Narrowing that breaks a source fails with a policy-conflict listing the sources.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        policy: { type: 'object', description: 'Global ceiling document (runners, secrets, manifest, httpBlockPrivate)' },
+      },
+      required: ['policy'],
+      additionalProperties: false,
+    },
+  },
 ];
 
 /** Tools that change state — disabled in --readonly mode. */
@@ -396,6 +554,16 @@ export const MUTATIONS = new Set([
   'delete_webhook',
   'create_token',
   'revoke_token',
+  'create_source',
+  'update_source',
+  'delete_source',
+  'refresh_source',
+  'accept_drift',
+  'reject_drift',
+  'pin_task',
+  'unpin_task',
+  'set_secret',
+  'set_policy',
 ]);
 
 function requireStr(args: Record<string, unknown>, key: string): string {
@@ -425,8 +593,12 @@ export async function runTool(
   args: Record<string, unknown>,
 ): Promise<string> {
   switch (name) {
-    case 'list_tasks':
-      return JSON.stringify(await client.listTasks());
+    case 'list_tasks': {
+      const tasks = await client.listTasks();
+      return JSON.stringify(
+        tasks.map((t) => ({ ...t, origin: t.origin ?? null, orphaned: t.meta?.orphaned === true })),
+      );
+    }
     case 'get_task':
       return JSON.stringify(await client.getTask(requireStr(args, 'name')));
     case 'list_schedules':
@@ -589,6 +761,96 @@ export async function runTool(
       const offset = requireNum(args, 'offset');
       if (offset !== undefined) filter.offset = offset;
       return JSON.stringify(await client.listDeliveries(filter));
+    }
+    case 'list_sources':
+      return JSON.stringify(await client.listSources());
+    case 'get_source':
+      return JSON.stringify(await client.getSource(requireStr(args, 'sourceId')));
+    case 'create_source': {
+      const payload: { id: string; type: string; data?: Record<string, unknown>; ceiling?: Record<string, unknown> } = {
+        id: requireStr(args, 'id'),
+        type: requireStr(args, 'type'),
+      };
+      if (args.data !== undefined) {
+        if (typeof args.data !== 'object' || args.data === null || Array.isArray(args.data)) {
+          throw new Error(`argument 'data' must be an object`);
+        }
+        payload.data = args.data as Record<string, unknown>;
+      }
+      if (args.ceiling !== undefined) {
+        if (typeof args.ceiling !== 'object' || args.ceiling === null || Array.isArray(args.ceiling)) {
+          throw new Error(`argument 'ceiling' must be an object`);
+        }
+        payload.ceiling = args.ceiling as Record<string, unknown>;
+      }
+      return JSON.stringify(await client.createSource(payload));
+    }
+    case 'update_source': {
+      const patch: { data?: Record<string, unknown>; ceiling?: Record<string, unknown> | null; type?: string } = {};
+      if (args.type !== undefined) patch.type = requireStr(args, 'type');
+      if (args.data !== undefined) {
+        if (typeof args.data !== 'object' || args.data === null || Array.isArray(args.data)) {
+          throw new Error(`argument 'data' must be an object`);
+        }
+        patch.data = args.data as Record<string, unknown>;
+      }
+      if (args.ceiling !== undefined) {
+        if (args.ceiling !== null && (typeof args.ceiling !== 'object' || Array.isArray(args.ceiling))) {
+          throw new Error(`argument 'ceiling' must be an object or null`);
+        }
+        patch.ceiling = args.ceiling as Record<string, unknown> | null;
+      }
+      return JSON.stringify(await client.updateSource(requireStr(args, 'sourceId'), patch));
+    }
+    case 'delete_source': {
+      const purgeTasks = args.purgeTasks;
+      if (purgeTasks !== undefined && typeof purgeTasks !== 'boolean') {
+        throw new Error(`argument 'purgeTasks' must be a boolean`);
+      }
+      return JSON.stringify(await client.deleteSource(requireStr(args, 'sourceId'), purgeTasks === true));
+    }
+    case 'refresh_source':
+      return JSON.stringify(await client.refreshSource(requireStr(args, 'sourceId')));
+    case 'list_sources_tasks': {
+      const sourceId = requireStr(args, 'sourceId');
+      const tasks = await client.listSourceTasks(sourceId);
+      const prefix = `${sourceId}:`;
+      return JSON.stringify(
+        tasks.map((t) => {
+          const name = String(t.name ?? '');
+          return {
+            name,
+            id: name.startsWith(prefix) ? name.slice(prefix.length) : name,
+            orphaned: t.orphaned === true,
+            drifted: t.drifted === true,
+            pinned: t.pinned === true,
+            owner: typeof t.owner === 'string' ? t.owner : 'manifest',
+          };
+        }),
+      );
+    }
+    case 'accept_drift':
+      return JSON.stringify(await client.acceptSourceDrift(requireStr(args, 'sourceId'), requireStr(args, 'taskId')));
+    case 'reject_drift':
+      return JSON.stringify(await client.rejectSourceDrift(requireStr(args, 'sourceId'), requireStr(args, 'taskId')));
+    case 'pin_task':
+      return JSON.stringify(await client.pinSourceTask(requireStr(args, 'sourceId'), requireStr(args, 'taskId')));
+    case 'unpin_task':
+      return JSON.stringify(await client.unpinSourceTask(requireStr(args, 'sourceId'), requireStr(args, 'taskId')));
+    case 'set_secret': {
+      const out = await client.setSecret(requireStr(args, 'name'), requireStr(args, 'value'));
+      return JSON.stringify(out);
+    }
+    case 'list_secrets':
+      return JSON.stringify(await client.listSecrets());
+    case 'get_policy':
+      return JSON.stringify(await client.getPolicy());
+    case 'set_policy': {
+      const policy = args.policy;
+      if (typeof policy !== 'object' || policy === null || Array.isArray(policy)) {
+        throw new Error(`argument 'policy' must be an object`);
+      }
+      return JSON.stringify(await client.setPolicy(policy as Record<string, unknown>));
     }
     default:
       throw new Error(`unknown tool '${name}'`);

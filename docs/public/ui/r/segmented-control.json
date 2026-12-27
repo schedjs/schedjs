@@ -1,0 +1,26 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "segmented-control",
+  "type": "registry:component",
+  "title": "Segmented control",
+  "description": "A row of options where exactly one is on, with a sliding indicator.",
+  "dependencies": [
+    "lucide-react@1.94.0",
+    "@schedjs/ui-headless@1.0.0"
+  ],
+  "peerDependencies": [
+    "@ui-sdk/core@0.1.0-beta.25",
+    "@ui-sdk/react@0.1.0-beta.25"
+  ],
+  "registryDependencies": [],
+  "files": [
+    {
+      "path": "react/segmented-control.tsx",
+      "target": "components/ui/segmented-control.tsx",
+      "type": "registry:component",
+      "content": "/**\n * Provenance: origin=own-work, license=MIT\n * Adapted from keyframery.com (MIT): registry/components/keyframery/segmented-control.tsx\n */\n\"use client\";\nimport type { ReactNode } from \"react\";\nimport {\n  SegmentedControl as SegmentedControlPart,\n  SegmentedControlIndicator as SegmentedControlIndicatorPart,\n  SegmentedControlItem as SegmentedControlItemPart,\n} from \"@ui-sdk/react/segmented-control\";\n\nexport { createSegmentedControlController } from \"@ui-sdk/react/segmented-control\";\n\nfunction cx(...parts: Array<string | false | null | undefined>): string {\n  return parts.filter(Boolean).join(\" \");\n}\n\nconst ITEM_BOX =\n  \"relative z-10 inline-flex h-8 shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-[9px] px-3 text-[13px] leading-none font-medium whitespace-nowrap select-none outline-none \" +\n  \"text-muted-foreground data-checked:text-foreground hover:text-foreground \" +\n  \"focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background \" +\n  \"data-disabled:pointer-events-none data-disabled:opacity-40 [&_svg]:size-3.5 [&_svg]:shrink-0\";\n\nconst INDICATOR_CLASS =\n  \"pointer-events-none absolute z-0 rounded-[9px] bg-background shadow-[0_0_0_1px_rgb(0_0_0/0.06),0_1px_1px_rgb(0_0_0/0.05),0_3px_6px_-2px_rgb(0_0_0/0.1)] \" +\n  \"dark:bg-accent dark:shadow-[0_0_0_1px_rgb(255_255_255/0.07),inset_0_1px_0_rgb(255_255_255/0.08),0_2px_6px_-1px_rgb(0_0_0/0.6)] \" +\n  \"[transition:left_260ms_ease,top_260ms_ease,width_260ms_ease,height_260ms_ease] \" +\n  \"left-[var(--segmented-control-indicator-left,0px)] top-[var(--segmented-control-indicator-top,0px)] w-[var(--segmented-control-indicator-width,0px)] h-[var(--segmented-control-indicator-height,0px)]\";\n\nexport interface SegmentedControlProps {\n  value?: string | null;\n  defaultValue?: string | null;\n  onValueChange?: (value: string | null, details?: unknown) => void;\n  orientation?: \"horizontal\" | \"vertical\";\n  disabled?: boolean;\n  readOnly?: boolean;\n  name?: string;\n  className?: string;\n  children?: ReactNode;\n  [key: string]: unknown;\n}\n\nexport function SegmentedControl({ className, children, orientation = \"horizontal\", ...props }: SegmentedControlProps) {\n  return (\n    <SegmentedControlPart\n      orientation={orientation}\n      {...(props as any)}\n      className={cx(\n        \"sched-segmented-control relative isolate inline-flex w-fit items-stretch gap-0.5 rounded-xl bg-muted p-1 outline-none\",\n        \"shadow-[inset_0_1px_2px_rgb(0_0_0/0.07),inset_0_0_0_1px_rgb(0_0_0/0.035)]\",\n        \"dark:shadow-[inset_0_1px_2px_rgb(0_0_0/0.5),inset_0_0_0_1px_rgb(255_255_255/0.04)]\",\n        \"data-disabled:opacity-60\",\n        orientation === \"vertical\" && \"flex-col\",\n        className,\n      )}\n    >\n      {children}\n      <SegmentedControlIndicatorPart aria-hidden=\"true\" className={INDICATOR_CLASS} />\n    </SegmentedControlPart>\n  );\n}\n\nexport interface SegmentedControlItemProps {\n  value: string;\n  disabled?: boolean;\n  className?: string;\n  children?: ReactNode;\n  [key: string]: unknown;\n}\n\nexport function SegmentedControlItem({ className, children, ...props }: SegmentedControlItemProps) {\n  return (\n    <SegmentedControlItemPart {...(props as any)} className={cx(ITEM_BOX, className)}>\n      {children}\n    </SegmentedControlItemPart>\n  );\n}\n\nexport const SegmentedControlIndicator = SegmentedControlIndicatorPart;\n\nexport default SegmentedControl;\n"
+    }
+  ],
+  "docs": "https://schedjs.github.io/schedjs/docs/ui/segmented-control",
+  "version": "1.0.0"
+}

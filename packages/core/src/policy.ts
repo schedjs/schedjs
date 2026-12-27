@@ -23,3 +23,5 @@ export function resolveSchedulePolicy(
     onOverlap: schedule.onOverlap ?? task.onOverlap ?? 'skip',
   };
 }
+
+export * from './policy-ceilings.js';

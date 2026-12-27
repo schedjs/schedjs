@@ -1,0 +1,59 @@
+/* shadcn-style tokens for the gate harness (consumer side). Light/dark pairs
+   are chosen so WCAG AA text contrast holds in both themes. */
+:root {
+  --bg: #ffffff;
+  --fg: #09090b;
+  --card: #ffffff;
+  --card-fg: #09090b;
+  --popover: #ffffff;
+  --popover-fg: #09090b;
+  --primary: #18181b;
+  --primary-fg: #fafafa;
+  --secondary: #f4f4f5;
+  --secondary-fg: #18181b;
+  --muted: #f4f4f5;
+  --muted-fg: #52525b;
+  --accent: #f4f4f5;
+  --accent-fg: #18181b;
+  --destructive: #b91c1c;
+  --destructive-fg: #fafafa;
+  --border: #e4e4e7;
+  --input: #e4e4e7;
+  --ring: #18181b;
+}
+
+.dark {
+  --bg: #09090b;
+  --fg: #fafafa;
+  --card: #09090b;
+  --card-fg: #fafafa;
+  --popover: #09090b;
+  --popover-fg: #fafafa;
+  --primary: #fafafa;
+  --primary-fg: #09090b;
+  --secondary: #27272a;
+  --secondary-fg: #fafafa;
+  --muted: #27272a;
+  --muted-fg: #a1a1aa;
+  --accent: #27272a;
+  --accent-fg: #fafafa;
+  --destructive: #f87171;
+  --destructive-fg: #09090b;
+  --border: #27272a;
+  --input: #27272a;
+  --ring: #d4d4d8;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--fg);
+}
+
+#item {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 16px;
+}

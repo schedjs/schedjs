@@ -1,0 +1,45 @@
+{
+  "count": 5,
+  "files": [
+    {
+      "file": "docs/public/ui/admin/runs-light.png",
+      "screen": "runs",
+      "theme": "light",
+      "width": 1440,
+      "height": 2987,
+      "sha256": "2417d59e39f95bf896f762154e988c9426c6222345f086d2543cf0961a397b4a"
+    },
+    {
+      "file": "docs/public/ui/admin/runs-dark.png",
+      "screen": "runs",
+      "theme": "dark",
+      "width": 1440,
+      "height": 2987,
+      "sha256": "80f2a111f6c2868f042840871f3f197ffa0c6ca807188bcab470c1b6daf407df"
+    },
+    {
+      "file": "docs/public/ui/admin/run-log-light.png",
+      "screen": "run-log",
+      "theme": "light",
+      "width": 1440,
+      "height": 3343,
+      "sha256": "6bce3191325b2bef1b2ce9b315543665ab83221c96f0ade18e413e1a73a04d9a"
+    },
+    {
+      "file": "docs/public/ui/admin/queue-paused-light.png",
+      "screen": "queue-paused",
+      "theme": "light",
+      "width": 1440,
+      "height": 2987,
+      "sha256": "1589c4ea9756dadfe59cf15b94bc2658710afd5c132a9bcdf216835bea6a0756"
+    },
+    {
+      "file": "docs/public/ui/admin/cron-preview-light.png",
+      "screen": "cron-preview",
+      "theme": "light",
+      "width": 1440,
+      "height": 2987,
+      "sha256": "dbc007d00bda5e05fcf242d0a73690900f190454b2a70aacfa283444aa77aba3"
+    }
+  ]
+}

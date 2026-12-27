@@ -3,7 +3,7 @@ import { parseArgs } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isAbsolute, resolve } from 'node:path';
 import { realpathSync } from 'node:fs';
-import { createDaemon } from './daemon.js';
+import { createDaemon, resolveAdminAuth } from './daemon.js';
 import type { Storage } from '@schedjs/core';
 
 export interface CliOptions {
@@ -96,10 +96,20 @@ export function helpText(): string {
     '  --startup-grace             defer catch-up dispatches for N seconds of ticking after start (default: 0 = off)',
     '  --tick-interval             tick cadence, ms (default: 1000)',
     '  --watchdog-interval         watchdog cadence, ms (default: 60000)',
-    '  --admin-port PORT           serve the admin api (/api/*) on PORT (SCHED_ADMIN_KEY for auth)',
+    '  --admin-port PORT           serve the admin api (/api/*) on PORT (auth: see env below; no creds → open + warning)',
     '  --admin-host HOST           bind host for the admin server (default: 127.0.0.1)',
     '  --ingress-port PORT         serve incoming webhooks (POST /hooks/:id, GET /health) on PORT; default: off',
     '  --ingress-host HOST         bind host for the ingress server (default: 127.0.0.1)',
+    '',
+    'Admin API auth (env — explicit, no silent open):',
+    '  SCHED_ADMIN_KEY             bearer admin key; set → mode ‚both“ (users + keys), wins over SCHED_AUTH_MODE;',
+    '                              empty string = unset; rotate = change env + restart',
+    '  SCHED_AUTH_MODE             when SCHED_ADMIN_KEY is unset: users | keys | both | trusted-proxy | none;',
+    '                              unset → none (open API, warning in the log); invalid → fail fast',
+    '  SCHED_TRUSTED_PROXY_SECRET  HMAC secret for trusted-proxy mode (required there; rotate to revoke trust)',
+    '  SCHED_TRUSTED_PROXY_CIDRS   comma-separated source CIDR allowlist for trusted-proxy (required there)',
+    '  SCHED_TRUSTED_PROXY_HEADER  signed identity header name (default x-sched-proxy; signature in <header>-signature)',
+    '  Bootstrap users without the daemon: sched users add <login> --role admin --db sched.db',
     '  (operator CLI ships separately: npx @schedjs/cli — sched status)',
     '  (admin UI ships separately: npx @schedjs/ui — sched-ui serve --proxy http://127.0.0.1:PORT)',
   ].join('\n');
@@ -322,6 +332,9 @@ function normalizeModuleSpec(spec: string): string {
 
 async function main(): Promise<void> {
   const opts = parseCliArgs(process.argv.slice(2));
+  // Resolve auth ONCE, before any resource is created: a bad config fails fast
+  // (no half-started daemon) and the banner reports exactly the wired mode.
+  const adminAuth = opts.adminPort !== null ? resolveAdminAuth({}, process.env) : null;
   const resolution = resolveStorageSpecifier(opts.storage);
   const loaded = resolution.kind === 'sqlite' ? null : await loadExternalStorage(resolution, process.env);
   const daemon = createDaemon({
@@ -335,12 +348,17 @@ async function main(): Promise<void> {
     ...(opts.startupGraceMs > 0 ? { startupGraceMs: opts.startupGraceMs } : {}),
     tickIntervalMs: opts.tickIntervalMs,
     watchdogIntervalMs: opts.watchdogIntervalMs,
-    ...(opts.adminPort !== null
+    ...(opts.adminPort !== null && adminAuth !== null
       ? {
           admin: {
             port: opts.adminPort,
             host: opts.adminHost,
-            ...(process.env.SCHED_ADMIN_KEY ? { apiKey: process.env.SCHED_ADMIN_KEY } : {}),
+            mode: adminAuth.mode,
+            ...(adminAuth.apiKey !== undefined ? { apiKey: adminAuth.apiKey } : {}),
+            ...(adminAuth.trustedProxy !== undefined ? { trustedProxy: adminAuth.trustedProxy } : {}),
+            ...(adminAuth.trustedProxyMaxSkewMs !== undefined
+              ? { trustedProxyMaxSkewMs: adminAuth.trustedProxyMaxSkewMs }
+              : {}),
           },
         }
       : {}),
@@ -363,9 +381,10 @@ async function main(): Promise<void> {
   process.on('SIGBREAK', shutdown);
 
   await daemon.start();
-  const adminNote = opts.adminPort !== null
-    ? `, admin=http://${opts.adminHost}:${opts.adminPort}${process.env.SCHED_ADMIN_KEY ? ' (auth on)' : ' (NO AUTH!)'}`
-    : '';
+  const adminNote =
+    opts.adminPort !== null
+      ? `, admin=http://${opts.adminHost}:${opts.adminPort}${adminAuth?.mode === 'none' ? ' (NO AUTH!)' : ` (auth=${adminAuth?.mode})`}`
+      : '';
   const lockHeartbeatMs = opts.lockHeartbeatMs ?? Math.floor(opts.lockTtlMs / 3);
   const storageBanner = loaded ? loaded.banner : `storage=sqlite db=${opts.db}`;
   // A silent freeze would read as a hang — the startup line must say it.

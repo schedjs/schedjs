@@ -1,0 +1,26 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "alert",
+  "type": "registry:component",
+  "title": "Alert",
+  "description": "Destructive alert surface — one error look for app and item errors (role=alert, warning icon, red-tinted box).",
+  "dependencies": [
+    "@lucide/vue@1.94.0",
+    "@schedjs/ui-headless@1.0.0"
+  ],
+  "peerDependencies": [
+    "@ui-sdk/core@0.1.0-beta.25",
+    "@ui-sdk/vue@0.1.0-beta.25"
+  ],
+  "registryDependencies": [],
+  "files": [
+    {
+      "path": "vue/alert.vue",
+      "target": "components/ui/alert.vue",
+      "type": "registry:component",
+      "content": "<!--\n  Provenance: origin=own-work, license=MIT\n  Adapted from keyframery.com (MIT): destructive alert surface.\n-->\n<script lang=\"ts\">\nimport { defineComponent, h } from \"vue\";\n\n/** One error surface for the whole admin: bordered red-tinted box with a warning icon. */\nexport const ALERT_SURFACE =\n  \"sched-alert flex w-full items-start gap-2 rounded-[10px] border border-border bg-muted px-3 py-2 text-left text-[14px] leading-[22px] font-medium text-destructive \" +\n  \"[border-color:color-mix(in_srgb,var(--destructive)_28%,transparent)] [background-color:color-mix(in_srgb,var(--destructive)_6%,transparent)]\";\n\nexport default defineComponent({\n  name: \"Alert\",\n  props: { class: { type: String, default: \"\" } },\n  setup(props, { attrs, slots }) {\n    return () =>\n      h(\n        \"div\",\n        { role: \"alert\", ...attrs, class: [ALERT_SURFACE, props.class].filter(Boolean).join(\" \") },\n        [\n          h(\n            \"svg\",\n            {\n              \"aria-hidden\": \"true\",\n              viewBox: \"0 0 24 24\",\n              fill: \"none\",\n              stroke: \"currentColor\",\n              \"stroke-width\": \"2.2\",\n              \"stroke-linecap\": \"round\",\n              \"stroke-linejoin\": \"round\",\n              class: \"mt-[3px] size-4 shrink-0\",\n            },\n            [\n              h(\"path\", { d: \"M12 3 2 21h20L12 3Z\" }),\n              h(\"path\", { d: \"M12 9v5\" }),\n              h(\"path\", { d: \"M12 17.5h.01\" }),\n            ],\n          ),\n          h(\"span\", { class: \"min-w-0 break-words\" }, slots.default?.()),\n        ],\n      );\n  },\n});\n</script>\n"
+    }
+  ],
+  "docs": "https://schedjs.github.io/schedjs/docs/ui/alert",
+  "version": "1.0.0"
+}

@@ -100,7 +100,7 @@ async function start(opts: {
   const api = createAdminApi({
     engine: { triggerTask: trigger, cancelRun: cancel, retryRun: retry } as never,
     storage,
-    ...(opts.apiKey ? { auth: { apiKey: opts.apiKey } } : {}),
+    auth: opts.apiKey ? { mode: 'keys', apiKey: opts.apiKey } : { mode: 'none' },
     ...(opts.queue !== undefined ? { queue: opts.queue } : {}),
   });
   const port = await api.listen(0);
@@ -243,34 +243,49 @@ describe('product MCP over admin api', () => {
     const tools = await client.listTools();
     const names = tools.tools.map((t) => t.name).sort();
     expect(names).toEqual([
+      'accept_drift',
       'cancel_run',
       'create_schedule',
+      'create_source',
       'create_token',
       'create_webhook',
       'delete_run',
       'delete_schedule',
+      'delete_source',
       'delete_task',
       'delete_webhook',
+      'get_policy',
       'get_run',
       'get_schedule',
+      'get_source',
       'get_task',
       'get_webhook',
       'list_deliveries',
       'list_runs',
       'list_schedules',
+      'list_secrets',
+      'list_sources',
+      'list_sources_tasks',
       'list_tasks',
       'list_tokens',
       'list_webhooks',
       'pause_queue',
       'pause_schedule',
       'pause_task',
+      'pin_task',
+      'refresh_source',
+      'reject_drift',
       'resume_queue',
       'resume_schedule',
       'resume_task',
       'retry_run',
       'revoke_token',
+      'set_policy',
+      'set_secret',
       'trigger_task',
+      'unpin_task',
       'update_schedule',
+      'update_source',
       'update_webhook',
     ]);
   });
@@ -659,7 +674,7 @@ describe('product MCP over admin api', () => {
   it('auth failure: bad key via direct client', async () => {
     const db = new DatabaseSync(':memory:');
     const storage = createSqliteStorage(db);
-    const api = createAdminApi({ engine: { triggerTask: async () => null } as never, storage, auth: { apiKey: 'secret' } });
+    const api = createAdminApi({ engine: { triggerTask: async () => null } as never, storage, auth: { mode: 'keys', apiKey: 'secret' } });
     const port = await api.listen(0);
     servers.push({ close: () => api.close() });
 

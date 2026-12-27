@@ -138,7 +138,7 @@ async function start(opts: {
       },
     } as never,
     storage: opts.storage,
-    ...(opts.apiKey ? { auth: { apiKey: opts.apiKey } } : {}),
+    auth: opts.apiKey ? { mode: 'keys', apiKey: opts.apiKey } : { mode: 'none' },
     ...(opts.version ? { version: opts.version } : {}),
     ...(opts.now ? { now: opts.now } : {}),
   });
@@ -216,6 +216,28 @@ describe('admin api', () => {
 
   describe('runtime task registration — POST /tasks', () => {
     const NOW = '2026-08-16T12:00:00Z';
+
+    it('rejects ":" in a manual task name with 400 + migration text (task:5795)', async () => {
+      const storage = freshStorage();
+      await storage.upsertTask(makeTask('existing'));
+      const { base } = await startTracked({ storage, now: () => new Date(NOW) });
+      const res = await fetch(`${base}/tasks`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          name: 'legacy:colon',
+          runner: 'http',
+          config: { url: 'http://worker/legacy' },
+        }),
+      });
+      expect(res.status).toBe(400);
+      const body = (await res.json()) as { error: string };
+      expect(body.error).toMatch(/colon is reserved for source tasks/);
+      expect(body.error).toMatch(/rename the task/);
+      // no partial writes: only the pre-existing task remains
+      expect((await storage.listTasks()).map((t) => t.name)).toEqual(['existing']);
+      expect(await storage.getTask('legacy:colon')).toBeNull();
+    });
 
     it('creates a task (201) with nextRunAt computed from now; persisted', async () => {
       const storage = freshStorage();
@@ -717,7 +739,7 @@ describe('admin api', () => {
     const { base } = await startTracked({ storage });
     let res = await fetch(`${base}/runs`);
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ runs: [] });
+    expect(await res.json()).toEqual({ runs: [], total: 0 });
 
     await storage.createRun(makeRun('r1', { startedAt: new Date('2026-08-16T09:00:00Z') }));
     await storage.createRun(makeRun('r2', { startedAt: new Date('2026-08-16T10:00:00Z'), status: 'failed' }));
@@ -891,7 +913,7 @@ describe('admin api', () => {
     expect(missing.status).toBe(404);
   });
 
-  it('POST /runs/:id/cancel refuses a terminal run (409) and wrong methods (405)', async () => {
+  it('POST /runs/:id/cancel refuses a terminal run (409) and wrong methods (404)', async () => {
     const storage = freshStorage();
     const engine = stubEngine(async () => makeRun('r-trigger'));
     const { base } = await startTracked({ storage, engine });
@@ -900,7 +922,7 @@ describe('admin api', () => {
     expect((await fetch(`${base}/runs/r1/cancel`, { method: 'POST' })).status).toBe(409);
     expect((await fetch(`${base}/runs/r2/cancel`, { method: 'POST' })).status).toBe(409);
     expect(engine.cancelCalls).toEqual([]); // engine never consulted
-    expect((await fetch(`${base}/runs/r1/cancel`, { method: 'GET' })).status).toBe(405);
+    expect((await fetch(`${base}/runs/r1/cancel`, { method: 'GET' })).status).toBe(404);
   });
 
   it('POST /runs/:id/retry re-runs a run via engine.retryRun and returns it', async () => {
@@ -926,7 +948,7 @@ describe('admin api', () => {
     expect((await fetch(`${base}/runs/nope/retry`, { method: 'POST' })).status).toBe(404);
     const conflict = await fetch(`${base}/runs/r1/retry`, { method: 'POST' });
     expect(conflict.status).toBe(409);
-    expect((await fetch(`${base}/runs/r1/retry`)).status).toBe(405); // GET not allowed
+    expect((await fetch(`${base}/runs/r1/retry`)).status).toBe(404); // GET not allowed
   });
 
   it('POST /runs/:id/retry forwards triggeredBy from the optional JSON body (fresh actor — who retries now)', async () => {
@@ -1235,12 +1257,12 @@ describe('admin api', () => {
     expect((await fetch(`${base}/tasks/a`, { method: 'DELETE' })).status).toBe(404);
   });
 
-  it('rejects unknown paths with 404 and wrong methods with 405', async () => {
+  it('rejects unknown paths and wrong methods with 404 (default-deny matrix)', async () => {
     const { base } = await startTracked({ storage: freshStorage() });
     expect((await fetch(`${base}/nope`)).status).toBe(404);
-    expect((await fetch(`${base}/tasks`, { method: 'DELETE' })).status).toBe(405); // DELETE /tasks: unsupported
-    expect((await fetch(`${base}/runs/r1`, { method: 'PUT' })).status).toBe(405); // PUT /runs/:id: unsupported
-    expect((await fetch(`${base}/tasks/nightly/schedule`, { method: 'GET' })).status).toBe(405);
+    expect((await fetch(`${base}/tasks`, { method: 'DELETE' })).status).toBe(404); // DELETE /tasks: not in matrix
+    expect((await fetch(`${base}/runs/r1`, { method: 'PUT' })).status).toBe(404); // PUT /runs/:id: not in matrix
+    expect((await fetch(`${base}/tasks/nightly/schedule`, { method: 'GET' })).status).toBe(404);
   });
 
   it('requires Bearer auth when apiKey is set; 401 without/wrong, 200 with', async () => {
@@ -1472,6 +1494,26 @@ describe('admin api', () => {
         expect((await fetch(`${base}/runs?status=${status}`)).status).toBe(200);
       }
     });
+
+    it('ответ несёт total — счётчик по фильтру, не зависящий от limit/offset (пагинатор UI)', async () => {
+      const storage = freshStorage();
+      const { base } = await startTracked({ storage });
+      for (let i = 1; i <= 5; i++) {
+        await storage.createRun(
+          makeRun(`r${i}`, {
+            taskName: i <= 3 ? 'task-a' : 'task-b',
+            status: i % 2 === 1 ? 'succeeded' : 'failed',
+            startedAt: new Date(`2026-08-16T0${i}:00:00Z`),
+          }),
+        );
+      }
+      const page = (await (await fetch(`${base}/runs?limit=2&offset=2`)).json()) as { runs: RunRecord[]; total: number };
+      expect(page.runs).toHaveLength(2);
+      expect(page.total).toBe(5);
+      const byTask = (await (await fetch(`${base}/runs?task=task-a&limit=1`)).json()) as { runs: RunRecord[]; total: number };
+      expect(byTask.total).toBe(3);
+      expect(byTask.runs).toHaveLength(1);
+    });
   });
 });
 
@@ -1491,7 +1533,7 @@ describe('admin api — artifact proxy', () => {
       engine: stubEngine(async () => makeRun('r-trigger')) as never,
       storage: opts.storage,
       artifactsReader: reader,
-      ...(opts.apiKey ? { auth: { apiKey: opts.apiKey } } : {}),
+      auth: opts.apiKey ? { mode: 'keys', apiKey: opts.apiKey } : { mode: 'none' },
     });
     const port = await api.listen(0);
     return { reader, base: `http://127.0.0.1:${port}`, close: () => api.close() };
@@ -1562,7 +1604,7 @@ describe('admin api — trigger tokens & async auth gate (task:5549)', () => {
         cancelRun: async (runId: string) => engine.cancelResult(runId),
       } as never,
       storage: opts.storage,
-      ...(opts.apiKey ? { auth: { apiKey: opts.apiKey } } : {}),
+      auth: opts.apiKey ? { mode: 'keys', apiKey: opts.apiKey } : { mode: 'none' },
       now: opts.now ?? (() => NOW),
     });
     const port = await api.listen(0);
@@ -1587,7 +1629,7 @@ describe('admin api — trigger tokens & async auth gate (task:5549)', () => {
       const storage = freshStorage();
       await storage.upsertTask(makeTask('task-a'));
       const { base } = await startApi({ storage });
-      expect(warn).toHaveBeenCalledWith(expect.stringContaining('SCHED_ADMIN_KEY'));
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('auth.mode=none'));
       expect((await fetch(`${base}/tasks`)).status).toBe(200);
       // an arbitrary Bearer token is ignored in dev mode (open admin)
       expect((await fetch(`${base}/tasks`, { headers: { Authorization: 'Bearer garbage' } })).status).toBe(200);
@@ -1712,7 +1754,7 @@ describe('admin api — trigger tokens & async auth gate (task:5549)', () => {
     expect((await post(base, '/tasks/task-a/run', undefined, plaintext)).status).toBe(401);
     const row = await storage.getTriggerTokenByHash(sha256(plaintext));
     expect(row!.revokedAt).toEqual(now);
-    expect((await post(base, '/tokens/nope/revoke', undefined, 'admin-key')).status).toBe(404);
+    expect((await post(base, '/tokens/nope/revoke', undefined, 'admin-key')).status).toBe(204); // idempotent no-op
   });
 
   it('touchTriggerToken updates lastUsedAt best-effort on successful token run', async () => {
@@ -1745,6 +1787,7 @@ describe('admin api — webhook secret rotation (task:5550)', () => {
       engine: { triggerTask: async () => null, retryRun: async () => null, cancelRun: async () => null } as never,
       storage,
       now: () => NOW,
+      auth: { mode: 'none' },
     });
     const port = await api.listen(0);
     const started = { base: `http://127.0.0.1:${port}`, close: () => api.close() };
@@ -1797,7 +1840,7 @@ describe('admin api — webhook secret rotation (task:5550)', () => {
     expect((await storage.getWebhook('wh-file'))!.secret).toBe('secret-current');
   });
 
-  it('validates: unknown webhook → 404, bad/missing secret → 400, non-POST → 405', async () => {
+  it('validates: unknown webhook → 404, bad/missing secret → 400, non-POST → 404', async () => {
     const storage = freshStorage();
     await storage.createWebhook(makeWebhook({ id: 'wh-rt', fileManaged: false }));
     const { base } = await startApi(storage);
@@ -1806,7 +1849,7 @@ describe('admin api — webhook secret rotation (task:5550)', () => {
     expect((await rotate(base, 'wh-rt', { secret: '' })).status).toBe(400);
     expect((await rotate(base, 'wh-rt', { secret: 42 })).status).toBe(400);
     const get = await fetch(`${base}/webhooks/wh-rt/rotate`);
-    expect(get.status).toBe(405);
+    expect(get.status).toBe(404);
     const badId = await fetch(`${base}/webhooks/%E0%A4%A/rotate`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },

@@ -1,0 +1,26 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "tooltip",
+  "type": "registry:component",
+  "title": "Tooltip",
+  "description": "A short hint that appears on hover or keyboard focus, with arrow and shortcut parts.",
+  "dependencies": [
+    "lucide-react@1.94.0",
+    "@schedjs/ui-headless@1.0.0"
+  ],
+  "peerDependencies": [
+    "@ui-sdk/core@0.1.0-beta.25",
+    "@ui-sdk/react@0.1.0-beta.25"
+  ],
+  "registryDependencies": [],
+  "files": [
+    {
+      "path": "react/tooltip.tsx",
+      "target": "components/ui/tooltip.tsx",
+      "type": "registry:component",
+      "content": "/**\n * Provenance: origin=own-work, license=MIT\n * Adapted from keyframery.com (MIT): registry/components/keyframery/tooltip.tsx\n */\n\"use client\";\nimport type { ComponentProps, CSSProperties, ReactNode } from \"react\";\nimport {\n  Tooltip as TooltipPart,\n  TooltipArrow as TooltipArrowPart,\n  TooltipContent as TooltipContentPart,\n  TooltipShortcut as TooltipShortcutPart,\n  TooltipTrigger as TooltipTriggerPart,\n} from \"@ui-sdk/react/tooltip\";\n\nexport { createTooltipController } from \"@ui-sdk/react/tooltip\";\n\nfunction cx(...parts: Array<string | false | null | undefined>): string {\n  return parts.filter(Boolean).join(\" \");\n}\n\nexport function Tooltip(props: ComponentProps<typeof TooltipPart>) {\n  return <TooltipPart {...props} />;\n}\n\nexport function TooltipTrigger({ className, ...props }: ComponentProps<typeof TooltipTriggerPart>) {\n  return (\n    <TooltipTriggerPart\n      className={cx(\n        \"outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background\",\n        className as string,\n      )}\n      {...props}\n    />\n  );\n}\n\nexport interface TooltipContentProps {\n  className?: string;\n  sideOffset?: number;\n  style?: CSSProperties;\n  children?: ReactNode;\n  [key: string]: unknown;\n}\n\nexport function TooltipContent({ className, sideOffset = 6, ...props }: TooltipContentProps) {\n  return (\n    <TooltipContentPart\n      sideOffset={sideOffset}\n      className={cx(\n        \"sched-tooltip m-0 flex max-w-64 items-center gap-2 rounded-lg border-0 bg-foreground px-2 py-1.5 text-xs leading-4 font-medium text-background outline-none\",\n        \"shadow-[0_1px_2px_rgb(0_0_0/0.12),0_6px_16px_-4px_rgb(0_0_0/0.24)]\",\n        className,\n      )}\n      {...props}\n    />\n  );\n}\n\nexport function TooltipArrow({ className, ...props }: ComponentProps<typeof TooltipArrowPart>) {\n  return (\n    <TooltipArrowPart\n      className={cx(\"pointer-events-none fill-foreground text-foreground\", className as string)}\n      {...props}\n    />\n  );\n}\n\nexport function TooltipShortcut({ className, ...props }: ComponentProps<typeof TooltipShortcutPart>) {\n  return (\n    <TooltipShortcutPart\n      className={cx(\"rounded bg-background/15 px-1 py-0.5 text-[11px] leading-none font-medium\", className as string)}\n      {...props}\n    />\n  );\n}\n\nexport default Tooltip;\n"
+    }
+  ],
+  "docs": "https://schedjs.github.io/schedjs/docs/ui/tooltip",
+  "version": "1.0.0"
+}

@@ -1,13 +1,16 @@
 import { mkdtempSync, writeFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createDaemon, type DaemonOptions } from '../src/daemon.js';
+import { createSqliteStorage } from '@schedjs/core';
 import type { RunRecord, TaskRecord } from '@schedjs/core';
 
 const FIXTURE = fileURLToPath(new URL('./fixtures/tasks.json', import.meta.url));
+const SANDBOX_OK_FIXTURE = fileURLToPath(new URL('./fixtures/tasks-sandbox-ok.json', import.meta.url));
 const NOW = new Date('2026-08-16T12:00:00Z');
 
 describe('daemon admin server', () => {
@@ -97,6 +100,44 @@ describe('daemon admin server', () => {
     });
     expect(trigger.status).toBe(200);
     expect(((await trigger.json()) as { run: RunRecord }).run.status).toBe('succeeded');
+  });
+
+  it('surfaces tasks.json runners vs storage drift as policy-drift on GET /api/policy and /api/sources (task:5795)', async () => {
+    const db = new DatabaseSync(':memory:');
+    const storage = createSqliteStorage(db);
+    const first = createDaemon({ tasksPath: SANDBOX_OK_FIXTURE, storage, now: () => NOW });
+    try {
+      await first.start();
+      // precondition: the file seeds ['node'], so the edit below really diverges
+      expect((await storage.getPolicy('global'))?.data).toEqual({ runners: { process: ['node'] } });
+      // operator edits the stored ceiling so it differs from the file's runners block
+      await storage.putPolicy({ id: 'global', data: { runners: { process: ['node', 'npm'] } } });
+    } finally {
+      await first.stop();
+    }
+
+    const daemon = createDaemon({
+      tasksPath: SANDBOX_OK_FIXTURE,
+      storage,
+      runners: { process: { async run() { return { status: 'succeeded' as const }; } } },
+      now: () => NOW,
+      admin: { port: 0, apiKey: 'k1' },
+    });
+    await daemon.start();
+    daemons.push(daemon);
+    const port = (daemon.getAdminServer()!.address() as AddressInfo).port;
+    const base = `http://127.0.0.1:${port}`;
+    const auth = { Authorization: 'Bearer k1' };
+    const policy = (await (await fetch(`${base}/api/policy`, { headers: auth })).json()) as { drift: boolean };
+    expect(policy.drift).toBe(true);
+    // policyDrift is the global tasks.json-vs-storage flag mirrored on every source view
+    const created = await fetch(`${base}/api/sources`, {
+      method: 'POST',
+      headers: { ...auth, 'content-type': 'application/json' },
+      body: JSON.stringify({ id: 'drift-src', type: 'http', data: { url: 'https://example.invalid/m.json' } }),
+    });
+    expect(created.status).toBe(201);
+    expect(((await created.json()) as { source: { policyDrift: boolean } }).source.policyDrift).toBe(true);
   });
 
   it('wires /api/queue to the engine pause state (R2 — the daemon owns the accessor)', async () => {

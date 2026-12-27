@@ -1,0 +1,25 @@
+{
+  "name": "@schedjs/admin-ui",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Standalone sched admin UI — React app composed from @schedjs/ui-registry items",
+  "type": "module",
+  "exports": {
+    "./package.json": "./package.json",
+    "./dist/*": "./dist/*"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "node ../../node_modules/vite/bin/vite.js build",
+    "test": "yarn run -T vitest run --root ../.. apps/admin/test"
+  },
+  "dependencies": {
+    "@schedjs/ui-headless": "workspace:*"
+  },
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.5.0"
+  }
+}

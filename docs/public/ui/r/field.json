@@ -1,0 +1,26 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "field",
+  "type": "registry:component",
+  "title": "Field",
+  "description": "Form field parts: label, control, description, error and field set/group.",
+  "dependencies": [
+    "lucide-react@1.94.0",
+    "@schedjs/ui-headless@1.0.0"
+  ],
+  "peerDependencies": [
+    "@ui-sdk/core@0.1.0-beta.25",
+    "@ui-sdk/react@0.1.0-beta.25"
+  ],
+  "registryDependencies": [],
+  "files": [
+    {
+      "path": "react/field.tsx",
+      "target": "components/ui/field.tsx",
+      "type": "registry:component",
+      "content": "/**\n * Provenance: origin=own-work, license=MIT\n * Adapted from keyframery.com (MIT): registry/components/keyframery/field.tsx\n */\n\"use client\";\nimport type { ComponentProps, ReactNode } from \"react\";\nimport {\n  Field as FieldPart,\n  FieldControl as FieldControlPart,\n  FieldDescription as FieldDescriptionPart,\n  FieldError as FieldErrorPart,\n  FieldGroup as FieldGroupPart,\n  FieldLabel as FieldLabelPart,\n  FieldLegend as FieldLegendPart,\n  FieldSet as FieldSetPart,\n} from \"@ui-sdk/react/field\";\n\nexport { useFieldControl } from \"@ui-sdk/react/field\";\n\nfunction cx(...parts: Array<string | false | null | undefined>): string {\n  return parts.filter(Boolean).join(\" \");\n}\n\nconst FIELD_BOX =\n  \"h-9 w-full min-w-0 rounded-[10px] bg-background px-3 text-[13px] text-foreground \" +\n  \"outline-0 outline-ring aria-invalid:outline-destructive \" +\n  \"shadow-[0_0_0_1px_var(--input-line,var(--input)),0_1px_2px_rgb(0_0_0/0.05)] \" +\n  \"hover:[--input-line:var(--muted-foreground)] placeholder:text-muted-foreground \" +\n  \"focus-visible:outline-[3px] focus-visible:outline-ring/30 focus-visible:[--input-line:var(--ring)] \" +\n  \"aria-invalid:[--input-line:var(--destructive)] aria-invalid:focus-visible:outline-destructive/30 \" +\n  \"disabled:cursor-not-allowed disabled:bg-muted disabled:text-muted-foreground\";\n\nexport interface FieldProps {\n  name?: string;\n  disabled?: boolean;\n  invalid?: boolean;\n  className?: string;\n  children?: ReactNode;\n  [key: string]: unknown;\n}\n\nexport function Field({ className, ...props }: FieldProps) {\n  return (\n    <FieldPart\n      {...(props as any)}\n      className={cx(\"sched-field flex min-w-0 flex-col gap-1.5\", className)}\n    />\n  );\n}\n\nexport function FieldLabel({ className, ...props }: ComponentProps<typeof FieldLabelPart>) {\n  return (\n    <FieldLabelPart\n      {...props}\n      className={cx(\"w-fit text-[13px] leading-4 font-medium text-foreground data-disabled:opacity-50\", className as string)}\n    />\n  );\n}\n\nexport function FieldControl({ className, ...props }: ComponentProps<typeof FieldControlPart>) {\n  return <FieldControlPart {...props} className={cx(\"sched-field-control\", FIELD_BOX, className as string)} />;\n}\n\nexport function FieldDescription({ className, ...props }: ComponentProps<typeof FieldDescriptionPart>) {\n  return (\n    <FieldDescriptionPart\n      {...props}\n      className={cx(\"text-xs leading-4 text-muted-foreground data-disabled:opacity-50\", className as string)}\n    />\n  );\n}\n\nexport function FieldError({ className, ...props }: ComponentProps<typeof FieldErrorPart>) {\n  return <FieldErrorPart {...props} className={cx(\"text-xs leading-4 font-medium text-destructive\", className as string)} />;\n}\n\nexport function FieldSet({ className, ...props }: ComponentProps<typeof FieldSetPart>) {\n  return <FieldSetPart {...props} className={cx(\"m-0 flex min-w-0 flex-col gap-4 border-0 p-0\", className as string)} />;\n}\n\nexport function FieldLegend({ className, ...props }: ComponentProps<typeof FieldLegendPart>) {\n  return (\n    <FieldLegendPart\n      {...props}\n      className={cx(\"float-left w-full p-0 text-[15px] leading-5 font-semibold tracking-tight text-foreground\", className as string)}\n    />\n  );\n}\n\nexport function FieldGroup({ className, ...props }: ComponentProps<typeof FieldGroupPart>) {\n  return <FieldGroupPart {...props} className={cx(\"flex min-w-0 flex-col gap-4\", className as string)} />;\n}\n\nexport default Field;\n"
+    }
+  ],
+  "docs": "https://schedjs.github.io/schedjs/docs/ui/field",
+  "version": "1.0.0"
+}

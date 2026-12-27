@@ -579,7 +579,7 @@ describe('@schedjs/cli contract (spawn bin → fixture admin api)', () => {
       expect((await storage.getTask('cron-task'))!.failCount).toBe(0);
       expect((await storage.getSchedule('cron-task'))!.failCount).toBe(4);
 
-      const api = createAdminApi({ storage, engine: engine as never });
+      const api = createAdminApi({ storage, engine: engine as never, auth: { mode: 'none' } });
       try {
         const port = await api.listen(0);
         const res = await runCli(['tasks', '--admin-url', `http://127.0.0.1:${port}`]);

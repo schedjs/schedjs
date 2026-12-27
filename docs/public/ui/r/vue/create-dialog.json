@@ -1,0 +1,26 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "create-dialog",
+  "type": "registry:component",
+  "title": "Create dialog",
+  "description": "Modal create dialog over the list: title and description top-left, corner close button, one column of fields and right-aligned dialog actions.",
+  "dependencies": [
+    "@lucide/vue@1.94.0",
+    "@schedjs/ui-headless@1.0.0"
+  ],
+  "peerDependencies": [
+    "@ui-sdk/core@0.1.0-beta.25",
+    "@ui-sdk/vue@0.1.0-beta.25"
+  ],
+  "registryDependencies": [],
+  "files": [
+    {
+      "path": "vue/create-dialog.vue",
+      "target": "components/ui/create-dialog.vue",
+      "type": "registry:component",
+      "content": "<!--\n  Provenance: origin=own-work, license=MIT\n  Adapted from keyframery.com (MIT): dialog anatomy (title top-left, corner X, right-aligned answers).\n-->\n<script lang=\"ts\">\nimport { defineComponent, h } from \"vue\";\n\nconst ALERT_SURFACE =\n  \"flex w-full items-start gap-2 rounded-[10px] border border-border bg-muted px-3 py-2 text-left text-[14px] leading-[22px] font-medium text-destructive \" +\n  \"[border-color:color-mix(in_srgb,var(--destructive)_28%,transparent)] [background-color:color-mix(in_srgb,var(--destructive)_6%,transparent)]\";\n\nconst DIALOG =\n  \"sched-create-dialog fixed inset-0 m-auto h-fit max-h-[calc(100dvh-32px)] w-[min(520px,calc(100vw-32px))] max-w-none overflow-y-auto overscroll-contain rounded-[18px] border-0 bg-card p-5 text-card-foreground outline-none \" +\n  \"shadow-[0_0_0_1px_rgb(0_0_0/0.06),0_2px_6px_-2px_rgb(0_0_0/0.08),0_24px_56px_-12px_rgb(0_0_0/0.28)] backdrop:bg-black/25 \" +\n  \"dark:shadow-[0_0_0_1px_rgb(255_255_255/0.08),0_24px_56px_-12px_rgb(0_0_0/0.8)] dark:backdrop:bg-black/55\";\n\nexport const DialogActions = defineComponent({\n  name: \"DialogActions\",\n  setup(_, { slots }) {\n    return () => h(\"div\", { class: \"mt-1 flex items-center justify-end gap-2\" }, slots.default?.());\n  },\n});\n\nexport default defineComponent({\n  name: \"CreateDialog\",\n  props: {\n    id: { type: String, default: \"dialog\" },\n    title: { type: String, default: \"\" },\n    description: { type: String, default: \"\" },\n    note: { type: [String, Object, Function], default: null },\n  },\n  emits: [\"close\"],\n  setup(props, { emit, slots }) {\n    return () => {\n      const noteNode =\n        typeof props.note === \"string\"\n          ? props.note\n            ? h(\"div\", { role: \"alert\", class: ALERT_SURFACE }, props.note)\n            : null\n          : props.note;\n      return h(\n        \"dialog\",\n        {\n          id: props.id,\n          \"data-testid\": `${props.id}-dialog`,\n          \"aria-labelledby\": `${props.id}-heading`,\n          class: DIALOG,\n          onCancel: (e: Event) => {\n            e.preventDefault();\n            emit(\"close\");\n          },\n          onClick: (e: MouseEvent) => {\n            if (e.target === e.currentTarget) emit(\"close\");\n          },\n        },\n        [\n          h(\"div\", { class: \"flex flex-col gap-4\" }, [\n            h(\"div\", { class: \"flex flex-col gap-1 pr-10\" }, [\n              h(\"h2\", { id: `${props.id}-heading`, class: \"text-[17px] leading-6 font-semibold tracking-tight text-foreground\" }, props.title),\n              props.description ? h(\"p\", { class: \"text-[13px] leading-5 text-muted-foreground\" }, props.description) : null,\n            ] as never),\n            noteNode,\n            slots.default?.(),\n          ] as never),\n          h(\n            \"button\",\n            {\n              type: \"button\",\n              \"aria-label\": \"Close\",\n              class:\n                \"absolute top-3 right-3 grid size-8 cursor-pointer place-items-center rounded-[9px] text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring [&_svg]:size-5\",\n              onClick: () => emit(\"close\"),\n            },\n            [\n              h(\n                \"svg\",\n                { viewBox: \"0 0 20 20\", fill: \"none\", stroke: \"currentColor\", \"stroke-width\": \"1.5\", \"stroke-linecap\": \"round\", \"aria-hidden\": \"true\" },\n                [h(\"path\", { d: \"M5 5l10 10M15 5L5 15\" })],\n              ),\n            ],\n          ),\n        ],\n      );\n    };\n  },\n});\n</script>\n"
+    }
+  ],
+  "docs": "https://schedjs.github.io/schedjs/docs/ui/create-dialog",
+  "version": "1.0.0"
+}

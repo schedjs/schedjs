@@ -1,6 +1,6 @@
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -436,14 +436,31 @@ describe('createDaemon', () => {
     daemon.stop();
   });
 
-  it('builds default runners with the tasks.json runners block (sandbox ceiling), failing fast at start', async () => {
-    // a process task whose command is outside the ceiling → start rejects (policy before mechanics)
+  it('seeds runtime policy from the tasks.json runners block; an out-of-ceiling run fails with reason=ceiling', async () => {
+    // task:5785 — ceilings are runtime policy in storage (task @ run start), not
+    // a load-time runner snapshot: start succeeds, the run fails explicitly.
     const evil = createDaemon({ tasksPath: SANDBOX_EVIL_FIXTURE, dbPath: ':memory:', now: () => NOW });
-    await expect(evil.start()).rejects.toThrow(/allowedTools/);
+    await expect(evil.start()).resolves.toBeUndefined();
+    expect((await evil.storage.getPolicy('global'))?.data).toEqual({ runners: { process: ['node'] } });
+    const run = await evil.engine.triggerTask('evil', {}, NOW);
+    expect(run!.status).toBe('failed');
+    expect(run!.error).toMatch(/^ceiling:/);
+    evil.stop();
 
-    // a process task inside the ceiling → starts fine
+    // a process task inside the ceiling starts fine
     const ok = createDaemon({ tasksPath: SANDBOX_OK_FIXTURE, dbPath: ':memory:', now: () => NOW });
     await expect(ok.start()).resolves.toBeUndefined();
+    ok.stop();
+  });
+
+  it('applies a runtime policy edit from storage to the next run without a restart', async () => {
+    const ok = createDaemon({ tasksPath: SANDBOX_OK_FIXTURE, dbPath: ':memory:', now: () => NOW });
+    await ok.start();
+    // operator narrows the ceiling in storage — same process, no restart
+    await ok.storage.putPolicy({ id: 'global', data: { runners: { process: ['deno'] } } });
+    const run = await ok.engine.triggerTask('ok', {}, NOW);
+    expect(run!.status).toBe('failed');
+    expect(run!.error).toMatch(/^ceiling:/);
     ok.stop();
   });
 
@@ -458,7 +475,49 @@ describe('createDaemon', () => {
       now: () => NOW,
     });
     await expect(daemon.start()).resolves.toBeUndefined();
+    // embedded host does not seed a policy row from the file
+    expect(await daemon.storage.getPolicy('global')).toBeNull();
     daemon.stop();
+  });
+
+  it('stored policy wins over a differing tasks.json runners block: file not applied, WARN policy-drift', async () => {
+    const storage = createSqliteStorage(new DatabaseSync(':memory:'));
+    const first = createDaemon({ tasksPath: SANDBOX_OK_FIXTURE, storage, now: () => NOW });
+    await first.start();
+    await first.storage.putPolicy({ id: 'global', data: { runners: { process: ['node'] } } });
+    first.stop();
+
+    // second process reads the same DB, but the file now differs (evil fixture has
+    // the same runners block shape; use ok fixture + edit the stored policy first)
+    await storage.putPolicy({ id: 'global', data: { runners: { process: ['node', 'npm'] } } });
+    const warned: string[] = [];
+    const origWarn = console.warn;
+    console.warn = (...args: unknown[]) => warned.push(args.map(String).join(' '));
+    try {
+      const second = createDaemon({ tasksPath: SANDBOX_OK_FIXTURE, storage, now: () => NOW });
+      await second.start();
+      // file says ['node'] but storage keeps ['node','npm'] — first-run-wins, file ignored
+      expect((await second.storage.getPolicy('global'))?.data).toEqual({ runners: { process: ['node', 'npm'] } });
+      expect(warned.join('\n')).toMatch(/policy-drift/);
+      second.stop();
+    } finally {
+      console.warn = origWarn;
+    }
+  });
+
+  it('a tasks.json with ":" in a task name fails start with the migration hint (task:5795)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sched-colon-'));
+    const file = join(dir, 'tasks.json');
+    try {
+      writeFileSync(file, JSON.stringify({ tasks: [{ name: 'bad:name', runner: 'test', config: {} }] }));
+      const daemon = createDaemon({ tasksPath: file, dbPath: ':memory:', runners: { test: makeRunner().runner }, now: () => NOW });
+      const err = await daemon.start().catch((e: unknown) => e);
+      expect(String(err)).toMatch(/colon is reserved for source tasks/);
+      expect(String(err)).toMatch(/rename the task/);
+      expect(daemon.getAdminServer()).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('delegates poll() to the runner impl (v2 async envelope through the daemon)', async () => {

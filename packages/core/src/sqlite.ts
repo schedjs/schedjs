@@ -1,5 +1,9 @@
 import { DatabaseSync } from 'node:sqlite';
+import { randomUUID } from 'node:crypto';
 import type { Schedule } from './human.js';
+import { defaultScopeResolver, resolveScope } from './scope.js';
+import type { ScopeResolver } from './scope.js';
+import { assertApiKeyInvariant } from './storage.js';
 import type {
   CompleteResult,
   RunFilter,
@@ -10,7 +14,13 @@ import type {
   TaskListFilter,
 } from './storage.js';
 import type {
+  ApiKeyLookup,
+  ApiKeyRecord,
+  ApiKeyScope,
   ArtifactRef,
+  AuditEntry,
+  AuditFilter,
+  AuditRecord,
   DeliveryRecord,
   DisabledBy,
   OverlapPolicy,
@@ -18,8 +28,15 @@ import type {
   RunRecord,
   RunStatus,
   ScheduleRecord,
+  SecretRecord,
+  SessionLookup,
+  SessionRecord,
+  SourceRecord,
+  SourceTokenRecord,
   TaskRecord,
   TriggerToken,
+  UserRecord,
+  UserRole,
   WebhookRecord,
 } from './types.js';
 
@@ -46,6 +63,8 @@ interface TaskRow {
   disabled: number;
   disabled_by: string | null;
   file_managed: number;
+  origin: string | null;
+  meta_json?: string | null;
   created_at: number;
   updated_at: number;
 }
@@ -71,6 +90,7 @@ interface ScheduleRow {
   disabled: number;
   disabled_by: string | null;
   file_managed: number;
+  owner?: string | null;
   created_at: number;
   updated_at: number;
 }
@@ -144,6 +164,104 @@ interface TriggerTokenRow {
   last_used_at: number | null;
 }
 
+interface UserRow {
+  id: string;
+  login: string;
+  password_hash: string;
+  role: string;
+  created_at: number;
+  disabled_at: number | null;
+  last_login_at: number | null;
+}
+
+interface ApiKeyRow {
+  id: string;
+  label: string;
+  key_hash: string;
+  prefix: string | null;
+  key_scope: string;
+  task_name: string | null;
+  subject_user_id: string | null;
+  created_by: string | null;
+  created_at: number;
+  expires_at: number | null;
+  revoked_at: number | null;
+  last_used_at: number | null;
+  subject_disabled?: number | null;
+}
+
+interface SessionRow {
+  id: string;
+  user_id: string;
+  token_hash: string;
+  created_at: number;
+  last_seen_at: number;
+  expires_at: number;
+  revoked_at: number | null;
+  ip: string | null;
+  user_agent: string | null;
+  u_login?: string | null;
+  u_role?: string | null;
+  u_disabled_at?: number | null;
+}
+
+/** Access mapper helpers (requirements:210/211). */
+function rowToUser(row: UserRow): UserRecord {
+  return {
+    id: row.id,
+    login: row.login,
+    passwordHash: row.password_hash,
+    role: row.role as UserRole,
+    createdAt: new Date(Number(row.created_at)),
+    disabledAt: date(row.disabled_at === null || row.disabled_at === undefined ? null : Number(row.disabled_at)),
+    lastLoginAt: date(row.last_login_at === null || row.last_login_at === undefined ? null : Number(row.last_login_at)),
+  };
+}
+
+function rowToApiKey(row: ApiKeyRow): ApiKeyRecord {
+  return {
+    id: row.id,
+    label: row.label,
+    keyHash: row.key_hash,
+    prefix: row.prefix,
+    scope: row.key_scope as ApiKeyScope,
+    taskName: row.task_name,
+    subjectUserId: row.subject_user_id,
+    createdBy: row.created_by,
+    createdAt: new Date(Number(row.created_at)),
+    expiresAt: date(row.expires_at === null || row.expires_at === undefined ? null : Number(row.expires_at)),
+    revokedAt: date(row.revoked_at === null || row.revoked_at === undefined ? null : Number(row.revoked_at)),
+    lastUsedAt: date(row.last_used_at === null || row.last_used_at === undefined ? null : Number(row.last_used_at)),
+  };
+}
+
+function apiKeyToTriggerToken(key: ApiKeyRecord): TriggerToken {
+  return {
+    id: key.id,
+    taskName: key.taskName ?? '',
+    label: key.label,
+    tokenHash: key.keyHash,
+    createdAt: key.createdAt,
+    expiresAt: key.expiresAt,
+    revokedAt: key.revokedAt,
+    lastUsedAt: key.lastUsedAt,
+  };
+}
+
+function rowToSession(row: SessionRow): SessionRecord {
+  return {
+    id: row.id,
+    userId: row.user_id,
+    tokenHash: row.token_hash,
+    createdAt: new Date(Number(row.created_at)),
+    lastSeenAt: new Date(Number(row.last_seen_at)),
+    expiresAt: new Date(Number(row.expires_at)),
+    revokedAt: date(row.revoked_at === null || row.revoked_at === undefined ? null : Number(row.revoked_at)),
+    ip: row.ip,
+    userAgent: row.user_agent,
+  };
+}
+
 const epoch = (d: Date | null): number | null => (d ? d.getTime() : null);
 const date = (n: number | null): Date | null => (n === null ? null : new Date(n));
 /** Safe JSON read: a corrupt row (foreign writer, manual edit) must never crash the tick. */
@@ -181,6 +299,8 @@ function rowToTask(row: TaskRow): TaskRecord {
     disabled: row.disabled === 1,
     disabledBy: (row.disabled_by as DisabledBy | null) ?? null,
     fileManaged: row.file_managed === 1,
+    origin: row.origin ?? null,
+    ...(row.meta_json ? { meta: (json(row.meta_json) as TaskRecord['meta']) ?? null } : {}),
   };
 }
 
@@ -239,6 +359,7 @@ function rowToSchedule(row: ScheduleRow): ScheduleRecord {
     disabled: row.disabled === 1,
     disabledBy: (row.disabled_by as DisabledBy | null) ?? null,
     fileManaged: row.file_managed === 1,
+    ...(row.owner ? { owner: row.owner as NonNullable<ScheduleRecord['owner']> } : {}),
   };
 }
 
@@ -319,8 +440,67 @@ function rowToTriggerToken(row: TriggerTokenRow): TriggerToken {
   };
 }
 
+/** sources row shape. */
+interface SourceRow {
+  id: string;
+  type: string;
+  state: string;
+  last_error: string | null;
+  data: string;
+  created_at: number;
+  updated_at: number;
+}
+
+function rowToSource(row: SourceRow): SourceRecord {
+  return {
+    id: row.id,
+    type: row.type as SourceRecord['type'],
+    state: row.state as SourceRecord['state'],
+    lastError: row.last_error,
+    data: json(row.data) as Record<string, unknown>,
+    createdAt: new Date(Number(row.created_at)),
+    updatedAt: new Date(Number(row.updated_at)),
+  };
+}
+
+/** source_audit row → AuditRecord. */
+function rowToAudit(row: {
+  id: string;
+  at: number;
+  actor: string | null;
+  action: string;
+  source_id: string | null;
+  task_name: string | null;
+  digest_from: string | null;
+  digest_to: string | null;
+  detail: string | null;
+}): AuditRecord {
+  return {
+    id: row.id,
+    at: new Date(Number(row.at)),
+    actor: row.actor,
+    action: row.action,
+    sourceId: row.source_id,
+    taskName: row.task_name,
+    digestFrom: row.digest_from,
+    digestTo: row.digest_to,
+    detail: row.detail,
+  };
+}
+
+function rowToSourceToken(row: Record<string, unknown>): SourceTokenRecord {
+  return {
+    id: String(row.id),
+    sourceId: String(row.source_id),
+    label: String(row.label),
+    tokenHash: String(row.token_hash),
+    createdAt: new Date(Number(row.created_at)),
+    revokedAt: row.revoked_at === null || row.revoked_at === undefined ? null : new Date(Number(row.revoked_at)),
+  };
+}
+
 /** Non-id schedule column values in upsert binding order (20 — id included first). */
-function scheduleValues(s: ScheduleRecord): Array<string | number | null> {
+function scheduleValues(s: ScheduleRecord, scope: string): Array<string | number | null> {
   return [
     s.id,
     s.taskName,
@@ -342,8 +522,10 @@ function scheduleValues(s: ScheduleRecord): Array<string | number | null> {
     s.disabled ? 1 : 0,
     s.disabledBy ?? null,
     s.fileManaged === false ? 0 : 1,
+    s.owner ?? null,
     Date.now(),
     Date.now(),
+    scope,
   ];
 }
 
@@ -355,15 +537,62 @@ function scheduleValues(s: ScheduleRecord): Array<string | number | null> {
  * conditional UPDATE whose `changes` count must be exactly 1 — safe on
  * single-replica, and the same shape scales to `SKIP LOCKED` when HA lands.
  */
-export function createSqliteStorage(db: DatabaseSync): Storage {
-  // v0.6 → v0.7 (schedule-as-entity, slice 1): schedules become first-class
-  // rows. Detect whether the table exists BEFORE the CREATE below — the
-  // synthesis of legacy task schedules must run exactly once (only when the
-  // table is brand new), never on re-open of a v0.7 database.
-  const hadSchedules =
-    db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schedules'`).get() !== undefined;
+export interface SqliteStorageOptions {
+  /** Scope resolver for the scope seam; OSS default resolves the constant 'default'. */
+  scopeResolver?: ScopeResolver;
+}
 
-  db.exec(`
+/** Latest SQLite schema version (task:5827). */
+const SQLITE_SCHEMA_VERSION = 16;
+
+/**
+ * Schema step (task:5827, requirements:211 AC7): record schema_version and move
+ * legacy trigger_tokens rows into api_keys (scope=trigger, keyHash=token_hash,
+ * prefix=NULL, subjectUserId=NULL, createdBy=NULL, every other field as-is).
+ * Runs inside the caller's BEGIN IMMEDIATE transaction, so schema_version and
+ * the data move commit together. Idempotent: rows whose keyHash/id already
+ * exist in api_keys are left untouched, a re-run makes 0 changes. The legacy
+ * trigger_tokens table is NOT dropped (next-major decision).
+ */
+function migrateAccessSchema(db: DatabaseSync): void {
+  db.exec(`CREATE TABLE IF NOT EXISTS sched_schema_version (version INTEGER NOT NULL PRIMARY KEY)`);
+  db.exec(
+    `INSERT INTO sched_schema_version (version) SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM sched_schema_version)`,
+  );
+  const row = db.prepare(`SELECT version FROM sched_schema_version LIMIT 1`).get() as { version: number } | undefined;
+  const parsed = Number(row?.version ?? 0);
+  const current = Number.isFinite(parsed) ? parsed : 0;
+  if (current >= SQLITE_SCHEMA_VERSION) return;
+  if (current < 16) {
+    db.exec(`
+      INSERT INTO api_keys (id, scope, label, key_hash, prefix, key_scope, task_name, subject_user_id, created_by, created_at, expires_at, revoked_at, last_used_at)
+      SELECT t.id, t.scope, t.label, t.token_hash, NULL, 'trigger', t.task_name, NULL, NULL, t.created_at, t.expires_at, t.revoked_at, t.last_used_at
+      FROM trigger_tokens t
+      WHERE NOT EXISTS (SELECT 1 FROM api_keys k WHERE k.key_hash = t.token_hash)
+        AND NOT EXISTS (SELECT 1 FROM api_keys k WHERE k.id = t.id)
+    `);
+  }
+  db.prepare(`UPDATE sched_schema_version SET version = ?`).run(SQLITE_SCHEMA_VERSION);
+}
+
+export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOptions = {}): Storage {
+  const scopeResolver = options.scopeResolver ?? defaultScopeResolver;
+  /** Resolved per write (a commercial resolver may vary per call). */
+  const currentScope = (): string => resolveScope(scopeResolver);
+  // One BEGIN IMMEDIATE transaction for the whole schema step (task:5827):
+  // concurrent opens of the same database file serialize on SQLite's write
+  // lock, and the recorded schema_version makes the loser skip the migration.
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    // v0.6 → v0.7 (schedule-as-entity, slice 1): schedules become first-class
+    // rows. Detect whether the table exists BEFORE the CREATE below — the
+    // synthesis of legacy task schedules must run exactly once (only when the
+    // table is brand new), never on re-open of a v0.7 database. Detected inside
+    // the lock so a concurrent first open cannot synthesize twice.
+    const hadSchedules =
+      db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schedules'`).get() !== undefined;
+
+    db.exec(`
     CREATE TABLE IF NOT EXISTS scheduled_tasks (
       name          TEXT PRIMARY KEY,
       runner        TEXT NOT NULL DEFAULT 'http',
@@ -386,6 +615,7 @@ export function createSqliteStorage(db: DatabaseSync): Storage {
       paused        INTEGER NOT NULL DEFAULT 0,
       disabled      INTEGER NOT NULL DEFAULT 0,
       disabled_by   TEXT,
+      meta_json     TEXT,
       created_at    INTEGER NOT NULL,
       updated_at    INTEGER NOT NULL
     );
@@ -410,6 +640,7 @@ export function createSqliteStorage(db: DatabaseSync): Storage {
       disabled      INTEGER NOT NULL DEFAULT 0,
       disabled_by   TEXT,
       file_managed  INTEGER NOT NULL DEFAULT 1,
+      owner         TEXT,
       created_at    INTEGER NOT NULL,
       updated_at    INTEGER NOT NULL
     );
@@ -526,6 +757,15 @@ export function createSqliteStorage(db: DatabaseSync): Storage {
   // v0.5 → v0.6 (runtime registration, r7 F1): fileManaged flag — default 1
   // (file-managed; backfill = historical behavior), runtime POST /tasks writes 0.
   if (!have.has('file_managed')) db.exec(`ALTER TABLE scheduled_tasks ADD COLUMN file_managed INTEGER NOT NULL DEFAULT 1`);
+  // v0.11 → v0.12 (task:5788): task origin ('tasks.json' | 'api' | 'source:<id>'), NULL = legacy/manual.
+  if (!have.has('origin')) db.exec(`ALTER TABLE scheduled_tasks ADD COLUMN origin TEXT`);
+  // v0.12 → v0.13 (task:5789): source-ownership meta on tasks (orphaned/pinned/
+  // lastAccepted JSON) and schedule owner (manifest | operator).
+  if (!have.has('meta_json')) db.exec(`ALTER TABLE scheduled_tasks ADD COLUMN meta_json TEXT`);
+  {
+    const sc = db.prepare(`PRAGMA table_info(schedules)`).all() as Array<{ name: string }>;
+    if (!sc.some((c) => c.name === 'owner')) db.exec(`ALTER TABLE schedules ADD COLUMN owner TEXT`);
+  }
 
   // v0.6 → v0.7 (schedule-as-entity, slice 1): schedule_id on runs.
   if (!haveRun.has('schedule_id')) db.exec(`ALTER TABLE task_runs ADD COLUMN schedule_id TEXT`);
@@ -553,6 +793,136 @@ export function createSqliteStorage(db: DatabaseSync): Storage {
   if (!have.has('on_overlap')) db.exec(`ALTER TABLE scheduled_tasks ADD COLUMN on_overlap TEXT`);
   if (!schedCols.some((c) => c.name === 'on_overlap')) db.exec(`ALTER TABLE schedules ADD COLUMN on_overlap TEXT`);
 
+  // v0.10 → v0.11 (requirements:197 §16.3, task:5784): scope seam — every
+  // scoped table gains `scope` (DEFAULT 'default', never in a PK/unique key);
+  // the source/secret/policy/audit tables are created already carrying it.
+  // Additive ADD COLUMN on existing DBs keeps every row (backfill = default).
+  for (const table of [
+    'scheduled_tasks',
+    'schedules',
+    'task_runs',
+    'webhooks',
+    'deliveries',
+    'trigger_tokens',
+  ]) {
+    const tableCols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    if (!tableCols.some((c) => c.name === 'scope')) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN scope TEXT NOT NULL DEFAULT 'default'`);
+    }
+  }
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS sources (
+      id          TEXT PRIMARY KEY,
+      scope       TEXT NOT NULL DEFAULT 'default',
+      type        TEXT NOT NULL,
+      state       TEXT NOT NULL DEFAULT 'ok',
+      last_error  TEXT,
+      data        TEXT NOT NULL DEFAULT '{}',
+      created_at  INTEGER NOT NULL,
+      updated_at  INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_sources_scope ON sources (scope);
+    CREATE TABLE IF NOT EXISTS source_tokens (
+      id          TEXT PRIMARY KEY,
+      scope       TEXT NOT NULL DEFAULT 'default',
+      source_id   TEXT NOT NULL,
+      label       TEXT NOT NULL,
+      token_hash  TEXT NOT NULL UNIQUE,
+      created_at  INTEGER NOT NULL,
+      revoked_at  INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_source_tokens_source ON source_tokens (source_id);
+    CREATE INDEX IF NOT EXISTS idx_source_tokens_scope ON source_tokens (scope);
+    CREATE TABLE IF NOT EXISTS secrets (
+      name         TEXT PRIMARY KEY,
+      scope        TEXT NOT NULL DEFAULT 'default',
+      ciphertext   TEXT NOT NULL,
+      key_version  INTEGER NOT NULL DEFAULT 1,
+      updated_by   TEXT,
+      created_at   INTEGER NOT NULL,
+      updated_at   INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_secrets_scope ON secrets (scope);
+    CREATE TABLE IF NOT EXISTS policy (
+      id          TEXT PRIMARY KEY,
+      scope       TEXT NOT NULL DEFAULT 'default',
+      data        TEXT NOT NULL DEFAULT '{}',
+      updated_at  INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_policy_scope ON policy (scope);
+    CREATE TABLE IF NOT EXISTS source_audit (
+      id           TEXT PRIMARY KEY,
+      scope        TEXT NOT NULL DEFAULT 'default',
+      at           INTEGER NOT NULL,
+      actor        TEXT,
+      action       TEXT NOT NULL,
+      source_id    TEXT,
+      task_name    TEXT,
+      digest_from  TEXT,
+      digest_to    TEXT,
+      detail       TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_source_audit_source_at ON source_audit (source_id, at);
+    CREATE INDEX IF NOT EXISTS idx_source_audit_at ON source_audit (at);
+    CREATE INDEX IF NOT EXISTS idx_source_audit_scope ON source_audit (scope);
+    CREATE TABLE IF NOT EXISTS source_task_drift (
+      source_id    TEXT NOT NULL,
+      task_name    TEXT NOT NULL,
+      digest       TEXT NOT NULL,
+      scope        TEXT NOT NULL DEFAULT 'default',
+      rejected_at  INTEGER NOT NULL,
+      rejected_by  TEXT,
+      PRIMARY KEY (source_id, task_name, digest)
+    );
+    CREATE INDEX IF NOT EXISTS idx_source_task_drift_scope ON source_task_drift (scope);
+    CREATE TABLE IF NOT EXISTS users (
+      id            TEXT PRIMARY KEY,
+      scope         TEXT NOT NULL DEFAULT 'default',
+      login         TEXT NOT NULL UNIQUE,
+      password_hash TEXT NOT NULL,
+      role          TEXT NOT NULL,
+      created_at    INTEGER NOT NULL,
+      disabled_at   INTEGER,
+      last_login_at INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_users_scope ON users (scope);
+    CREATE TABLE IF NOT EXISTS api_keys (
+      id              TEXT PRIMARY KEY,
+      scope           TEXT NOT NULL DEFAULT 'default',
+      label           TEXT NOT NULL,
+      key_hash        TEXT NOT NULL UNIQUE,
+      prefix          TEXT,
+      key_scope       TEXT NOT NULL,
+      task_name       TEXT,
+      subject_user_id TEXT,
+      created_by      TEXT,
+      created_at      INTEGER NOT NULL,
+      expires_at      INTEGER,
+      revoked_at      INTEGER,
+      last_used_at    INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_api_keys_scope ON api_keys (scope);
+    CREATE INDEX IF NOT EXISTS idx_api_keys_task_name ON api_keys (task_name);
+    CREATE INDEX IF NOT EXISTS idx_api_keys_subject ON api_keys (subject_user_id);
+    CREATE TABLE IF NOT EXISTS sessions (
+      id           TEXT PRIMARY KEY,
+      scope        TEXT NOT NULL DEFAULT 'default',
+      user_id      TEXT NOT NULL,
+      token_hash   TEXT NOT NULL UNIQUE,
+      created_at   INTEGER NOT NULL,
+      last_seen_at INTEGER NOT NULL,
+      expires_at   INTEGER NOT NULL,
+      revoked_at   INTEGER,
+      ip           TEXT,
+      user_agent   TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_sessions_scope ON sessions (scope);
+    CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions (user_id);
+  `);
+
+    // Schema step (task:5827): schema_version + legacy trigger_tokens → api_keys.
+    migrateAccessSchema(db);
+
   // v0.6 → v0.7 one-shot synthesis: legacy task rows with a schedule become
   // schedule rows — id = task name, dedupKey = task name (deterministic, so a
   // re-synthesis is an idempotent upsert and runtime state transfers by name).
@@ -564,10 +934,13 @@ export function createSqliteStorage(db: DatabaseSync): Storage {
     const legacy = db
       .prepare(`SELECT * FROM scheduled_tasks WHERE schedule_json IS NOT NULL AND schedule_json != 'null'`)
       .all() as unknown as TaskRow[];
+    // one logical migration event → one resolved scope for the whole batch;
+    // resolved lazily so an empty legacy set never consumes a resolver call
+    let synthScope: string | null = null;
     const synth = db.prepare(`
       INSERT INTO schedules
-        (id, task_name, schedule_json, tz, data, external_id, dedup_key, next_run_at, last_run_at, locked_at, fail_count, priority, retry_json, retry_count, last_run_id, paused, disabled, file_managed, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        (id, task_name, schedule_json, tz, data, external_id, dedup_key, next_run_at, last_run_at, locked_at, fail_count, priority, retry_json, retry_count, last_run_id, paused, disabled, file_managed, created_at, updated_at, scope)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     for (const row of legacy) {
       const config = json(row.config_json) as Record<string, unknown> | null;
@@ -593,14 +966,24 @@ export function createSqliteStorage(db: DatabaseSync): Storage {
         1,
         Date.now(),
         Date.now(),
+        (synthScope ??= currentScope()),
       );
     }
+  }
+    db.exec('COMMIT');
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // BEGIN itself may have failed (nested tx / lock timeout) — keep the original error
+    }
+    throw err;
   }
 
   const upsertTask = db.prepare(`
     INSERT INTO scheduled_tasks
-      (name, runner, schedule_json, tz, config_json, input_schema, label, description, next_run_at, last_run_at, locked_at, fail_count, priority, retry_json, on_overlap, retry_count, last_run_id, timeout_ms, paused, disabled, disabled_by, file_managed, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      (name, runner, schedule_json, tz, config_json, input_schema, label, description, next_run_at, last_run_at, locked_at, fail_count, priority, retry_json, on_overlap, retry_count, last_run_id, timeout_ms, paused, disabled, disabled_by, file_managed, origin, meta_json, created_at, updated_at, scope)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(name) DO UPDATE SET
       runner        = excluded.runner,
       schedule_json = excluded.schedule_json,
@@ -623,13 +1006,15 @@ export function createSqliteStorage(db: DatabaseSync): Storage {
       disabled      = excluded.disabled,
       disabled_by   = excluded.disabled_by,
       file_managed  = excluded.file_managed,
+      origin        = excluded.origin,
+      meta_json     = excluded.meta_json,
       updated_at    = excluded.updated_at
   `);
 
   const upsertSchedule = db.prepare(`
     INSERT INTO schedules
-      (id, task_name, schedule_json, tz, data, external_id, dedup_key, next_run_at, last_run_at, locked_at, fail_count, priority, retry_json, on_overlap, retry_count, last_run_id, paused, disabled, disabled_by, file_managed, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      (id, task_name, schedule_json, tz, data, external_id, dedup_key, next_run_at, last_run_at, locked_at, fail_count, priority, retry_json, on_overlap, retry_count, last_run_id, paused, disabled, disabled_by, file_managed, owner, created_at, updated_at, scope)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       task_name     = excluded.task_name,
       schedule_json = excluded.schedule_json,
@@ -650,6 +1035,7 @@ export function createSqliteStorage(db: DatabaseSync): Storage {
       disabled      = excluded.disabled,
       disabled_by   = excluded.disabled_by,
       file_managed  = excluded.file_managed,
+      owner         = excluded.owner,
       updated_at    = excluded.updated_at
   `);
 
@@ -748,13 +1134,13 @@ export function createSqliteStorage(db: DatabaseSync): Storage {
   `);
   const createRun = db.prepare(`
     INSERT INTO task_runs
-      (id, task_name, runner, started_at, finished_at, status, data, result, error, progress, log, artifacts, worker_ref, attempt, trigger, triggered_by, schedule_id, temporary, retry_of)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      (id, task_name, runner, started_at, finished_at, status, data, result, error, progress, log, artifacts, worker_ref, attempt, trigger, triggered_by, schedule_id, temporary, retry_of, scope)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const getRun = db.prepare('SELECT * FROM task_runs WHERE id = ?');
   const deleteRun = db.prepare('DELETE FROM task_runs WHERE id = ?');
 
-  const listRuns = (filter: RunFilter = {}): RunRow[] => {
+  const runsWhere = (filter: RunFilter): { clause: string; params: Array<string | number> } => {
     const where: string[] = [];
     const params: Array<string | number> = [];
     if (filter.taskName !== undefined) {
@@ -782,11 +1168,18 @@ export function createSqliteStorage(db: DatabaseSync): Storage {
       where.push('started_at <= ?');
       params.push(filter.until.getTime());
     }
-    const sql =
-      `SELECT * FROM task_runs ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ` +
-      `ORDER BY started_at DESC LIMIT ? OFFSET ?`;
+    return { clause: where.length ? 'WHERE ' + where.join(' AND ') : '', params };
+  };
+  const listRuns = (filter: RunFilter = {}): RunRow[] => {
+    const { clause, params } = runsWhere(filter);
+    const sql = `SELECT * FROM task_runs ${clause} ORDER BY started_at DESC LIMIT ? OFFSET ?`;
     params.push(Math.min(filter.limit ?? 100, 1000), filter.offset ?? 0);
     return db.prepare(sql).all(...params) as unknown as RunRow[];
+  };
+  const countRunsRows = (filter: RunFilter = {}): number => {
+    const { clause, params } = runsWhere(filter);
+    const row = db.prepare(`SELECT COUNT(*) AS c FROM task_runs ${clause}`).get(...params) as { c: number } | undefined;
+    return Number(row?.c ?? 0);
   };
   const updateRun = db.prepare(`
     UPDATE task_runs SET
@@ -798,8 +1191,8 @@ export function createSqliteStorage(db: DatabaseSync): Storage {
   // --- incoming webhooks ---
   const upsertWebhook = db.prepare(`
     INSERT INTO webhooks
-      (id, task_name, provider, provider_config, secret, previous_secret, previous_secret_expires_at, filter_json, template_json, priority, retry_json, dedup_key, paused, disabled, disabled_by, file_managed, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      (id, task_name, provider, provider_config, secret, previous_secret, previous_secret_expires_at, filter_json, template_json, priority, retry_json, dedup_key, paused, disabled, disabled_by, file_managed, created_at, updated_at, scope)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       task_name = excluded.task_name,
       provider = excluded.provider,
@@ -820,7 +1213,7 @@ export function createSqliteStorage(db: DatabaseSync): Storage {
   `);
   const getWebhookStmt = db.prepare('SELECT * FROM webhooks WHERE id = ?');
   const deleteWebhookStmt = db.prepare('DELETE FROM webhooks WHERE id = ?');
-  const webhookValues = (w: WebhookRecord): Array<string | number | null> => [
+  const webhookValues = (w: WebhookRecord, scope: string): Array<string | number | null> => [
     w.id,
     w.taskName,
     w.provider,
@@ -839,12 +1232,13 @@ export function createSqliteStorage(db: DatabaseSync): Storage {
     w.fileManaged ? 1 : 0,
     w.createdAt.getTime(),
     w.updatedAt.getTime(),
+    scope,
   ];
 
   const recordDeliveryStmt = db.prepare(`
     INSERT INTO deliveries
-      (id, webhook_id, delivery_id, received_at, status, reason, reason_code, payload_digest, payload_size, payload, schedule_id, data)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      (id, webhook_id, delivery_id, received_at, status, reason, reason_code, payload_digest, payload_size, payload, schedule_id, data, scope)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(webhook_id, delivery_id) DO NOTHING
   `);
   const getDeliveryStmt = db.prepare('SELECT * FROM deliveries WHERE id = ?');
@@ -882,7 +1276,7 @@ export function createSqliteStorage(db: DatabaseSync): Storage {
     fileManaged: { col: 'file_managed', val: (v) => (v ? 1 : 0) },
     updatedAt: { col: 'updated_at', val: (v) => (v as Date).getTime() },
   };
-  const deliveryValues = (d: DeliveryRecord): Array<string | number | null> => [
+  const deliveryValues = (d: DeliveryRecord, scope: string): Array<string | number | null> => [
     d.webhookId,
     d.deliveryId,
     d.receivedAt.getTime(),
@@ -894,6 +1288,7 @@ export function createSqliteStorage(db: DatabaseSync): Storage {
     d.payload,
     d.scheduleId,
     jsonString(d.data),
+    scope,
   ];
   const pruneDeliveriesStmt = db.prepare(`
     DELETE FROM deliveries
@@ -904,8 +1299,8 @@ export function createSqliteStorage(db: DatabaseSync): Storage {
 
   const createDerivedSlotStmt = db.prepare(`
     INSERT INTO schedules
-      (id, task_name, schedule_json, tz, data, external_id, dedup_key, next_run_at, last_run_at, locked_at, fail_count, priority, retry_json, on_overlap, retry_count, last_run_id, paused, disabled, disabled_by, file_managed, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      (id, task_name, schedule_json, tz, data, external_id, dedup_key, next_run_at, last_run_at, locked_at, fail_count, priority, retry_json, on_overlap, retry_count, last_run_id, paused, disabled, disabled_by, file_managed, owner, created_at, updated_at, scope)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO NOTHING
   `);
   const pruneDerivedSlotsStmt = db.prepare(`
@@ -925,12 +1320,16 @@ export function createSqliteStorage(db: DatabaseSync): Storage {
   `);
 
   const createTriggerTokenStmt = db.prepare(`
-    INSERT INTO trigger_tokens (id, task_name, label, token_hash, created_at, expires_at, revoked_at, last_used_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO trigger_tokens (id, task_name, label, token_hash, created_at, expires_at, revoked_at, last_used_at, scope)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      task_name   = excluded.task_name,
+      label       = excluded.label,
+      expires_at  = excluded.expires_at,
+      revoked_at  = excluded.revoked_at,
+      last_used_at = excluded.last_used_at
   `);
   const getTriggerTokenByHashStmt = db.prepare('SELECT * FROM trigger_tokens WHERE token_hash = ?');
-  const revokeTriggerTokenStmt = db.prepare('UPDATE trigger_tokens SET revoked_at = ? WHERE id = ?');
-  const touchTriggerTokenStmt = db.prepare('UPDATE trigger_tokens SET last_used_at = ? WHERE id = ?');
 
   const now = () => Date.now();
 
@@ -959,8 +1358,11 @@ export function createSqliteStorage(db: DatabaseSync): Storage {
         task.disabled ? 1 : 0,
         task.disabledBy ?? null,
         task.fileManaged === false ? 0 : 1,
+        task.origin ?? null,
+        jsonString(task.meta ?? null),
         now(),
         now(),
+        currentScope(),
       );
     },
 
@@ -982,11 +1384,11 @@ export function createSqliteStorage(db: DatabaseSync): Storage {
       if (schedule.dedupKey !== null && schedule.dedupKey !== undefined) {
         const existing = getScheduleByDedup.get(schedule.dedupKey) as ScheduleRow | undefined;
         if (existing && existing.id !== schedule.id) {
-          upsertSchedule.run(...scheduleValues({ ...schedule, id: existing.id }));
+          upsertSchedule.run(...scheduleValues({ ...schedule, id: existing.id }, currentScope()));
           return rowToSchedule(getSchedule.get(existing.id) as unknown as ScheduleRow);
         }
       }
-      upsertSchedule.run(...scheduleValues(schedule));
+      upsertSchedule.run(...scheduleValues(schedule, currentScope()));
       return rowToSchedule(getSchedule.get(schedule.id) as unknown as ScheduleRow);
     },
 
@@ -999,7 +1401,7 @@ export function createSqliteStorage(db: DatabaseSync): Storage {
       const row = getSchedule.get(id) as ScheduleRow | undefined;
       if (!row) return; // idempotent no-op, same as updateRun on an unknown run
       const { id: _id, ...rest } = patch; // id is the identity, never patchable
-      upsertSchedule.run(...scheduleValues({ ...rowToSchedule(row), ...rest, id }));
+      upsertSchedule.run(...scheduleValues({ ...rowToSchedule(row), ...rest, id }, currentScope()));
     },
 
     async deleteSchedule(id) {
@@ -1076,7 +1478,7 @@ export function createSqliteStorage(db: DatabaseSync): Storage {
     },
 
     async createRun(run) {
-      createRun.run(run.id, ...runValues(run));
+      createRun.run(run.id, ...runValues(run), currentScope());
     },
 
     async getRun(runId) {
@@ -1101,6 +1503,10 @@ export function createSqliteStorage(db: DatabaseSync): Storage {
       return listRuns(filter).map(rowToRun);
     },
 
+    async countRuns(filter) {
+      return countRunsRows(filter);
+    },
+
     async updateRun(runId, patch) {
       const row = getRun.get(runId) as RunRow | undefined;
       if (!row) return; // unknown run — idempotent no-op, same as finishRun
@@ -1116,7 +1522,7 @@ export function createSqliteStorage(db: DatabaseSync): Storage {
 
     // --- incoming webhooks ---
     async createWebhook(webhook) {
-      upsertWebhook.run(...webhookValues(webhook));
+      upsertWebhook.run(...webhookValues(webhook, currentScope()));
     },
 
     async getWebhook(id) {
@@ -1154,7 +1560,7 @@ export function createSqliteStorage(db: DatabaseSync): Storage {
 
     // --- webhook deliveries ---
     async recordDelivery(delivery) {
-      const res = recordDeliveryStmt.run(delivery.id, ...deliveryValues(delivery));
+      const res = recordDeliveryStmt.run(delivery.id, ...deliveryValues(delivery, currentScope()));
       return { created: Number(res.changes) === 1 };
     },
 
@@ -1211,7 +1617,7 @@ export function createSqliteStorage(db: DatabaseSync): Storage {
 
     // --- derived webhook slots ---
     async createDerivedSlot(schedule) {
-      const res = createDerivedSlotStmt.run(...scheduleValues(schedule));
+      const res = createDerivedSlotStmt.run(...scheduleValues(schedule, currentScope()));
       return { created: Number(res.changes) === 1 };
     },
 
@@ -1219,8 +1625,218 @@ export function createSqliteStorage(db: DatabaseSync): Storage {
       return Number(pruneDerivedSlotsStmt.run().changes);
     },
 
-    // --- trigger tokens ---
+    // --- users (access, requirements:210) ---
+    async createUser(user) {
+      db.prepare(
+        `INSERT INTO users (id, scope, login, password_hash, role, created_at, disabled_at, last_login_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        user.id,
+        currentScope(),
+        user.login,
+        user.passwordHash,
+        user.role,
+        user.createdAt.getTime(),
+        epoch(user.disabledAt),
+        epoch(user.lastLoginAt),
+      );
+    },
+
+    async getUserById(id) {
+      const row = db.prepare('SELECT * FROM users WHERE id = ?').get(id) as UserRow | undefined;
+      return row ? rowToUser(row) : null;
+    },
+
+    async getUserByLogin(login) {
+      const row = db.prepare('SELECT * FROM users WHERE login = ?').get(login) as UserRow | undefined;
+      return row ? rowToUser(row) : null;
+    },
+
+    async listUsers(filter = {}) {
+      const limit = Math.min(filter.limit ?? 100, 1000);
+      const rows = db
+        .prepare('SELECT * FROM users ORDER BY id LIMIT ? OFFSET ?')
+        .all(limit, filter.offset ?? 0) as unknown as UserRow[];
+      return rows.map(rowToUser);
+    },
+
+    async updateUser(user) {
+      // login/id are immutable (the login column is never rewritten)
+      db.prepare('UPDATE users SET password_hash = ?, role = ?, disabled_at = ?, last_login_at = ? WHERE id = ?').run(
+        user.passwordHash,
+        user.role,
+        epoch(user.disabledAt),
+        epoch(user.lastLoginAt),
+        user.id,
+      );
+    },
+
+    // --- API keys (access, requirements:211; trigger tokens are scope=trigger) ---
+    async createApiKey(key) {
+      assertApiKeyInvariant(key);
+      db.prepare(
+        `INSERT INTO api_keys (id, scope, label, key_hash, prefix, key_scope, task_name, subject_user_id, created_by, created_at, expires_at, revoked_at, last_used_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        key.id,
+        currentScope(),
+        key.label,
+        key.keyHash,
+        key.prefix,
+        key.scope,
+        key.taskName,
+        key.subjectUserId,
+        key.createdBy,
+        key.createdAt.getTime(),
+        epoch(key.expiresAt),
+        epoch(key.revokedAt),
+        epoch(key.lastUsedAt),
+      );
+    },
+
+    async getApiKeyByHash(keyHash) {
+      const row = db
+        .prepare(
+          `SELECT k.*, CASE WHEN k.subject_user_id IS NULL THEN 0 ELSE COALESCE((SELECT CASE WHEN u.disabled_at IS NOT NULL THEN 1 ELSE 0 END FROM users u WHERE u.id = k.subject_user_id), 0) END AS subject_disabled
+           FROM api_keys k WHERE k.key_hash = ?`,
+        )
+        .get(keyHash) as ApiKeyRow | undefined;
+      if (!row) return null;
+      return { key: rowToApiKey(row), subjectDisabledAt: Number(row.subject_disabled ?? 0) === 1 };
+    },
+
+    async listApiKeys(filter = {}) {
+      const limit = Math.min(filter.limit ?? 100, 1000);
+      const where: string[] = [];
+      const params: unknown[] = [];
+      if (filter.scope !== undefined) {
+        where.push('key_scope = ?');
+        params.push(filter.scope);
+      }
+      if (filter.taskName !== undefined) {
+        where.push('task_name = ?');
+        params.push(filter.taskName);
+      }
+      if (filter.subjectUserId !== undefined) {
+        where.push('subject_user_id = ?');
+        params.push(filter.subjectUserId);
+      }
+      const rows = db
+        .prepare(
+          `SELECT * FROM api_keys${where.length > 0 ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY id LIMIT ? OFFSET ?`,
+        )
+        .all(...(params as never[]), limit, filter.offset ?? 0) as unknown as ApiKeyRow[];
+      return rows.map(rowToApiKey);
+    },
+
+    async revokeApiKey(id, revokedAt = new Date()) {
+      db.prepare('UPDATE api_keys SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').run(revokedAt.getTime(), id);
+    },
+
+    async touchApiKey(id, at) {
+      db.prepare('UPDATE api_keys SET last_used_at = ? WHERE id = ?').run(at.getTime(), id);
+    },
+
+    // --- sessions (access, requirements:210) ---
+    async createSession(session) {
+      db.prepare(
+        `INSERT INTO sessions (id, scope, user_id, token_hash, created_at, last_seen_at, expires_at, revoked_at, ip, user_agent)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        session.id,
+        currentScope(),
+        session.userId,
+        session.tokenHash,
+        session.createdAt.getTime(),
+        session.lastSeenAt.getTime(),
+        session.expiresAt.getTime(),
+        epoch(session.revokedAt),
+        session.ip,
+        session.userAgent,
+      );
+    },
+
+    async getSessionByHash(tokenHash) {
+      const row = db
+        .prepare(
+          `SELECT s.*, u.login AS u_login, u.role AS u_role, u.disabled_at AS u_disabled_at
+           FROM sessions s LEFT JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?`,
+        )
+        .get(tokenHash) as SessionRow | undefined;
+      if (!row || row.u_login === null || row.u_login === undefined) return null;
+      return {
+        session: rowToSession(row),
+        login: row.u_login,
+        role: row.u_role as UserRole,
+        subjectDisabledAt: row.u_disabled_at !== null && row.u_disabled_at !== undefined,
+      };
+    },
+
+    async touchSession(id, at) {
+      db.prepare('UPDATE sessions SET last_seen_at = ? WHERE id = ?').run(at.getTime(), id);
+    },
+
+    async listSessions(filter = {}) {
+      const limit = Math.min(filter.limit ?? 100, 1000);
+      const where: string[] = [];
+      const params: unknown[] = [];
+      if (filter.userId !== undefined) {
+        where.push('user_id = ?');
+        params.push(filter.userId);
+      }
+      const rows = db
+        .prepare(
+          `SELECT * FROM sessions${where.length > 0 ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY id LIMIT ? OFFSET ?`,
+        )
+        .all(...(params as never[]), limit, filter.offset ?? 0) as unknown as SessionRow[];
+      return rows.map(rowToSession);
+    },
+
+    async revokeSession(id, revokedAt = new Date()) {
+      db.prepare('UPDATE sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').run(revokedAt.getTime(), id);
+    },
+
+    async revokeUserSessions(userId, revokedAt = new Date()) {
+      return Number(
+        db.prepare('UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL').run(
+          revokedAt.getTime(),
+          userId,
+        ).changes,
+      );
+    },
+
+    // --- trigger tokens (legacy aliases over api_keys scope=trigger; dual-write to trigger_tokens) ---
     async createTriggerToken(token) {
+      try {
+        await this.createApiKey({
+          id: token.id,
+          label: token.label,
+          keyHash: token.tokenHash,
+          prefix: null,
+          scope: 'trigger',
+          taskName: token.taskName,
+          subjectUserId: null,
+          createdBy: null,
+          createdAt: token.createdAt,
+          expiresAt: token.expiresAt,
+          revokedAt: token.revokedAt,
+          lastUsedAt: token.lastUsedAt,
+        });
+      } catch (err) {
+        // partial-failure retry (task:5827): the api_keys step may already have
+        // landed for this exact token — continue to the trigger_tokens step.
+        const existing = db.prepare('SELECT * FROM api_keys WHERE key_hash = ?').get(token.tokenHash) as
+          | ApiKeyRow
+          | undefined;
+        if (
+          !existing ||
+          existing.id !== token.id ||
+          existing.key_scope !== 'trigger' ||
+          existing.task_name !== token.taskName
+        ) {
+          throw err;
+        }
+      }
       createTriggerTokenStmt.run(
         token.id,
         token.taskName,
@@ -1230,27 +1846,327 @@ export function createSqliteStorage(db: DatabaseSync): Storage {
         epoch(token.expiresAt),
         epoch(token.revokedAt),
         epoch(token.lastUsedAt),
+        currentScope(),
       );
     },
 
     async getTriggerTokenByHash(tokenHash) {
+      const keyRow = db
+        .prepare(`SELECT * FROM api_keys WHERE key_hash = ? AND key_scope = 'trigger'`)
+        .get(tokenHash) as ApiKeyRow | undefined;
+      if (keyRow) return apiKeyToTriggerToken(rowToApiKey(keyRow));
+      // legacy read fallback: pre-migration rows live only in trigger_tokens
       const row = getTriggerTokenByHashStmt.get(tokenHash) as TriggerTokenRow | undefined;
       return row ? rowToTriggerToken(row) : null;
     },
 
     async listTriggerTokens(filter = {}) {
       const limit = Math.min(filter.limit ?? 100, 1000);
-      const offset = filter.offset ?? 0;
-      const rows = db.prepare('SELECT * FROM trigger_tokens ORDER BY id LIMIT ? OFFSET ?').all(limit, offset) as unknown as TriggerTokenRow[];
-      return rows.map(rowToTriggerToken);
+      const keys = (
+        db.prepare(`SELECT * FROM api_keys WHERE key_scope = 'trigger' ORDER BY id`).all() as unknown as ApiKeyRow[]
+      ).map((r) => apiKeyToTriggerToken(rowToApiKey(r)));
+      const known = new Set(keys.map((k) => k.id));
+      const legacy = (db.prepare('SELECT * FROM trigger_tokens ORDER BY id').all() as unknown as TriggerTokenRow[]).map(
+        rowToTriggerToken,
+      );
+      const all = [...keys, ...legacy.filter((t) => !known.has(t.id))].sort((a, b) => a.id.localeCompare(b.id));
+      return all.slice(filter.offset ?? 0, (filter.offset ?? 0) + limit);
     },
 
     async revokeTriggerToken(id, revokedAt = new Date()) {
-      revokeTriggerTokenStmt.run(revokedAt.getTime(), id);
+      await this.revokeApiKey(id, revokedAt);
+      db.prepare('UPDATE trigger_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').run(
+        revokedAt.getTime(),
+        id,
+      );
     },
 
     async touchTriggerToken(id, at) {
-      touchTriggerTokenStmt.run(at.getTime(), id);
+      await this.touchApiKey(id, at);
+      db.prepare('UPDATE trigger_tokens SET last_used_at = ? WHERE id = ?').run(at.getTime(), id);
+    },
+
+    // --- runtime policy (task:5785) ---
+    async getPolicy(id) {
+      const row = db.prepare(`SELECT id, data, updated_at FROM policy WHERE id = ?`).get(id) as
+        | { id: string; data: string; updated_at: number }
+        | undefined;
+      if (!row) return null;
+      return { id: row.id, data: json(row.data), updatedAt: new Date(row.updated_at) };
+    },
+
+    async putPolicy(policy) {
+      db.prepare(
+        `INSERT INTO policy (id, data, updated_at, scope) VALUES (?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at`,
+      ).run(policy.id, JSON.stringify(policy.data ?? null), Date.now(), currentScope());
+    },
+
+    // --- secret store (task:5786) ---
+    async putSecret(secret) {
+      db.prepare(
+        `INSERT INTO secrets (name, scope, ciphertext, key_version, updated_by, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(name) DO UPDATE SET ciphertext = excluded.ciphertext, key_version = excluded.key_version,
+           updated_by = excluded.updated_by, updated_at = excluded.updated_at`,
+      ).run(
+        secret.name,
+        currentScope(),
+        secret.ciphertext,
+        secret.keyVersion,
+        secret.updatedBy,
+        secret.createdAt.getTime(),
+        secret.updatedAt.getTime(),
+      );
+    },
+
+    async getSecret(name) {
+      const row = db
+        .prepare(`SELECT name, ciphertext, key_version, updated_by, created_at, updated_at FROM secrets WHERE name = ?`)
+        .get(name) as
+        | { name: string; ciphertext: string; key_version: number; updated_by: string | null; created_at: number; updated_at: number }
+        | undefined;
+      if (!row) return null;
+      return {
+        name: row.name,
+        ciphertext: row.ciphertext,
+        keyVersion: Number(row.key_version),
+        updatedBy: row.updated_by,
+        createdAt: new Date(Number(row.created_at)),
+        updatedAt: new Date(Number(row.updated_at)),
+      };
+    },
+
+    async listSecrets() {
+      const rows = db
+        .prepare(`SELECT name, ciphertext, key_version, updated_by, created_at, updated_at FROM secrets ORDER BY name`)
+        .all() as unknown as Array<{
+        name: string;
+        ciphertext: string;
+        key_version: number;
+        updated_by: string | null;
+        created_at: number;
+        updated_at: number;
+      }>;
+      return rows.map((row) => ({
+        name: row.name,
+        ciphertext: row.ciphertext,
+        keyVersion: Number(row.key_version),
+        updatedBy: row.updated_by,
+        createdAt: new Date(Number(row.created_at)),
+        updatedAt: new Date(Number(row.updated_at)),
+      }));
+    },
+
+    async deleteSecret(name) {
+      db.prepare(`DELETE FROM secrets WHERE name = ?`).run(name);
+    },
+
+    // --- audit journal (task:5786) ---
+    async appendAudit(entry) {
+      const record: AuditRecord = {
+        id: randomUUID(),
+        at: entry.at ?? new Date(),
+        actor: entry.actor ?? null,
+        action: entry.action,
+        sourceId: entry.sourceId ?? null,
+        taskName: entry.taskName ?? null,
+        digestFrom: entry.digestFrom ?? null,
+        digestTo: entry.digestTo ?? null,
+        detail: entry.detail ?? null,
+      };
+      db.prepare(
+        `INSERT INTO source_audit (id, scope, at, actor, action, source_id, task_name, digest_from, digest_to, detail)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        record.id,
+        currentScope(),
+        record.at.getTime(),
+        record.actor,
+        record.action,
+        record.sourceId,
+        record.taskName,
+        record.digestFrom,
+        record.digestTo,
+        record.detail,
+      );
+      return record;
+    },
+
+    async listAudit(filter = {}) {
+      const limit = Math.min(filter.limit ?? 100, 1000);
+      const where: string[] = [];
+      const params: unknown[] = [];
+      if (filter.action !== undefined) {
+        where.push('action = ?');
+        params.push(filter.action);
+      }
+      if (filter.taskName !== undefined) {
+        where.push('task_name = ?');
+        params.push(filter.taskName);
+      }
+      if (filter.sourceId !== undefined) {
+        where.push('source_id = ?');
+        params.push(filter.sourceId);
+      }
+      if (filter.actor !== undefined) {
+        where.push('actor = ?');
+        params.push(filter.actor);
+      }
+      if (filter.from !== undefined) {
+        where.push('at >= ?');
+        params.push(filter.from.getTime());
+      }
+      if (filter.to !== undefined) {
+        where.push('at <= ?');
+        params.push(filter.to.getTime());
+      }
+      const sql = `SELECT id, at, actor, action, source_id, task_name, digest_from, digest_to, detail FROM source_audit${
+        where.length > 0 ? ` WHERE ${where.join(' AND ')}` : ''
+      } ORDER BY at DESC, id DESC LIMIT ?`;
+      const rows = db
+        .prepare(sql)
+        .all(...(params as never[]), limit) as unknown as Array<{
+        id: string;
+        at: number;
+        actor: string | null;
+        action: string;
+        source_id: string | null;
+        task_name: string | null;
+        digest_from: string | null;
+        digest_to: string | null;
+        detail: string | null;
+      }>;
+      return rows.map((r) => rowToAudit(r));
+    },
+
+    async pruneAudit(before) {
+      return Number(db.prepare('DELETE FROM source_audit WHERE at < ?').run(before.getTime()).changes);
+    },
+
+    // --- sources (task:5788) ---
+    async putSource(source) {
+      db.prepare(
+        `INSERT INTO sources (id, scope, type, state, last_error, data, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET type = excluded.type, state = excluded.state,
+           last_error = excluded.last_error, data = excluded.data, updated_at = excluded.updated_at`,
+      ).run(
+        source.id,
+        currentScope(),
+        source.type,
+        source.state,
+        source.lastError,
+        JSON.stringify(source.data ?? {}),
+        source.createdAt.getTime(),
+        source.updatedAt.getTime(),
+      );
+    },
+
+    async getSource(id) {
+      const row = db
+        .prepare(`SELECT id, type, state, last_error, data, created_at, updated_at FROM sources WHERE id = ?`)
+        .get(id) as SourceRow | undefined;
+      return row ? rowToSource(row) : null;
+    },
+
+    async listSources() {
+      const rows = db
+        .prepare(`SELECT id, type, state, last_error, data, created_at, updated_at FROM sources ORDER BY id`)
+        .all() as unknown as SourceRow[];
+      return rows.map(rowToSource);
+    },
+
+    async deleteSource(id) {
+      db.prepare(`DELETE FROM sources WHERE id = ?`).run(id);
+    },
+
+    // --- source push tokens (task:5791) ---
+    async putSourceToken(token) {
+      db.prepare(
+        `INSERT INTO source_tokens (id, scope, source_id, label, token_hash, created_at, revoked_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET label = excluded.label, revoked_at = excluded.revoked_at`,
+      ).run(
+        token.id,
+        currentScope(),
+        token.sourceId,
+        token.label,
+        token.tokenHash,
+        token.createdAt.getTime(),
+        token.revokedAt === null ? null : token.revokedAt.getTime(),
+      );
+    },
+
+    async getSourceTokenByHash(tokenHash) {
+      const row = db.prepare(`SELECT * FROM source_tokens WHERE token_hash = ?`).get(tokenHash) as
+        | Record<string, unknown>
+        | undefined;
+      return row ? rowToSourceToken(row) : null;
+    },
+
+    async listSourceTokens(sourceId) {
+      const rows = (
+        sourceId === undefined
+          ? db.prepare(`SELECT * FROM source_tokens ORDER BY id`).all()
+          : db.prepare(`SELECT * FROM source_tokens WHERE source_id = ? ORDER BY id`).all(sourceId)
+      ) as unknown as Array<Record<string, unknown>>;
+      return rows.map(rowToSourceToken);
+    },
+
+    async revokeSourceToken(id, revokedAt = new Date()) {
+      db.prepare(`UPDATE source_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`).run(
+        revokedAt.getTime(),
+        id,
+      );
+    },
+
+    // --- source task drift (task:5788/5789) ---
+    async putSourceTaskDrift(record) {
+      db.prepare(
+        `INSERT INTO source_task_drift (source_id, task_name, digest, scope, rejected_at, rejected_by)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(source_id, task_name, digest) DO UPDATE SET rejected_at = excluded.rejected_at,
+           rejected_by = excluded.rejected_by`,
+      ).run(
+        record.sourceId,
+        record.taskName,
+        record.digest,
+        currentScope(),
+        record.rejectedAt.getTime(),
+        record.rejectedBy,
+      );
+    },
+
+    async listSourceTaskDrift(sourceId) {
+      const sql =
+        sourceId === undefined
+          ? `SELECT source_id, task_name, digest, rejected_at, rejected_by FROM source_task_drift ORDER BY source_id, task_name, digest`
+          : `SELECT source_id, task_name, digest, rejected_at, rejected_by FROM source_task_drift WHERE source_id = ? ORDER BY task_name, digest`;
+      const rows = (
+        sourceId === undefined ? db.prepare(sql).all() : db.prepare(sql).all(sourceId)
+      ) as unknown as Array<{
+        source_id: string;
+        task_name: string;
+        digest: string;
+        rejected_at: number;
+        rejected_by: string | null;
+      }>;
+      return rows.map((r) => ({
+        sourceId: r.source_id,
+        taskName: r.task_name,
+        digest: r.digest,
+        rejectedBy: r.rejected_by,
+        rejectedAt: new Date(Number(r.rejected_at)),
+      }));
+    },
+
+    async deleteSourceTaskDrift(sourceId, taskName, digest) {
+      db.prepare(`DELETE FROM source_task_drift WHERE source_id = ? AND task_name = ? AND digest = ?`).run(
+        sourceId,
+        taskName,
+        digest,
+      );
     },
   };
 }

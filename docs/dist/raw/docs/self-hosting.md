@@ -211,6 +211,14 @@ Auth lives **at the boundaries** — a private network is not authorization:
 read-only docker-socket proxy (`POST=0`) instead of a raw socket.
 - **HTTP runner** — outbound `x-sched-api-key` per task (see
 [HTTP runner](runners/http)).
+- **Secrets** — `secret:<name>` refs read the AES-256-GCM secret store; the
+master key is `SCHED_SECRET_KEY` (rotation window: `SCHED_SECRET_KEY_PREVIOUS`).
+Without a key the store is disabled and `secret:` refs fail the run explicitly.
+See [Security → Secrets](security#secrets-secret-store--resolver-seam).
+- **Task sources** — external manifests (`sched.manifest/v1`) over http,
+docker, process, ssh, mcp or an in-process provider; sources, ceilings,
+secrets and push tokens are managed at runtime without a restart. See
+[Task sources](sources) and [Admin API → Sources](admin-api#sources-secrets-policy).
 
 ## Production deployment (VDS)
 

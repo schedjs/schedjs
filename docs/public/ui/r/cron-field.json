@@ -1,0 +1,27 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "cron-field",
+  "type": "registry:component",
+  "title": "Cron field",
+  "description": "Cron expression field with validation, human-readable description and upcoming runs.",
+  "dependencies": [
+    "lucide-react@1.94.0",
+    "@schedjs/ui-headless@1.0.0",
+    "cron-parser@5.10.0"
+  ],
+  "peerDependencies": [
+    "@ui-sdk/core@0.1.0-beta.25",
+    "@ui-sdk/react@0.1.0-beta.25"
+  ],
+  "registryDependencies": [],
+  "files": [
+    {
+      "path": "react/cron-field.tsx",
+      "target": "components/ui/cron-field.tsx",
+      "type": "registry:component",
+      "content": "/**\n * Provenance: origin=own-work, license=MIT\n */\n\"use client\";\nimport { useMemo, useState } from \"react\";\nimport { Field, FieldDescription, FieldError, FieldLabel } from \"@ui-sdk/react/field\";\nimport { Input } from \"@ui-sdk/react/input\";\nimport { describeCron, nextRuns, validateCron } from \"@schedjs/ui-headless\";\n\nexport interface CronFieldProps {\n  value?: string;\n  defaultValue?: string;\n  onChange?: (value: string) => void;\n  timezone?: string;\n  count?: number;\n  disabled?: boolean;\n  error?: string;\n  loading?: boolean;\n  label?: string;\n}\n\nfunction formatRun(date: Date, timezone: string): string {\n  try {\n    return new Intl.DateTimeFormat(\"en-GB\", {\n      timeZone: timezone,\n      dateStyle: \"medium\",\n      timeStyle: \"short\",\n    }).format(date);\n  } catch {\n    return date.toISOString();\n  }\n}\n\nexport function CronField({\n  value,\n  defaultValue = \"*/15 * * * *\",\n  onChange,\n  timezone = \"UTC\",\n  count = 3,\n  disabled = false,\n  error,\n  loading = false,\n  label = \"Cron expression\",\n}: CronFieldProps) {\n  const [internal, setInternal] = useState(value ?? defaultValue);\n  const current = value ?? internal;\n\n  function handleChange(next: string) {\n    if (value === undefined) setInternal(next);\n    onChange?.(next);\n  }\n\n  const empty = current.trim().length === 0;\n  const validation = useMemo(\n    () => (loading || empty ? null : validateCron(current, { timezone })),\n    [current, timezone, loading, empty],\n  );\n  const fieldError = error ?? (validation && !validation.ok ? validation.error : undefined);\n  const description = loading\n    ? \"Loading schedule…\"\n    : empty\n      ? \"Enter a cron expression.\"\n      : validation?.ok\n        ? describeCron(current)\n        : undefined;\n  const runs = useMemo(() => {\n    if (loading || error || empty || !validation?.ok) return [];\n    try {\n      return nextRuns(current, { count, timezone });\n    } catch {\n      return [];\n    }\n  }, [current, timezone, count, loading, error, empty, validation?.ok]);\n\n  return (\n    <div\n      className=\"sched-cron-field flex flex-col gap-2\"\n      data-state={loading ? \"loading\" : fieldError ? \"error\" : empty ? \"empty\" : disabled ? \"disabled\" : \"ready\"}\n    >\n      <Field name=\"cron\" className=\"flex flex-col gap-1.5\" invalid={fieldError ? true : false} disabled={disabled}>\n        <FieldLabel className=\"text-sm font-medium leading-none\">{label}</FieldLabel>\n        <Input\n          className=\"rounded-md border border-input bg-background px-3 py-1.5 font-mono text-sm text-foreground\"\n          value={current}\n          placeholder=\"*/15 * * * *\"\n          disabled={disabled}\n          onValueChange={(next: string) => handleChange(next)}\n        />\n        <FieldDescription className=\"text-sm text-muted-foreground\">{description}</FieldDescription>\n        {fieldError && <FieldError className=\"text-sm text-destructive\" match>{fieldError}</FieldError>}\n      </Field>\n      {loading ? (\n        <p className=\"text-sm text-muted-foreground\" role=\"status\">\n          Loading schedule…\n        </p>\n      ) : runs.length > 0 ? (\n        <ul className=\"sched-cron-field-runs flex flex-col gap-1 text-sm text-muted-foreground\" aria-label=\"Upcoming runs\">\n          {runs.map((date) => (\n            <li key={date.toISOString()}>{formatRun(date, timezone)}</li>\n          ))}\n        </ul>\n      ) : null}\n    </div>\n  );\n}\n\nexport default CronField;\n"
+    }
+  ],
+  "docs": "https://schedjs.github.io/schedjs/docs/ui/cron-field",
+  "version": "1.0.0"
+}

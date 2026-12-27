@@ -1,4 +1,4 @@
-import type { RunOutcome, Runner, TaskRecord } from '@schedjs/core';
+import type { RunOutcome, Runner, RunnerRunHooks, TaskRecord } from '@schedjs/core';
 import { assertValidMcpToolSpecs, isSubsetOf, matchesPattern, mcpToolAllowed, taskAllowedTools } from '@schedjs/core';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -86,13 +86,29 @@ function toolKey(server: McpRunnerConfig['server'], tool: string): string {
 
 const ENV_REF = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
 
-/** Resolve `${NAME}` refs in a header value; missing var → throw (load-time fail-fast). */
-export function resolveHeaderEnv(value: string): string {
-  return value.replace(ENV_REF, (m, name: string) => {
-    const v = process.env[name];
-    if (v === undefined) throw new Error(`header env ref '${name}' not set`);
-    return v;
-  });
+/**
+ * Resolve `${NAME}` refs in a header value through the resolver seam
+ * (task:5786) — the MCP runner NEVER reads `process.env` itself. A missing
+ * variable rejects with `secret: ...` (the engine's resolver owns policy/audit).
+ */
+export async function resolveHeaderEnv(
+  value: string,
+  resolve: (ref: string) => Promise<string> | string,
+): Promise<string> {
+  const names = new Set([...value.matchAll(ENV_REF)].map((m) => m[1]!));
+  if (names.size === 0) return value;
+  const values = new Map<string, string>();
+  for (const name of names) {
+    let resolved: string;
+    try {
+      resolved = await resolve(`env:${name}`);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      throw new Error(message.startsWith('secret:') ? message : `secret: env '${name}' is not set`);
+    }
+    values.set(name, resolved);
+  }
+  return value.replace(ENV_REF, (m, name: string) => values.get(name) ?? m);
 }
 
 /** Load-time shape check; returns an error string or null (ssh `configError` pattern). */
@@ -139,10 +155,13 @@ function configError(
   }
   if (!isNonEmptyString(cfg.tool)) return 'missing config.tool';
   if (server.headers) {
-    try {
-      for (const v of Object.values(server.headers)) resolveHeaderEnv(v);
-    } catch (err) {
-      return err instanceof Error ? err.message : String(err);
+    // shape only at load — `${NAME}` / `env:NAME` refs resolve at RUN time
+    // through the resolver seam (task:5786), never from process.env here.
+    if (typeof server.headers !== 'object' || Array.isArray(server.headers)) {
+      return 'config.server.headers must be an object of strings';
+    }
+    for (const v of Object.values(server.headers)) {
+      if (typeof v !== 'string') return 'config.server.headers values must be strings';
     }
   }
   if (!mcpToolAllowed(serverKey(server), cfg.tool!, ceiling)) {
@@ -188,7 +207,8 @@ async function defaultConnect(server: McpRunnerConfig['server']): Promise<McpCon
     const transport = new StdioClientTransport({ command: command ?? '', args });
     await client.connect(transport);
   } else {
-    const headers = server.headers ? resolveHeaders(server.headers) : undefined;
+    // headers arrive already resolved by run() (resolver seam, task:5786)
+    const headers = server.headers;
     // exactOptionalPropertyTypes: the SDK's StreamableHTTPClientTransport doesn't satisfy the
     // strict Transport shape, but connect() works at runtime — cast through unknown.
     const transport = new StreamableHTTPClientTransport(new URL(server.url ?? ''), {
@@ -201,13 +221,6 @@ async function defaultConnect(server: McpRunnerConfig['server']): Promise<McpCon
       client.callTool({ name: tool, arguments: args }) as unknown as Promise<McpToolResult>,
     close: () => client.close(),
   };
-}
-
-/** Header values with `${ENV}` refs resolved (all refs were validated at load). */
-function resolveHeaders(headers: Record<string, string>): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(headers)) out[k] = resolveHeaderEnv(v);
-  return out;
 }
 
 /**
@@ -235,27 +248,51 @@ export function createMcpRunner(options: McpRunnerOptions = {}): Runner {
       const err = configError(cfg, ceiling, task.name);
       if (err) throw new Error(`mcp runner: task "${task.name}": ${err}`);
     },
-    async run(task: TaskRecord, runId: string): Promise<RunOutcome> {
+    async run(task: TaskRecord, runId: string, _at?: Date, hooks?: RunnerRunHooks): Promise<RunOutcome> {
       const cfg = task.config as Partial<McpRunnerConfig>;
       const err = configError(cfg, ceiling, task.name);
       if (err) return { status: 'failed', error: `mcp runner: ${err}` };
 
       // fail-fast before connecting: the actual tool must pass the task's own
       // allowedTools AND the runner ceiling.
-      const server = cfg.server!;
+      const baseServer = cfg.server!;
       const tool = cfg.tool!;
-      const actual = toolKey(server, tool);
+      const actual = toolKey(baseServer, tool);
       let tools: string[] | undefined;
       try {
         tools = taskAllowedTools(cfg, 'mcp', task.name);
       } catch (e) {
         return { status: 'failed', error: e instanceof Error ? e.message : String(e) };
       }
-      if (!mcpToolAllowed(serverKey(server), tool, tools)) {
+      if (!mcpToolAllowed(serverKey(baseServer), tool, tools)) {
         return { status: 'failed', error: `mcp runner: tool '${actual}' not in config.allowedTools` };
       }
-      if (!mcpToolAllowed(serverKey(server), tool, ceiling)) {
+      if (!mcpToolAllowed(serverKey(baseServer), tool, ceiling)) {
         return { status: 'failed', error: `mcp runner: tool '${actual}' not in runner allowedTools` };
+      }
+      // Header refs (`${NAME}` and whole-string `env:`/`secret:` refs) resolve
+      // through the engine's resolver seam — the runner never reads process.env.
+      let server = baseServer;
+      if (baseServer.headers) {
+        try {
+          const resolveRef = async (ref: string): Promise<string> => {
+            if (!hooks?.resolve) {
+              const name = ref.replace(/^(env|secret):/, '');
+              throw new Error(`secret: env '${name}' is not set`);
+            }
+            return hooks.resolve(ref);
+          };
+          const headers: Record<string, string> = {};
+          for (const [k, v] of Object.entries(baseServer.headers)) {
+            // whole-string refs (secret:/env:) or legacy inline `${NAME}` refs
+            headers[k] = /^(secret|env):[A-Za-z0-9._-]+$/.test(v)
+              ? await resolveRef(v)
+              : await resolveHeaderEnv(v, resolveRef);
+          }
+          server = { ...baseServer, headers };
+        } catch (e) {
+          return { status: 'failed', error: e instanceof Error ? e.message : String(e) };
+        }
       }
       const timeoutMs = cfg.timeoutMs ?? defaultTimeoutMs;
 

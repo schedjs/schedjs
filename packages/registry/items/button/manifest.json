@@ -1,0 +1,44 @@
+{
+  "name": "button",
+  "type": "registry:component",
+  "title": "Button",
+  "description": "Button with variants, sizes and pending state, on @ui-sdk/core button.",
+  "docs": "https://schedjs.github.io/schedjs/docs/ui/button",
+  "version": "1.0.0",
+  "records": {
+    "react": {
+      "dependencies": [
+        "lucide-react@1.94.0",
+        "@schedjs/ui-headless@1.0.0"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/react@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "react/button.tsx",
+          "target": "components/ui/button.tsx"
+        }
+      ]
+    },
+    "vue": {
+      "dependencies": [
+        "@lucide/vue@1.94.0",
+        "@schedjs/ui-headless@1.0.0"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/vue@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "vue/button.vue",
+          "target": "components/ui/button.vue"
+        }
+      ]
+    }
+  }
+}

@@ -284,8 +284,10 @@ there. `auth` references **env vars** of the daemon process:
 (`-----BEGIN OPENSSH PRIVATE KEY-----…`)
 - `passwordFromEnv` — the env var holds the password
 
-A missing env var is a fail-fast: rejected at load time (`validateConfig`), never
-reached at dispatch. Both sources set at once is a config error.
+The credential is resolved at run time through the engine's resolver seam
+(`env:<NAME>`, never a direct `process.env` read by the runner) and audited by
+name. A missing value fails the run with an error starting `secret:`; shape
+errors (both sources set, neither set) are still rejected at load time.
 
 ## Host-key pins
 

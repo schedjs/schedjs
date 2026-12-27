@@ -33,8 +33,35 @@
 - [Storage](https://schedjs.github.io/schedjs/raw/docs/storage.md): The pluggable storage contract — SQLite, MySQL/MariaDB, Postgres, Mongo, or build-your-own
 - [Logging & observability](https://schedjs.github.io/schedjs/raw/docs/logging.md): Run logs, terminal events, engine events — what sched logs and how to wire your own
 - [Admin API](https://schedjs.github.io/schedjs/raw/docs/admin-api.md): REST reference — health, runs, tasks, schedules, queue, webhooks, trigger tokens and deliveries
-- [Admin UI](https://schedjs.github.io/schedjs/raw/docs/ui.md): Four ways to consume the sched admin UI — standalone, embedded at a path, components, or your own on the admin api
+- [Admin UI](https://schedjs.github.io/schedjs/raw/docs/ui.md): Four ways to consume the sched admin UI — standalone, embedded at a path, registry components, or your own on the admin api
 - [MCP server](https://schedjs.github.io/schedjs/raw/docs/mcp.md): [object Object]
 - [CLI & daemon](https://schedjs.github.io/schedjs/raw/docs/cli.md): schedd (daemon) flags, env vars, config + sched (operator CLI) commands, exit codes
 - [Self-hosting](https://schedjs.github.io/schedjs/raw/docs/self-hosting.md): Docker stack, security, deployment
 - [Security (allowedTools)](https://schedjs.github.io/schedjs/raw/docs/security.md): The unified sandbox model — what a task may do, enforced before anything spawns
+- [Task sources (sources)](https://schedjs.github.io/schedjs/raw/docs/sources.md): Connect task definitions from an external manifest — sched.manifest/v1, transports, sync states, ownership, ceilings and secrets, all without a restart
+- [UI probe](https://schedjs.github.io/schedjs/raw/docs/ui-probe.md): Probe: a Vue component on @ui-sdk/vue inside Docus (checks SSR, hydration and the agent bridge)
+- [UI registry: token bridge](https://schedjs.github.io/schedjs/raw/docs/ui-tokens.md): Recipe for the shadcn ↔ Nuxt UI (or custom theme) token bridge: import @ui-sdk/core/layer.css first and map shadcn names onto theme variables with @theme inline.
+- [Alert](https://schedjs.github.io/schedjs/raw/docs/ui/alert.md): Destructive alert surface — one error look for app and item errors (role=alert, warning icon, red-tinted box).
+- [Badge](https://schedjs.github.io/schedjs/raw/docs/ui/badge.md): Status badge with status dot, count and semantic tone variants (secondary = neutral/paused, success, warning, destructive, info; outline/default kept for compat).
+- [Button](https://schedjs.github.io/schedjs/raw/docs/ui/button.md): Button with variants, sizes and pending state, on @ui-sdk/core button.
+- [Card](https://schedjs.github.io/schedjs/raw/docs/ui/card.md): Card surface with header, title, description, action, content and footer parts.
+- [Create dialog](https://schedjs.github.io/schedjs/raw/docs/ui/create-dialog.md): Modal create dialog over the list: title and description top-left, corner close button, one column of fields and right-aligned dialog actions.
+- [Cron field](https://schedjs.github.io/schedjs/raw/docs/ui/cron-field.md): Cron expression field with validation, human-readable description and upcoming runs.
+- [Data table](https://schedjs.github.io/schedjs/raw/docs/ui/data-table.md): Server-mode data table on TanStack Table v9 headless with ui-sdk DOM: pagination, sorting, filtering, row selection, row expand and column visibility.
+- [Date picker](https://schedjs.github.io/schedjs/raw/docs/ui/date-picker.md): Date field with a typed date, a calendar popup, clear and presets.
+- [Field](https://schedjs.github.io/schedjs/raw/docs/ui/field.md): Form field parts: label, control, description, error and field set/group.
+- [Input](https://schedjs.github.io/schedjs/raw/docs/ui/input.md): Text input and input group with clear button, on @ui-sdk/core input.
+- [Queue health](https://schedjs.github.io/schedjs/raw/docs/ui/queue-health.md): Queue state panel: active/queued/concurrency, paused badge, progress stripe, pause/resume callbacks, loading/empty/error/disabled states.
+- [Run log](https://schedjs.github.io/schedjs/raw/docs/ui/run-log.md): Virtualized run log viewer: 10k lines windowed, follow toggle, load more, loading/empty/error states.
+- [Run status](https://schedjs.github.io/schedjs/raw/docs/ui/run-status.md): Status badge for a sched run: five statuses, attempt/retry, optional progress, size and state variants.
+- [Runs block](https://schedjs.github.io/schedjs/raw/docs/ui/runs-block.md): Runs block: data rows with status/task/runner/time filters, server paging, bulk cancel/retry (max 100), two-step delete and auto-refresh.
+- [Schedule form](https://schedjs.github.io/schedjs/raw/docs/ui/schedule-form.md): Schedule form: cron input with validation and description, upcoming runs preview in a timezone, submit/cancel states.
+- [Segmented control](https://schedjs.github.io/schedjs/raw/docs/ui/segmented-control.md): A row of options where exactly one is on, with a sliding indicator.
+- [Select](https://schedjs.github.io/schedjs/raw/docs/ui/select.md): Select field and popup list with items, groups, labels and indicators.
+- [Separator](https://schedjs.github.io/schedjs/raw/docs/ui/separator.md): A hairline between groups of content, horizontal or vertical, with optional label.
+- [Sidebar](https://schedjs.github.io/schedjs/raw/docs/ui/sidebar.md): App sidebar shell: provider, sidebar, trigger, groups, menu buttons, badges and inset.
+- [Time input](https://schedjs.github.io/schedjs/raw/docs/ui/time-input.md): Time field with hour and minute segments, on @ui-sdk/core time-input.
+- [Tokens list](https://schedjs.github.io/schedjs/raw/docs/ui/tokens-list.md): Trigger tokens list: label/task/created/last used, two-step revoke with confirmation, empty/loading/error states.
+- [Tooltip](https://schedjs.github.io/schedjs/raw/docs/ui/tooltip.md): A short hint that appears on hover or keyboard focus, with arrow and shortcut parts.
+- [Upcoming runs](https://schedjs.github.io/schedjs/raw/docs/ui/upcoming-runs.md): Upcoming run times for a cron expression in a timezone, with loading, empty and error states.
+- [Webhook deliveries](https://schedjs.github.io/schedjs/raw/docs/ui/webhook-deliveries.md): Webhook delivery log: rows with status/attempts/time, status filter, server paging and loading/empty/error states.

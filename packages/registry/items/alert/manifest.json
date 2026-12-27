@@ -1,0 +1,44 @@
+{
+  "name": "alert",
+  "type": "registry:component",
+  "title": "Alert",
+  "description": "Destructive alert surface — one error look for app and item errors (role=alert, warning icon, red-tinted box).",
+  "docs": "https://schedjs.github.io/schedjs/docs/ui/alert",
+  "version": "1.0.0",
+  "records": {
+    "react": {
+      "dependencies": [
+        "lucide-react@1.94.0",
+        "@schedjs/ui-headless@1.0.0"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/react@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "react/alert.tsx",
+          "target": "components/ui/alert.tsx"
+        }
+      ]
+    },
+    "vue": {
+      "dependencies": [
+        "@lucide/vue@1.94.0",
+        "@schedjs/ui-headless@1.0.0"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/vue@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "vue/alert.vue",
+          "target": "components/ui/alert.vue"
+        }
+      ]
+    }
+  }
+}

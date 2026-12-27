@@ -592,8 +592,8 @@ scoped to `POST /tasks/{name}/run` of one task (`Authorization: Bearer …`).
 
 Also available as MCP tools (`list_webhooks`, `get_webhook`, `create_webhook`,
 `update_webhook`, `delete_webhook`, `list_tokens`, `create_token`,
-`revoke_token`, `list_deliveries`) and in the web UI (`<sched-webhooks>`,
-`<sched-tokens>`).
+`revoke_token`, `list_deliveries`) and through the Admin API (and the admin UI
+surfaces built on it).
 
 ## What a delivery runs
 

@@ -1,0 +1,35 @@
+{
+  "name": "@schedjs/ui-registry",
+  "version": "1.0.0",
+  "private": true,
+  "description": "shadcn-compatible registry sources for sched admin UI — items, manifest validator, bundler (private; published records go to docs/public/ui/r)",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "node ../../scripts/clean.mjs && yarn run -T tsc -p tsconfig.build.json",
+    "test": "yarn run -T vitest run --root ../.. packages/registry/test"
+  },
+  "keywords": [
+    "sched",
+    "cron",
+    "shadcn",
+    "registry",
+    "ui"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/schedjs/schedjs.git"
+  },
+  "homepage": "https://schedjs.github.io/schedjs"
+}

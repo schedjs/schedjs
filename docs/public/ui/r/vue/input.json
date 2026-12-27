@@ -1,0 +1,26 @@
+{
+  "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+  "name": "input",
+  "type": "registry:component",
+  "title": "Input",
+  "description": "Text input and input group with clear button, on @ui-sdk/core input.",
+  "dependencies": [
+    "@lucide/vue@1.94.0",
+    "@schedjs/ui-headless@1.0.0"
+  ],
+  "peerDependencies": [
+    "@ui-sdk/core@0.1.0-beta.25",
+    "@ui-sdk/vue@0.1.0-beta.25"
+  ],
+  "registryDependencies": [],
+  "files": [
+    {
+      "path": "vue/input.vue",
+      "target": "components/ui/input.vue",
+      "type": "registry:component",
+      "content": "<!--\n  Provenance: origin=own-work, license=MIT\n  Adapted from keyframery.com (MIT): registry/components/keyframery/input.tsx\n-->\n<script lang=\"ts\">\nimport { defineComponent, h } from \"vue\";\nimport {\n  Input as InputPart,\n  InputClear as InputClearPart,\n  InputGroup as InputGroupPart,\n} from \"@ui-sdk/vue/input\";\n\nexport { createInputController } from \"@ui-sdk/vue/input\";\n\nfunction cx(...parts: Array<string | false | null | undefined>): string {\n  return parts.filter(Boolean).join(\" \");\n}\n\nconst FIELD_BOX =\n  \"h-9 w-full min-w-0 rounded-[10px] bg-background px-3 text-[13px] text-foreground \" +\n  \"outline-0 outline-ring aria-invalid:outline-destructive \" +\n  \"shadow-[0_0_0_1px_var(--input-line,var(--input)),0_1px_2px_rgb(0_0_0/0.05)] \" +\n  \"hover:[--input-line:var(--muted-foreground)] \" +\n  \"placeholder:text-muted-foreground \" +\n  \"focus-visible:outline-[3px] focus-visible:outline-ring/30 focus-visible:[--input-line:var(--ring)] \" +\n  \"aria-invalid:[--input-line:var(--destructive)] aria-invalid:focus-visible:outline-destructive/30 \" +\n  \"disabled:cursor-not-allowed disabled:bg-muted disabled:text-muted-foreground\";\n\nexport const Input = defineComponent({\n  name: \"Input\",\n  setup(_, { attrs, slots }) {\n    return () =>\n      h(\n        InputPart,\n        {\n          ...attrs,\n          class: cx(\"sched-input\", FIELD_BOX, (attrs as { class?: string }).class),\n        },\n        slots,\n      );\n  },\n});\n\nexport const InputGroup = defineComponent({\n  name: \"InputGroup\",\n  setup(_, { attrs, slots }) {\n    return () =>\n      h(\n        InputGroupPart,\n        {\n          ...attrs,\n          class: cx(\n            \"sched-input-group relative flex h-9 w-full min-w-0 cursor-text items-center gap-2 rounded-[10px] bg-background px-3 text-muted-foreground select-none\",\n            \"shadow-[0_0_0_1px_var(--input-line,var(--input)),0_1px_2px_rgb(0_0_0/0.05)] hover:[--input-line:var(--muted-foreground)]\",\n            \"has-[input:focus-visible]:outline-[3px] has-[input:focus-visible]:outline-ring/30 has-[input:focus-visible]:[--input-line:var(--ring)]\",\n            \"[&_svg]:size-4 [&_svg]:shrink-0\",\n            \"[&_[data-slot=input]]:pr-7\",\n            (attrs as { class?: string }).class,\n          ),\n        },\n        slots,\n      );\n  },\n});\n\nexport const InputClear = defineComponent({\n  name: \"InputClear\",\n  setup(_, { attrs, slots }) {\n    return () =>\n      h(\n        InputClearPart,\n        {\n          ...attrs,\n          class: cx(\n            \"absolute top-1/2 right-2 grid size-6 -translate-y-1/2 cursor-pointer place-items-center rounded-[7px] text-muted-foreground outline-none\",\n            \"hover:bg-foreground/10 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring\",\n            \"[&_svg]:size-3.5\",\n            (attrs as { class?: string }).class,\n          ),\n        },\n        slots.default?.() ?? [\n          h(\n            \"svg\",\n            {\n              viewBox: \"0 0 16 16\",\n              fill: \"none\",\n              stroke: \"currentColor\",\n              \"stroke-width\": \"1.5\",\n              \"stroke-linecap\": \"round\",\n              \"aria-hidden\": \"true\",\n            },\n            [h(\"path\", { d: \"m4.5 4.5 7 7m0-7-7 7\" })],\n          ),\n        ],\n      );\n  },\n});\n\nexport default Input;\n</script>\n"
+    }
+  ],
+  "docs": "https://schedjs.github.io/schedjs/docs/ui/input",
+  "version": "1.0.0"
+}
