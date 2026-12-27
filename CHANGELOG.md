@@ -3,6 +3,17 @@
 All notable changes to sched. The format follows [Keep a Changelog](https://keepachangelog.com/);
 versioning is per-package (monorepo), so every release lists the versions it shipped.
 
+## [0.63.2] — 2026-12-28
+
+storage-postgres 0.9.2
+
+### Fixed
+
+- **`countRuns` honours `tablePrefix`** — the Postgres adapter's filtered run count
+  query now goes through the table-name rewrite like `listRuns`; before it read
+  `task_runs` directly and failed with `relation "task_runs" does not exist` on a
+  prefixed database.
+
 ## [0.63.1] — 2026-12-27
 
 core 0.63.1 · storage-mongo 0.9.1 · storage-mysql 0.9.1 · storage-postgres 0.9.1 · admin-api 0.9.1 · mcp 0.8.1 · daemon 0.16.4 · cli 0.4.2

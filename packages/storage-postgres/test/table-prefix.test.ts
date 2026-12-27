@@ -39,6 +39,9 @@ describe('postgres adapter — table naming seam (task:6035)', () => {
 
     expect((await storage.listTasks()).map((t) => t.name)).toEqual(['task-a']);
     expect((await storage.listSecrets()).map((s) => s.name)).toEqual(['api-key']);
+    // regression: countRuns must go through the same rewritten query path as listRuns
+    expect(await storage.countRuns()).toBe(0);
+    expect(await storage.countRuns({ taskName: 'task-a' })).toBe(0);
 
     const host = await pool.query(`SELECT payload FROM public.secrets WHERE id = 1`);
     expect(host.rows[0]?.payload).toBe('host-secret');

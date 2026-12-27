@@ -1508,7 +1508,7 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
         params.push(filter.until.getTime());
       }
       const sql = `SELECT COUNT(*) AS c FROM task_runs ${where.length ? 'WHERE ' + where.join(' AND ') : ''}`;
-      const res = await pool.query<{ c?: number | string }>(sql, params);
+      const res = await query(sql, params);
       return Number(res.rows[0]?.c ?? 0);
     },
 
