@@ -15,7 +15,7 @@
  */
 export function expectedArtifacts(packages, opts) {
   const npm = packages
-    .filter((p) => p.name && p.version)
+    .filter((p) => p.name && p.version && p.private !== true)
     .map((p) => ({ name: p.name, version: p.version }))
     .sort((a, b) => a.name.localeCompare(b.name));
   const daemon = packages.find((p) => p.name === '@schedjs/daemon');

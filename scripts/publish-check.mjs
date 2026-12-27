@@ -57,7 +57,7 @@ function readWorkspacePackages() {
       const pj = join(d, 'package.json');
       try {
         const p = JSON.parse(readFileSync(pj, 'utf8'));
-        if (p.name) pkgs.push({ name: p.name, version: p.version });
+        if (p.name) pkgs.push({ name: p.name, version: p.version, ...(p.private === true ? { private: true } : {}) });
       } catch {
         // docs/ и пр. без package.json — пропускаем
       }

@@ -27,6 +27,13 @@ describe('publish-check expectedArtifacts', () => {
     const arts = expectedArtifacts(withPrivate, { daemonImage: 'img' });
     expect(arts.npm.find((a) => a.name === '@schedjs/private-tool')).toBeUndefined();
   });
+
+  it('skips private workspaces even when they carry a version', () => {
+    const withPrivate = [...PACKAGES, { name: '@schedjs/admin-ui', version: '1.0.0', private: true }];
+    const arts = expectedArtifacts(withPrivate, { daemonImage: 'img' });
+    expect(arts.npm.find((a) => a.name === '@schedjs/admin-ui')).toBeUndefined();
+    expect(arts.npm).toHaveLength(PACKAGES.length);
+  });
 });
 
 describe('publish-check parseNpmViewVersion', () => {
