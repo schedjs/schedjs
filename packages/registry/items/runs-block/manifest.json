@@ -4,12 +4,12 @@
   "title": "Runs block",
   "description": "Runs block: data rows with status/task/runner/time filters, server paging, bulk cancel/retry (max 100), two-step delete and auto-refresh.",
   "docs": "https://schedjs.github.io/schedjs/docs/ui/runs-block",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "records": {
     "react": {
       "dependencies": [
         "lucide-react@1.94.0",
-        "@schedjs/ui-headless@1.0.0",
+        "@schedjs/ui-headless@1.0.1",
         "@tanstack/react-table@9.0.0"
       ],
       "peerDependencies": [
@@ -27,7 +27,7 @@
     "vue": {
       "dependencies": [
         "@lucide/vue@1.94.0",
-        "@schedjs/ui-headless@1.0.0",
+        "@schedjs/ui-headless@1.0.1",
         "@tanstack/vue-table@9.0.0"
       ],
       "peerDependencies": [

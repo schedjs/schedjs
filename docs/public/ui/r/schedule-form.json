@@ -6,7 +6,7 @@
   "description": "Schedule form: cron input with validation and description, upcoming runs preview in a timezone, submit/cancel states.",
   "dependencies": [
     "lucide-react@1.94.0",
-    "@schedjs/ui-headless@1.0.0",
+    "@schedjs/ui-headless@1.0.1",
     "cron-parser@5.10.0"
   ],
   "peerDependencies": [
@@ -23,5 +23,5 @@
     }
   ],
   "docs": "https://schedjs.github.io/schedjs/docs/ui/schedule-form",
-  "version": "1.0.0"
+  "version": "1.0.1"
 }

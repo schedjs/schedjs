@@ -6,7 +6,7 @@
   "description": "Status badge with status dot, count and semantic tone variants (secondary = neutral/paused, success, warning, destructive, info; outline/default kept for compat).",
   "dependencies": [
     "@lucide/vue@1.94.0",
-    "@schedjs/ui-headless@1.0.0"
+    "@schedjs/ui-headless@1.0.1"
   ],
   "peerDependencies": [
     "@ui-sdk/core@0.1.0-beta.25",
@@ -22,5 +22,5 @@
     }
   ],
   "docs": "https://schedjs.github.io/schedjs/docs/ui/badge",
-  "version": "1.0.0"
+  "version": "1.0.1"
 }

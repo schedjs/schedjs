@@ -38,7 +38,7 @@ async function start(opts: { apiKey?: string; masterKey?: string | null } = {}) 
     const text = await runTool(client, name, args);
     return JSON.parse(text);
   };
-  return { call, client, noKeyClient, storage, setManifest: (m: unknown) => (currentManifest = m) };
+  return { call, client, noKeyClient, storage, base: `http://127.0.0.1:${port}`, setManifest: (m: unknown) => (currentManifest = m) };
 }
 
 describe('MCP sources/secrets/policy tools (task:5792)', () => {
@@ -135,6 +135,20 @@ describe('MCP sources/secrets/policy tools (task:5792)', () => {
     expect((await call('get_source', { sourceId: 'src1' })).state).toBe('archived');
     const del = await call('delete_source', { sourceId: 'src1', purgeTasks: true });
     expect(del).toMatchObject({ archived: true, purged: ['src1:t1'] });
+  });
+
+  it('MCP path witness (AC1): mutations through MCP tools never restart the API (uptime grows, same process)', async () => {
+    const { call, base } = await start();
+    const healthBefore = (await (await fetch(`${base}/health`)).json()) as { uptimeMs: number };
+    await call('create_source', { id: 'src1', type: 'http', data: { url: 'https://m.example/v1.json' } });
+    await call('refresh_source', { sourceId: 'src1' });
+    await call('update_source', { sourceId: 'src1', data: { url: 'https://m.example/v2.json' } });
+    await call('set_policy', { policy: { runners: { http: ['https://m.example/*'] } } });
+    await call('set_secret', { name: 'demo', value: 'v' });
+    await call('delete_source', { sourceId: 'src1' });
+    const healthAfter = (await (await fetch(`${base}/health`)).json()) as { uptimeMs: number };
+    expect(healthAfter.uptimeMs).toBeGreaterThanOrEqual(healthBefore.uptimeMs);
+    expect(healthAfter.uptimeMs - healthBefore.uptimeMs).toBeLessThan(60_000);
   });
 
   it('drift tools: reject_drift hides, accept_drift applies; audit + storage state agree', async () => {

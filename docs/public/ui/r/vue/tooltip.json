@@ -6,7 +6,7 @@
   "description": "A short hint that appears on hover or keyboard focus, with arrow and shortcut parts.",
   "dependencies": [
     "@lucide/vue@1.94.0",
-    "@schedjs/ui-headless@1.0.0"
+    "@schedjs/ui-headless@1.0.1"
   ],
   "peerDependencies": [
     "@ui-sdk/core@0.1.0-beta.25",
@@ -22,5 +22,5 @@
     }
   ],
   "docs": "https://schedjs.github.io/schedjs/docs/ui/tooltip",
-  "version": "1.0.0"
+  "version": "1.0.1"
 }

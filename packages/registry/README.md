@@ -29,16 +29,16 @@ items/<name>/
   "title": "Cron field",
   "description": "Cron expression input with validation and human-readable description.",
   "docs": "https://schedjs.github.io/schedjs/docs/ui/cron-field",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "records": {
     "react": {
-      "dependencies": ["lucide-react@1.94.0", "@schedjs/ui-headless@1.0.0", "cron-parser@5.10.0"],
+      "dependencies": ["lucide-react@1.94.0", "@schedjs/ui-headless@1.0.1", "cron-parser@5.10.0"],
       "peerDependencies": ["@ui-sdk/core@0.1.0-beta.25", "@ui-sdk/react@0.1.0-beta.25"],
       "registryDependencies": [],
       "files": [{ "path": "react/cron-field.tsx", "target": "components/ui/cron-field.tsx" }]
     },
     "vue": {
-      "dependencies": ["@lucide/vue@1.94.0", "@schedjs/ui-headless@1.0.0", "cron-parser@5.10.0"],
+      "dependencies": ["@lucide/vue@1.94.0", "@schedjs/ui-headless@1.0.1", "cron-parser@5.10.0"],
       "peerDependencies": ["@ui-sdk/core@0.1.0-beta.25", "@ui-sdk/vue@0.1.0-beta.25"],
       "registryDependencies": [],
       "files": [{ "path": "vue/cron-field.vue", "target": "components/ui/cron-field.vue" }]

@@ -217,6 +217,40 @@ describe('engine — secret store + resolver seam (task:5786, AC7)', () => {
     expect((await storage2.listRuns())[0]!.error).toMatch(/^secret: /);
   });
 
+  it('source record ceiling (source.data.ceiling.secretsAllowlist) blocks outside names at run — no policy row needed', async () => {
+    const storage = new MemoryStorage();
+    const store = createSecretStore(storage, { masterKey: 'master-key-1' });
+    await store.set('OTHER_KEY', 'other');
+    await store.set('API_KEY', PLAINTEXT);
+    await storage.putSource({
+      id: 'src1',
+      type: 'http',
+      state: 'ok',
+      lastError: null,
+      data: { ceiling: { secretsAllowlist: ['API_*'] } },
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+    const blocked = secretTask({ auth: { apiKey: 'secret:OTHER_KEY' } }, { name: 'src1:blocked' });
+    (blocked as unknown as { origin: string }).origin = 'source:src1';
+    const allowed = secretTask({ auth: { apiKey: 'secret:API_KEY' } }, { name: 'src1:allowed' });
+    (allowed as unknown as { origin: string }).origin = 'source:src1';
+    await seed(storage, blocked);
+    await seed(storage, allowed);
+
+    const { runner, captured } = fakeRunner();
+    const engine = createEngine({ storage, runner, now: () => NOW, secretStore: store, env: {} });
+    await engine.runOnce(NOW);
+
+    const runs = await storage.listRuns();
+    const blockedRun = runs.find((r) => r.taskName === 'src1:blocked')!;
+    expect(blockedRun.status).toBe('failed');
+    expect(blockedRun.error).toMatch(/^secret: /);
+    expect(blockedRun.error).toContain('OTHER_KEY');
+    expect(runs.find((r) => r.taskName === 'src1:allowed')!.status).toBe('succeeded');
+    expect(captured.map((c) => c.task.name)).toEqual(['src1:allowed']);
+  });
+
   it('env: ref resolves through the resolver (injected env, not the runner) and is audited', async () => {
     const storage = new MemoryStorage();
     const task = secretTask({ headers: { Authorization: 'env:TASKS_JSON_TOKEN' } });

@@ -38,8 +38,8 @@ export async function axeViolations(page, rootSelector = '#item') {
   return result ?? [];
 }
 
-const CONTRAST_SAMPLER = `(() => {
-  const root = document.getElementById('item');
+const contrastSampler = (rootSelector) => `(() => {
+  const root = document.querySelector(${JSON.stringify(rootSelector)}) ?? document.body;
   const samples = [];
   const isHidden = (el) => {
     // aria-hidden hides from assistive tech, not from sighted users: those
@@ -92,8 +92,8 @@ const CONTRAST_SAMPLER = `(() => {
   return samples;
 })()`;
 
-export async function contrastViolations(page) {
-  const samples = await page.eval(CONTRAST_SAMPLER);
+export async function contrastViolations(page, rootSelector = '#item') {
+  const samples = await page.eval(contrastSampler(rootSelector));
   const violations = [];
   let checked = 0;
   for (const sample of samples ?? []) {

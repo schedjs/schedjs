@@ -21,8 +21,8 @@
  * - audit: manifest change (digestFrom/digestTo + trigger) and per-task change.
  */
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { GLOBAL_POLICY_ID, ceilingViolation } from './policy-ceilings.js';
-import type { GlobalCeiling, SourceCeiling } from './policy-ceilings.js';
+import { GLOBAL_POLICY_ID, ceilingViolation, effectiveManifestLimits, sourceCeilingOfData } from './policy-ceilings.js';
+import type { GlobalCeiling, ManifestLimits, SourceCeiling } from './policy-ceilings.js';
 import { validateManifest } from './manifest.js';
 import type { ManifestIssue, ManifestSourceType, ManifestTask, NormalizedManifest } from './manifest.js';
 import type {
@@ -176,13 +176,52 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
 }
 
+/** Page size for full-table task scans (listTasks pages). */
+const TASK_PAGE = 1000;
+
+/** Every task in storage, paged (listTasks caps one call at a page — orphan/purge sweeps need all). */
+async function listAllTasks(storage: Storage): Promise<TaskRecord[]> {
+  const all: TaskRecord[] = [];
+  for (let offset = 0; ; offset += TASK_PAGE) {
+    const page = await storage.listTasks({ limit: TASK_PAGE, offset });
+    all.push(...page);
+    if (page.length < TASK_PAGE) break;
+  }
+  return all;
+}
+
 function sourceData(source: SourceRecord): SourceSyncData {
   return isPlainObject(source.data) ? (source.data as SourceSyncData) : {};
 }
 
 function sourceCeilingOf(source: SourceRecord): SourceCeiling | undefined {
-  const c = sourceData(source).ceiling;
-  return isPlainObject(c) ? (c as SourceCeiling) : undefined;
+  return sourceCeilingOfData(source.data);
+}
+
+/** Manifest size/tasks limit check (global ceiling `manifest`); null = inside the limits. */
+function manifestLimitIssue(raw: unknown, limits: ManifestLimits | undefined): ManifestIssue | null {
+  if (!limits) return null;
+  if (limits.maxBytes !== undefined) {
+    const bytes = Buffer.byteLength(typeof raw === 'string' ? raw : JSON.stringify(raw), 'utf8');
+    if (bytes > limits.maxBytes) {
+      return {
+        reason: 'limits',
+        path: '',
+        message: `manifest is ${bytes} bytes, above the ceiling maxBytes ${limits.maxBytes}`,
+      };
+    }
+  }
+  if (limits.maxTasks !== undefined && raw !== null && typeof raw === 'object' && !Array.isArray(raw)) {
+    const tasks = (raw as { tasks?: unknown }).tasks;
+    if (Array.isArray(tasks) && tasks.length > limits.maxTasks) {
+      return {
+        reason: 'limits',
+        path: 'tasks',
+        message: `manifest declares ${tasks.length} tasks, above the ceiling maxTasks ${limits.maxTasks}`,
+      };
+    }
+  }
+  return null;
 }
 
 function emptyResult(outcome: SourceSyncOutcome, state: SourceState | null, extra: Partial<SourceSyncResult> = {}): SourceSyncResult {
@@ -296,6 +335,17 @@ function serialize<T>(storage: Storage, key: string, fn: () => Promise<T>): Prom
 }
 
 /**
+ * Shared per-(storage, source) lock (requirements:197 §17): syncSource holds it
+ * for the whole sync; admin API writes (source edit/delete) take the same lock
+ * so a concurrent sync cannot overwrite an operator edit (or revive an
+ * archived source) with a stale snapshot. NON-reentrant: never call something
+ * that itself takes `source:<id>` (e.g. syncSource) from inside the callback.
+ */
+export function withSourceLock<T>(storage: Storage, sourceId: string, fn: () => Promise<T>): Promise<T> {
+  return serialize(storage, `source:${sourceId}`, fn);
+}
+
+/**
  * Sync one source: validate the manifest, apply digest/ceiling/conflict rules,
  * update source state and audit. Serialized per (storage, sourceId) — manual
  * refresh, push and the pull loop all funnel here (task:5791 calls the same).
@@ -374,6 +424,20 @@ async function doSyncSource(storage: Storage, sourceId: string, options: SyncSou
       : {}),
   };
 
+  // 2b. Manifest limits (global ceiling `manifest.maxBytes` / `maxTasks`, §6).
+  const limitIssue = manifestLimitIssue(
+    rawManifest,
+    effectiveManifestLimits(globalCeiling.manifest, sourceCeiling?.manifest),
+  );
+  if (limitIssue) {
+    const lastError = `${limitIssue.reason}: ${limitIssue.path ? `${limitIssue.path}: ` : ''}${limitIssue.message}`;
+    await storage.putSource({ ...source, state: 'invalid', lastError, data: source.data, updatedAt: at });
+    return emptyResult('invalid', 'invalid', {
+      ...(data.lastDigest !== undefined ? { digest: data.lastDigest } : {}),
+      issues: [limitIssue],
+    });
+  }
+
   // 3. Validate (schema/field/runner/refs/duplicate-id/validate-config).
   const validation = validateManifest(rawManifest, {
     sourceType: source.type as ManifestSourceType,
@@ -421,7 +485,7 @@ async function doSyncSource(storage: Storage, sourceId: string, options: SyncSou
   const restored: string[] = [];
   const drifted: string[] = [];
 
-  const ownedBefore = (await storage.listTasks({ limit: 1000 })).filter((t) => t.origin === origin);
+  const ownedBefore = (await listAllTasks(storage)).filter((t) => t.origin === origin);
   const ownedMap = new Map(ownedBefore.map((t) => [t.name, t]));
   const driftRows = await storage.listSourceTaskDrift(source.id);
   const rejectedKeys = new Set(driftRows.map((r) => `${r.taskName}\u0000${r.digest}`));
@@ -900,7 +964,7 @@ export async function deleteSource(
   const at = options.now ?? new Date();
   const actor = options.actor ?? 'operator';
   const origin = `source:${sourceId}`;
-  const tasks = (await storage.listTasks({ limit: 1000 })).filter((t) => t.origin === origin);
+  const tasks = (await listAllTasks(storage)).filter((t) => t.origin === origin);
   const orphanedNames: string[] = [];
   const purged: string[] = [];
 

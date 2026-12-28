@@ -6,7 +6,7 @@
   "description": "Virtualized run log viewer: 10k lines windowed, follow toggle, load more, loading/empty/error states.",
   "dependencies": [
     "@lucide/vue@1.94.0",
-    "@schedjs/ui-headless@1.0.0",
+    "@schedjs/ui-headless@1.0.1",
     "@tanstack/vue-virtual@3.14.3"
   ],
   "peerDependencies": [
@@ -23,5 +23,5 @@
     }
   ],
   "docs": "https://schedjs.github.io/schedjs/docs/ui/run-log",
-  "version": "1.0.0"
+  "version": "1.0.1"
 }

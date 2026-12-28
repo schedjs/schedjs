@@ -1,45 +1,53 @@
 {
-  "count": 5,
+  "count": 6,
   "files": [
     {
       "file": "docs/public/ui/admin/runs-light.png",
       "screen": "runs",
       "theme": "light",
       "width": 1440,
-      "height": 2987,
-      "sha256": "2417d59e39f95bf896f762154e988c9426c6222345f086d2543cf0961a397b4a"
+      "height": 900,
+      "sha256": "c3d4d74749937f5390ece3f87b1d3b2867d2f4cd611920428d472ac70a355548"
     },
     {
       "file": "docs/public/ui/admin/runs-dark.png",
       "screen": "runs",
       "theme": "dark",
       "width": 1440,
-      "height": 2987,
-      "sha256": "80f2a111f6c2868f042840871f3f197ffa0c6ca807188bcab470c1b6daf407df"
+      "height": 900,
+      "sha256": "6d08f9a766b251a175eeb992e69fabbfe74c2c901f91329bd639e5d70472ef93"
     },
     {
       "file": "docs/public/ui/admin/run-log-light.png",
       "screen": "run-log",
       "theme": "light",
       "width": 1440,
-      "height": 3343,
-      "sha256": "6bce3191325b2bef1b2ce9b315543665ab83221c96f0ade18e413e1a73a04d9a"
+      "height": 1156,
+      "sha256": "76c8b5f6b87d438a8f3a4d69fe7cfefa50a1c60278e2338003df53101e855fde"
     },
     {
       "file": "docs/public/ui/admin/queue-paused-light.png",
       "screen": "queue-paused",
       "theme": "light",
       "width": 1440,
-      "height": 2987,
-      "sha256": "1589c4ea9756dadfe59cf15b94bc2658710afd5c132a9bcdf216835bea6a0756"
+      "height": 900,
+      "sha256": "895542164720ab1b049d6b05300050697fb1fb5d6a0217a1a0a13510c5e58278"
     },
     {
       "file": "docs/public/ui/admin/cron-preview-light.png",
       "screen": "cron-preview",
       "theme": "light",
       "width": 1440,
-      "height": 2987,
-      "sha256": "dbc007d00bda5e05fcf242d0a73690900f190454b2a70aacfa283444aa77aba3"
+      "height": 900,
+      "sha256": "fae777b1a5352a655ec03bd1a4c4fa6e57364e62a589c1a409911b96e6508634"
+    },
+    {
+      "file": "docs/public/ui/admin/sources-light.png",
+      "screen": "sources",
+      "theme": "light",
+      "width": 1440,
+      "height": 900,
+      "sha256": "acf57dc4a29865c25c825ce0394d62ecaf02e0ec8616ee5009d0991201c53991"
     }
   ]
 }

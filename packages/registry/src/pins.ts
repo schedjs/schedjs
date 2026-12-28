@@ -1,7 +1,7 @@
 /** Normative pin list — requirements:166 §8 (single source of truth for manifest validation). */
 export const UI_SDK_VERSION = '0.1.0-beta.25';
-export const UI_HEADLESS_VERSION = '1.0.0';
-export const REGISTRY_VERSION = '1.0.0';
+export const UI_HEADLESS_VERSION = '1.0.1';
+export const REGISTRY_VERSION = '1.0.1';
 export const REGISTRY_BASE_URL = 'https://schedjs.github.io/schedjs/ui/r';
 export const DOCS_BASE_URL = 'https://schedjs.github.io/schedjs/docs/ui';
 

@@ -1,6 +1,6 @@
 {
   "name": "@schedjs/core",
-  "version": "0.63.1",
+  "version": "0.64.0",
   "description": "Cron done right — queue-based scheduler engine for Node.js: cron-parser, retries with backoff, idempotent runId, cancellation, pluggable storage",
   "type": "module",
   "main": "./dist/index.js",

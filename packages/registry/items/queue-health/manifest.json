@@ -4,12 +4,12 @@
   "title": "Queue health",
   "description": "Queue state panel: active/queued/concurrency, paused badge, progress stripe, pause/resume callbacks, loading/empty/error/disabled states.",
   "docs": "https://schedjs.github.io/schedjs/docs/ui/queue-health",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "records": {
     "react": {
       "dependencies": [
         "lucide-react@1.94.0",
-        "@schedjs/ui-headless@1.0.0"
+        "@schedjs/ui-headless@1.0.1"
       ],
       "peerDependencies": [
         "@ui-sdk/core@0.1.0-beta.25",
@@ -26,7 +26,7 @@
     "vue": {
       "dependencies": [
         "@lucide/vue@1.94.0",
-        "@schedjs/ui-headless@1.0.0"
+        "@schedjs/ui-headless@1.0.1"
       ],
       "peerDependencies": [
         "@ui-sdk/core@0.1.0-beta.25",

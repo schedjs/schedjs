@@ -1005,7 +1005,15 @@ logged as `WARN policy-drift: …` and surfaced as the `policy-drift` flag
         { maxBytes?, maxTasks? }
       </code>
       
-       — manifest limits
+       — manifest limits, enforced on every source sync (over-limit → <code>
+        state=invalid
+      </code>
+      
+      , <code>
+        reason=limits
+      </code>
+      
+      , previous good manifest stays); a source ceiling may set tighter limits (subset of global)
     </td>
   </tr>
   
@@ -1019,7 +1027,19 @@ logged as `WARN policy-drift: …` and surfaced as the `policy-drift` flag
         maxParallelRuns
       </code>
       
-      , <code>
+       (cap on in-flight runs of the source's tasks), <code>
+        manifest
+      </code>
+      
+       (tighter <code>
+        maxBytes
+      </code>
+      
+      /<code>
+        maxTasks
+      </code>
+      
+      ), <code>
         timeoutMsCeiling
       </code>
       
@@ -1034,6 +1054,12 @@ logged as `WARN policy-drift: …` and surfaced as the `policy-drift` flag
       , <code>
         secretsAllowlist
       </code>
+      
+      ; <code>
+        runners
+      </code>
+      
+       keys must belong to the source type's matrix
     </td>
   </tr>
 </tbody>

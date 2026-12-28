@@ -9,6 +9,7 @@ import {
   globalChangeConflicts,
   policyDrift,
   sourceCeilingViolations,
+  effectiveManifestLimits,
   validateGlobalCeiling,
   validateSourceCeiling,
 } from '../src/policy.js';
@@ -88,6 +89,23 @@ describe('policy — source subset of global (AC6)', () => {
     );
     expect(sourceCeilingViolations({ runners: { docker: ['alpine:3', 'node:20'] } }, global)).toEqual([]);
     expect(sourceCeilingViolations({ runners: { mcp: ['srv:write'] } }, global)[0]).toMatch(/mcp/);
+  });
+
+  it('effectiveManifestLimits: source limit when set, global otherwise, and the tighter wins (fail closed)', () => {
+    expect(effectiveManifestLimits(undefined, undefined)).toBeUndefined();
+    expect(effectiveManifestLimits({ maxTasks: 5 }, undefined)).toEqual({ maxTasks: 5 });
+    expect(effectiveManifestLimits(undefined, { maxTasks: 3 })).toEqual({ maxTasks: 3 });
+    expect(effectiveManifestLimits({ maxTasks: 5 }, { maxTasks: 2 })).toEqual({ maxTasks: 2 });
+    // a bad row (source limit above global) must not loosen the global ceiling
+    expect(effectiveManifestLimits({ maxTasks: 5 }, { maxTasks: 9 })).toEqual({ maxTasks: 5 });
+    expect(effectiveManifestLimits({ maxBytes: 100 }, { maxTasks: 2 })).toEqual({ maxBytes: 100, maxTasks: 2 });
+  });
+
+  it('source manifest limits must be a subset of the global manifest limits (source ⊆ global)', () => {
+    expect(sourceCeilingViolations({ manifest: { maxTasks: 3 } }, { manifest: { maxTasks: 5 } })).toEqual([]);
+    expect(sourceCeilingViolations({ manifest: { maxBytes: 500 } }, { manifest: { maxTasks: 5 } })).toEqual([]);
+    expect(sourceCeilingViolations({ manifest: { maxTasks: 9 } }, { manifest: { maxTasks: 5 } })[0]).toMatch(/maxTasks/);
+    expect(sourceCeilingViolations({ manifest: { maxBytes: 999 } }, { manifest: { maxBytes: 100 } })[0]).toMatch(/maxBytes/);
   });
 
   it('global with no ceiling for a runner allows any source restriction for it', () => {

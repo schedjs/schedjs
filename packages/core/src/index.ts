@@ -59,6 +59,7 @@ export {
   revokeSourceToken,
   syncSource,
   unpinSourceTask,
+  withSourceLock,
 } from './sources.js';
 export type {
   SourceActionOptions,
@@ -134,6 +135,7 @@ export { resolveSchedulePolicy } from './policy.js';
 export {
   GLOBAL_POLICY_ID,
   ceilingViolation,
+  effectiveManifestLimits,
   ensurePolicyInitialized,
   globalCeilingFromRunners,
   globalChangeConflicts,

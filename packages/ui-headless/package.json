@@ -1,6 +1,6 @@
 {
   "name": "@schedjs/ui-headless",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Headless sched UI domain layer — run statuses, cron math, formatting (framework-free, shared by @schedjs/ui registry items)",
   "type": "module",
   "main": "./dist/index.js",

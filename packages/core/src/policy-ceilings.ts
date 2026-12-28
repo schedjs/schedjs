@@ -7,6 +7,7 @@
  * divergence is reported as policy-drift (WARN + API/UI flag).
  */
 import { dockerToolAllowed, isSubsetOf, matchesPattern, mcpToolAllowed } from './allowlist.js';
+import { runnersForSourceType } from './manifest.js';
 import type { Storage } from './storage.js';
 import type { RunnerCeilings } from './tasks-json.js';
 
@@ -39,6 +40,8 @@ export interface GlobalCeiling {
 export interface SourceCeiling {
   runners?: Record<string, string[]>;
   maxParallelRuns?: number;
+  /** Per-source manifest limits (must not exceed the global `manifest` limits). */
+  manifest?: ManifestLimits;
   /** Upper bound for a manifest task's `timeoutMs` (any positive value or -1 exceeds it). */
   timeoutMsCeiling?: number;
   /** Pull interval (ms) for this source. */
@@ -112,8 +115,42 @@ export function validateGlobalCeiling(input: unknown): string[] {
   return errs;
 }
 
-/** Shape validation for a source ceiling; returns a list of problems. */
-export function validateSourceCeiling(input: unknown): string[] {
+/**
+ * Effective manifest limits for one source: per key the tighter of the source
+ * and global values (a source limit above the global one — bad write, legacy
+ * row — must never loosen the global ceiling: fail closed).
+ */
+export function effectiveManifestLimits(
+  global: ManifestLimits | undefined,
+  source: ManifestLimits | undefined,
+): ManifestLimits | undefined {
+  if (!global && !source) return undefined;
+  const out: ManifestLimits = {};
+  const minOf = (a: number | undefined, b: number | undefined): number | undefined =>
+    a === undefined ? b : b === undefined ? a : Math.min(a, b);
+  // fail closed: a source limit above the global one (bad write / legacy row)
+  // must not loosen the global ceiling — take the tighter value.
+  const maxBytes = minOf(source?.maxBytes, global?.maxBytes);
+  const maxTasks = minOf(source?.maxTasks, global?.maxTasks);
+  if (maxBytes !== undefined) out.maxBytes = maxBytes;
+  if (maxTasks !== undefined) out.maxTasks = maxTasks;
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/** Source ceiling stored inside a source record's `data.ceiling` (shape-guarded). */
+export function sourceCeilingOfData(data: unknown): SourceCeiling | undefined {
+  if (data === null || typeof data !== 'object' || Array.isArray(data)) return undefined;
+  const c = (data as { ceiling?: unknown }).ceiling;
+  if (c === null || typeof c !== 'object' || Array.isArray(c)) return undefined;
+  return c as SourceCeiling;
+}
+
+/**
+ * Shape validation for a source ceiling; returns a list of problems.
+ * With `sourceType` given, `runners` keys must be runners of that source
+ * type's matrix (requirements:197 §6: «раннеры из матрицы типа»).
+ */
+export function validateSourceCeiling(input: unknown, sourceType?: string): string[] {
   const errs: string[] = [];
   if (input === null || typeof input !== 'object' || Array.isArray(input)) return ['source ceiling must be an object'];
   const src = input as SourceCeiling;
@@ -121,8 +158,22 @@ export function validateSourceCeiling(input: unknown): string[] {
     if (src.runners === null || typeof src.runners !== 'object' || Array.isArray(src.runners)) {
       errs.push('runners must be an object of string arrays');
     } else {
+      const allowedRunners = sourceType !== undefined ? runnersForSourceType(sourceType) : undefined;
       for (const [name, tools] of Object.entries(src.runners)) {
         if (!isStringArray(tools)) errs.push(`runners.${name} must be an array of non-empty strings`);
+        else if (allowedRunners && !allowedRunners.includes(name)) {
+          errs.push(`runners.${name} is not a runner of source type '${sourceType}' (expected ${allowedRunners.join('|')})`);
+        }
+      }
+    }
+  }
+  if (src.manifest !== undefined) {
+    if (src.manifest === null || typeof src.manifest !== 'object' || Array.isArray(src.manifest)) {
+      errs.push('manifest must be an object');
+    } else {
+      for (const key of ['maxBytes', 'maxTasks'] as const) {
+        const v = src.manifest[key];
+        if (v !== undefined && (!Number.isInteger(v) || v <= 0)) errs.push(`manifest.${key} must be a positive integer`);
       }
     }
   }
@@ -196,6 +247,13 @@ export function sourceCeilingViolations(source: SourceCeiling, global: GlobalCei
   for (const name of source.secretsAllowlist ?? []) {
     if (!secretNameAllowed(name, global.secrets)) {
       violations.push(`secretsAllowlist: '${name}' is outside the global secrets ceiling`);
+    }
+  }
+  for (const key of ['maxBytes', 'maxTasks'] as const) {
+    const src = source.manifest?.[key];
+    const glob = global.manifest?.[key];
+    if (src !== undefined && glob !== undefined && src > glob) {
+      violations.push(`manifest.${key}: ${src} exceeds the global manifest.${key} ${glob}`);
     }
   }
   return violations;

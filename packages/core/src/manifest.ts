@@ -31,7 +31,7 @@ export const MANIFEST_REF_PLACEHOLDER = 'https://secret-placeholder.invalid';
 
 export type ManifestSourceType = 'http' | 'docker' | 'process' | 'ssh' | 'internal' | 'mcp';
 
-export type ManifestReason = 'schema' | 'field' | 'runner' | 'refs' | 'duplicate-id' | 'validate-config';
+export type ManifestReason = 'schema' | 'field' | 'runner' | 'refs' | 'duplicate-id' | 'validate-config' | 'limits';
 
 export interface ManifestIssue {
   reason: ManifestReason;
@@ -93,6 +93,11 @@ const RUNNER_MATRIX: Record<ManifestSourceType, string[]> = {
   internal: ['internal'],
   mcp: ['mcp'],
 };
+
+/** Runners a manifest of the given source type may declare (matrix; undefined = unknown type). */
+export function runnersForSourceType(sourceType: string): string[] | undefined {
+  return Object.hasOwn(RUNNER_MATRIX, sourceType) ? RUNNER_MATRIX[sourceType as ManifestSourceType] : undefined;
+}
 
 const TOP_LEVEL_FIELDS = new Set(['schema', 'title', 'description', 'tasks']);
 

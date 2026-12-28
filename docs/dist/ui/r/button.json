@@ -6,7 +6,7 @@
   "description": "Button with variants, sizes and pending state, on @ui-sdk/core button.",
   "dependencies": [
     "lucide-react@1.94.0",
-    "@schedjs/ui-headless@1.0.0"
+    "@schedjs/ui-headless@1.0.1"
   ],
   "peerDependencies": [
     "@ui-sdk/core@0.1.0-beta.25",
@@ -22,5 +22,5 @@
     }
   ],
   "docs": "https://schedjs.github.io/schedjs/docs/ui/button",
-  "version": "1.0.0"
+  "version": "1.0.1"
 }

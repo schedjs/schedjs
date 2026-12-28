@@ -6,7 +6,7 @@
   "description": "Upcoming run times for a cron expression in a timezone, with loading, empty and error states.",
   "dependencies": [
     "@lucide/vue@1.94.0",
-    "@schedjs/ui-headless@1.0.0",
+    "@schedjs/ui-headless@1.0.1",
     "cron-parser@5.10.0"
   ],
   "peerDependencies": [
@@ -23,5 +23,5 @@
     }
   ],
   "docs": "https://schedjs.github.io/schedjs/docs/ui/upcoming-runs",
-  "version": "1.0.0"
+  "version": "1.0.1"
 }

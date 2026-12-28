@@ -328,6 +328,40 @@ describe('source sync engine (task:5788)', () => {
     expect(again.outcome).toBe('applied'); // not a no-op while skipped errors exist
   });
 
+  it('manifest limits (global ceiling manifest.maxTasks / maxBytes): over-limit manifest is invalid, previous good manifest stays, transport counter untouched', async () => {
+    const storage = new CountingStorage();
+    await seedSource(storage);
+    await storage.putPolicy({ id: GLOBAL_POLICY_ID, data: { manifest: { maxTasks: 2, maxBytes: 20_000 } } });
+
+    // first manifest is inside the limits → imported
+    const good = manifest([task({ id: 'a' }), task({ id: 'b' })]);
+    const first = await syncSource(storage, 'src1', { manifest: good, now: () => NOW });
+    expect(first.outcome).toBe('applied');
+    expect(first.applied.created).toEqual(['src1:a', 'src1:b']);
+
+    // too many tasks → state=invalid, reason=limits, previous manifest/tasks stay
+    const tooMany = manifest([task({ id: 'a' }), task({ id: 'b' }), task({ id: 'c' })]);
+    const over = await syncSource(storage, 'src1', { manifest: tooMany, now: () => NOW });
+    expect(over.outcome).toBe('invalid');
+    expect(over.issues[0]).toMatchObject({ reason: 'limits' });
+    const src = (await storage.getSource('src1'))!;
+    expect(src.state).toBe('invalid');
+    expect(src.lastError).toMatch(/limits/);
+    expect(src.data.transportFailures ?? 0).toBe(0);
+    expect(src.data.lastDigest).toBe(first.digest);
+    expect(await storage.getTask('src1:c')).toBeNull();
+    expect(await storage.getTask('src1:a')).not.toBeNull();
+
+    // too large (maxBytes) → invalid too
+    await storage.putPolicy({ id: GLOBAL_POLICY_ID, data: { manifest: { maxBytes: 120 } } });
+    const huge = manifest([task({ id: 'big', description: 'x'.repeat(500) })]);
+    const big = await syncSource(storage, 'src1', { manifest: huge, now: () => NOW });
+    expect(big.outcome).toBe('invalid');
+    expect(big.issues[0]).toMatchObject({ reason: 'limits' });
+    expect(big.issues[0]!.message).toMatch(/maxBytes/);
+    expect((await storage.getSource('src1'))!.data.transportFailures ?? 0).toBe(0);
+  });
+
   it('ceiling violation against the GLOBAL policy also blocks the import', async () => {
     const storage = new CountingStorage();
     await seedSource(storage);
@@ -338,6 +372,53 @@ describe('source sync engine (task:5788)', () => {
     });
     expect(res.errors[0]).toMatchObject({ taskId: 't1', reason: 'ceiling' });
     expect(await storage.getTask('src1:t1')).toBeNull();
+  });
+
+  it('orphan sweep is not capped at 1000 tasks (source task past the first page still becomes orphaned)', async () => {
+    const storage = new CountingStorage();
+    await seedSource(storage);
+    // 1001 foreign tasks sort before 'src1:t1' — the source task lives past the first listTasks page
+    for (let i = 0; i < 1001; i++) {
+      const name = `a-${String(i).padStart(4, '0')}`;
+      await storage.upsertTask(
+        toTasks([{ name, runner: 'http', config: { url: 'https://manual.example/run' } }], NOW)[0]!,
+      );
+    }
+    const first = await syncSource(storage, 'src1', { manifest: manifest([task({ id: 't1' })]), now: () => NOW });
+    expect(first.applied.created).toEqual(['src1:t1']);
+
+    // the task disappears from the manifest → orphaned even though it is past the 1000-row page
+    const second = await syncSource(storage, 'src1', { manifest: manifest([]), now: () => NOW });
+    expect(second.orphaned).toEqual(['src1:t1']);
+    expect((await storage.getTask('src1:t1'))!.meta?.orphaned).toBe(true);
+  });
+
+  it('source-level manifest limits (source.data.ceiling.manifest) apply on sync and cap below the global ones', async () => {
+    const storage = new CountingStorage();
+    await seedSource(storage, { data: { url: 'https://manifest.example/v1.json', ceiling: { manifest: { maxTasks: 1 } } } });
+    await storage.putPolicy({ id: GLOBAL_POLICY_ID, data: { manifest: { maxTasks: 5 } } });
+    const two = await syncSource(storage, 'src1', {
+      manifest: manifest([task({ id: 'a' }), task({ id: 'b' })]),
+      now: () => NOW,
+    });
+    expect(two.outcome).toBe('invalid');
+    expect(two.issues[0]).toMatchObject({ reason: 'limits' });
+    expect(two.issues[0]!.message).toMatch(/maxTasks 1/);
+    const one = await syncSource(storage, 'src1', { manifest: manifest([task({ id: 'a' })]), now: () => NOW });
+    expect(one.outcome).toBe('applied');
+  });
+
+  it('source-level manifest limit works even when the global policy sets no manifest limits', async () => {
+    const storage = new CountingStorage();
+    await seedSource(storage, { data: { url: 'https://manifest.example/v1.json', ceiling: { manifest: { maxTasks: 1 } } } });
+    const two = await syncSource(storage, 'src1', {
+      manifest: manifest([task({ id: 'a' }), task({ id: 'b' })]),
+      now: () => NOW,
+    });
+    expect(two.outcome).toBe('invalid');
+    expect(two.issues[0]).toMatchObject({ reason: 'limits' });
+    const one = await syncSource(storage, 'src1', { manifest: manifest([task({ id: 'a' })]), now: () => NOW });
+    expect(one.outcome).toBe('applied');
   });
 
   it('name conflict with a foreign origin never overwrites the existing task', async () => {

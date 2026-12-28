@@ -46,7 +46,7 @@ bunx shadcn@latest add https://schedjs.github.io/schedjs/ui/r/vue/time-input.jso
 
 **Adds:** `components/ui/time-input.tsx` (React), `components/ui/time-input.vue` (Vue).
 
-**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.0` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.0` in `dependencies`.
+**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.1` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.1` in `dependencies`.
 
 ## Usage
 
@@ -123,7 +123,7 @@ React frame (1280): `docs/public/ui/time-input-react.png`. Frame manifest: `docs
 
 ## Changelog
 
-- `1.0.0` — first publication of the item.
+- `1.0.1` — first publication of the item.
 
 ## FAQ
 

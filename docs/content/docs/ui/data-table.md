@@ -46,7 +46,7 @@ bunx shadcn@latest add https://schedjs.github.io/schedjs/ui/r/vue/data-table.jso
 
 **Adds:** `components/ui/data-table.tsx` (React), `components/ui/data-table.vue` (Vue).
 
-**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.0`, `@tanstack/react-table@9.0.0` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.0`, `@tanstack/vue-table@9.0.0` in `dependencies`.
+**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.1`, `@tanstack/react-table@9.0.0` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.1`, `@tanstack/vue-table@9.0.0` in `dependencies`.
 
 ## Usage
 
@@ -158,7 +158,7 @@ React frame (1280): `docs/public/ui/data-table-react.png`. Frame manifest: `docs
 
 ## Changelog
 
-- `1.0.0` — first publication of the item.
+- `1.0.1` — first publication of the item.
 
 ## FAQ
 

@@ -15,7 +15,7 @@ import { createReadStream, existsSync, mkdirSync, readFileSync, statSync, writeF
 import { dirname, extname, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { withChrome, newPage } from './ui-gate/cdp.mjs';
-import { axeViolations } from './ui-gate/checks.mjs';
+import { axeViolations, contrastViolations } from './ui-gate/checks.mjs';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const adminDist = join(repoRoot, 'apps/admin/dist');
@@ -254,12 +254,20 @@ const SCENARIOS = [
     },
   },
   {
+    // /schedules/:id — rule edit + cron preview (the cron field lives on the detail screen)
     name: 'cron-preview',
     theme: 'light',
-    setup: async (page) => {
-      await page.eval(`document.querySelector('button[aria-pressed]')?.click()`);
-      await waitText(page, 'Cron expression');
-    },
+    path: '/schedules/s1',
+    waitFor: `document.body.innerText.includes('Cron expression')`,
+    setup: async () => {},
+  },
+  {
+    // Configure → Sources: list carries state/degraded/lastError/policy-drift + origin badges
+    name: 'sources',
+    theme: 'light',
+    path: '/sources',
+    waitFor: `document.body.innerText.includes('catalog') && document.body.innerText.includes('degraded')`,
+    setup: async () => {},
   },
 ];
 
@@ -285,8 +293,10 @@ async function browserGate(base) {
     for (const scenario of SCENARIOS) {
       const page = await newPage(cdp);
       await page.setViewport(1440, 900);
-      await page.goto(`${base}/?api=/api&refresh=0`, {
-        waitFor: `document.querySelector('[data-slot="table"] tbody tr') && document.body.innerText.includes('nightly-backup')`,
+      await page.goto(`${base}${scenario.path ?? '/'}?api=/api&refresh=0`, {
+        waitFor:
+          scenario.waitFor ??
+          `document.querySelector('[data-slot="table"] tbody tr') && document.body.innerText.includes('nightly-backup')`,
       });
       await scenario.setup(page);
       await new Promise((r) => setTimeout(r, 150));
@@ -294,7 +304,13 @@ async function browserGate(base) {
       for (const v of axe) {
         fail(`axe ${scenario.name}/${scenario.theme}: ${v.id} (${v.count}x, ${v.impact}) ${v.help} — ${JSON.stringify(v.nodes[0]?.target)} ${v.nodes[0]?.html ?? ''}`);
       }
-      note(`browser ${scenario.name}/${scenario.theme}: axe ${axe.length} violations`);
+      const contrast = await contrastViolations(page, '#root');
+      for (const violation of contrast.violations.slice(0, 8)) {
+        fail(
+          `contrast ${scenario.name}/${scenario.theme}: ${violation.target} "${violation.text}" ${violation.ratio} < ${violation.required} (${violation.color} on ${violation.backgrounds.join(' over ')})`,
+        );
+      }
+      note(`browser ${scenario.name}/${scenario.theme}: axe ${axe.length} violations, contrast ${contrast.checked} samples / ${contrast.violations.length} violations`);
       if (update) {
         const png = await page.screenshot({ fullPage: true });
         const rel = `docs/public/ui/admin/${scenario.name}-${scenario.theme}.png`;

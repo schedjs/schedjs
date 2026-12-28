@@ -4,12 +4,12 @@
   "title": "Data table",
   "description": "Server-mode data table on TanStack Table v9 headless with ui-sdk DOM: pagination, sorting, filtering, row selection, row expand and column visibility.",
   "docs": "https://schedjs.github.io/schedjs/docs/ui/data-table",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "records": {
     "react": {
       "dependencies": [
         "lucide-react@1.94.0",
-        "@schedjs/ui-headless@1.0.0",
+        "@schedjs/ui-headless@1.0.1",
         "@tanstack/react-table@9.0.0"
       ],
       "peerDependencies": [
@@ -27,7 +27,7 @@
     "vue": {
       "dependencies": [
         "@lucide/vue@1.94.0",
-        "@schedjs/ui-headless@1.0.0",
+        "@schedjs/ui-headless@1.0.1",
         "@tanstack/vue-table@9.0.0"
       ],
       "peerDependencies": [

@@ -41,6 +41,7 @@ import {
   unpinSourceTask,
   validateGlobalCeiling,
   validateSourceCeiling,
+  withSourceLock,
 } from '@schedjs/core';
 import type {
   GlobalCeiling,
@@ -208,6 +209,28 @@ export interface AdminAuthConfig {
    * for the Secure cookie flag and the CSRF expected origin (scheme://host).
    */
   proxyTls?: boolean;
+}
+
+/**
+ * Per-storage write mutex for policy/source writes (requirements:197 §17):
+ * the `source ⊆ global` invariant is a read-check-write pair (list sources /
+ * read global → validate → write). Serializing those writes keeps the check
+ * and the write one unit within this process (the daemon owns its storage;
+ * MCP and UI go through this same API).
+ */
+const policyWriteChains = new WeakMap<object, Promise<unknown>>();
+
+function withPolicyWriteLock<T>(storage: object, fn: () => Promise<T>): Promise<T> {
+  const prev = policyWriteChains.get(storage) ?? Promise.resolve();
+  const run = prev.then(fn, fn);
+  policyWriteChains.set(
+    storage,
+    run.then(
+      () => undefined,
+      () => undefined,
+    ),
+  );
+  return run;
 }
 
 export interface AdminApiOptions {
@@ -1141,20 +1164,24 @@ export function createAdminApi(options: AdminApiOptions): AdminApi {
         }
         if (method === 'POST') {
           const body = await readJsonObject(req);
+          return await withPolicyWriteLock(storage, async () => {
           const id = body.id;
           if (typeof id !== 'string' || id.length === 0) throw new HttpError(400, 'id is required');
           if (!isSourceType(body.type)) throw new HttpError(400, 'type must be http|docker|process|ssh|mcp|internal');
           const data = body.data === undefined ? {} : body.data;
           if (typeof data !== 'object' || data === null || Array.isArray(data)) throw new HttpError(400, 'data must be an object');
           let ceiling: SourceCeiling | undefined;
-          if (body.ceiling !== undefined) {
-            const issues = validateSourceCeiling(body.ceiling);
+          // Ceiling may arrive top-level (`ceiling`) or inside `data.ceiling`
+          // (canonical storage slot) — both are checked against the global ceiling.
+          const rawCeiling = body.ceiling !== undefined ? body.ceiling : (data as Record<string, unknown>).ceiling;
+          if (rawCeiling !== undefined) {
+            const issues = validateSourceCeiling(rawCeiling, body.type as string);
             if (issues.length > 0) throw new HttpError(400, `invalid ceiling: ${issues.join('; ')}`);
-            const violations = sourceCeilingViolations(body.ceiling as SourceCeiling, await readGlobalCeiling());
+            const violations = sourceCeilingViolations(rawCeiling as SourceCeiling, await readGlobalCeiling());
             if (violations.length > 0) {
               return json(res, 409, { error: 'policy-conflict', conflicts: [id], violations });
             }
-            ceiling = body.ceiling as SourceCeiling;
+            ceiling = rawCeiling as SourceCeiling;
           }
           try {
             const created = await createSource(
@@ -1174,6 +1201,7 @@ export function createAdminApi(options: AdminApiOptions): AdminApi {
             if (err instanceof SourceConflictError) throw new HttpError(409, err.message);
             throw err;
           }
+          });
           return;
         }
         return json(res, 405, { error: 'method not allowed' });
@@ -1228,6 +1256,7 @@ export function createAdminApi(options: AdminApiOptions): AdminApi {
         }
         if (method === 'PUT') {
           const body = await readJsonObject(req);
+          return await withPolicyWriteLock(storage, async () => {
           if (body.global === undefined) throw new HttpError(400, 'expected body { global: <ceiling> }');
           const next = body.global;
           const issues = validateGlobalCeiling(next);
@@ -1260,6 +1289,7 @@ export function createAdminApi(options: AdminApiOptions): AdminApi {
             }),
           });
           json(res, 200, { global: next, drift: await policyDriftFlag() });
+          });
           return;
         }
         return json(res, 405, { error: 'method not allowed' });
@@ -1283,45 +1313,65 @@ export function createAdminApi(options: AdminApiOptions): AdminApi {
             return;
           }
           if (method === 'PATCH' || method === 'PUT') {
-            if (!existing) return json(res, 404, { error: `source ${sourceId} not found` });
             const body = await readJsonObject(req);
-            if (body.id !== undefined && body.id !== sourceId) throw new HttpError(400, 'source id is immutable');
-            let type = existing.type;
-            if (body.type !== undefined) {
-              if (!isSourceType(body.type)) throw new HttpError(400, 'type must be http|docker|process|ssh|mcp|internal');
-              type = body.type;
-            }
-            const nextData: Record<string, unknown> = { ...existing.data };
-            if (body.data !== undefined) {
-              if (typeof body.data !== 'object' || body.data === null || Array.isArray(body.data)) {
-                throw new HttpError(400, 'data must be an object');
-              }
-              // shallow merge keeps ceilings and sync state (lastManifest/lastDigest)
-              Object.assign(nextData, body.data as Record<string, unknown>);
-            }
-            if (body.ceiling === null) {
-              delete nextData.ceiling;
-            } else if (body.ceiling !== undefined) {
-              const issues = validateSourceCeiling(body.ceiling);
-              if (issues.length > 0) throw new HttpError(400, `invalid ceiling: ${issues.join('; ')}`);
-              const violations = sourceCeilingViolations(body.ceiling as SourceCeiling, await readGlobalCeiling());
-              if (violations.length > 0) {
-                return json(res, 409, { error: 'policy-conflict', conflicts: [sourceId], violations });
-              }
-              nextData.ceiling = body.ceiling;
-            }
-            const updated: SourceRecord = { ...existing, type, data: nextData, updatedAt: clock() };
-            await storage.putSource(updated);
-            await storage.appendAudit({ action: 'source.updated', actor: 'operator', sourceId, detail: JSON.stringify({}) });
-            json(res, 200, { source: await sourceView(updated) });
-            return;
+            // Lock order: per-source first, then policy — a slow sync holding the
+            // source lock must not block writes to other sources/policy.
+            return await withSourceLock(storage, sourceId, async () => {
+              return await withPolicyWriteLock(storage, async () => {
+                const cur = await storage.getSource(sourceId);
+                if (!cur) return json(res, 404, { error: `source ${sourceId} not found` });
+                if (body.id !== undefined && body.id !== sourceId) throw new HttpError(400, 'source id is immutable');
+                let type = cur.type;
+                if (body.type !== undefined) {
+                  if (!isSourceType(body.type)) throw new HttpError(400, 'type must be http|docker|process|ssh|mcp|internal');
+                  type = body.type;
+                }
+                const nextData: Record<string, unknown> = { ...cur.data };
+                if (body.data !== undefined) {
+                  if (typeof body.data !== 'object' || body.data === null || Array.isArray(body.data)) {
+                    throw new HttpError(400, 'data must be an object');
+                  }
+                  // shallow merge keeps ceilings and sync state (lastManifest/lastDigest)
+                  Object.assign(nextData, body.data as Record<string, unknown>);
+                }
+                if (body.ceiling === null) {
+                  delete nextData.ceiling;
+                } else if (body.ceiling !== undefined) {
+                  nextData.ceiling = body.ceiling;
+                } else if (body.data !== undefined && 'ceiling' in (body.data as Record<string, unknown>)) {
+                  const dataCeiling = (body.data as Record<string, unknown>).ceiling;
+                  if (dataCeiling === null) delete nextData.ceiling;
+                }
+                // The ceiling that ends up stored (new, kept or smuggled through
+                // data.ceiling) must still fit the source type's runner matrix and
+                // the global ceiling — including when only `type` changed.
+                if (nextData.ceiling !== undefined) {
+                  const issues = validateSourceCeiling(nextData.ceiling, type);
+                  if (issues.length > 0) throw new HttpError(400, `invalid ceiling: ${issues.join('; ')}`);
+                  const violations = sourceCeilingViolations(nextData.ceiling as SourceCeiling, await readGlobalCeiling());
+                  if (violations.length > 0) {
+                    return json(res, 409, { error: 'policy-conflict', conflicts: [sourceId], violations });
+                  }
+                }
+                const updated: SourceRecord = { ...cur, type, data: nextData, updatedAt: clock() };
+                await storage.putSource(updated);
+                await storage.appendAudit({ action: 'source.updated', actor: 'operator', sourceId, detail: JSON.stringify({}) });
+                json(res, 200, { source: await sourceView(updated) });
+                return;
+              });
+            });
           }
           if (method === 'DELETE') {
-            if (!existing) return json(res, 404, { error: `source ${sourceId} not found` });
-            const purgeTasks = url.searchParams.get('purgeTasks') === 'true';
-            const out = await deleteSource(storage, sourceId, { purgeTasks, actor: 'operator', now: clock() });
-            json(res, 200, out);
-            return;
+            return await withSourceLock(storage, sourceId, async () => {
+              return await withPolicyWriteLock(storage, async () => {
+                const cur = await storage.getSource(sourceId);
+                if (!cur) return json(res, 404, { error: `source ${sourceId} not found` });
+                const purgeTasks = url.searchParams.get('purgeTasks') === 'true';
+                const out = await deleteSource(storage, sourceId, { purgeTasks, actor: 'operator', now: clock() });
+                json(res, 200, out);
+                return;
+              });
+            });
           }
           return json(res, 405, { error: 'method not allowed' });
         }

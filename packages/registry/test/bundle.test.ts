@@ -328,7 +328,7 @@ export interface CronFieldProps {
   });
 
   it('bundle fails when manifest version differs from the registry package version', () => {
-    const root = makeFixture({ packageVersion: '1.0.1' });
+    const root = makeFixture({ packageVersion: '9.9.9' });
     expect(() => computeBundle({ root })).toThrow(/version/);
   });
 

@@ -6,7 +6,7 @@
   "description": "Trigger tokens list: label/task/created/last used, two-step revoke with confirmation, empty/loading/error states.",
   "dependencies": [
     "@lucide/vue@1.94.0",
-    "@schedjs/ui-headless@1.0.0"
+    "@schedjs/ui-headless@1.0.1"
   ],
   "peerDependencies": [
     "@ui-sdk/core@0.1.0-beta.25",
@@ -22,5 +22,5 @@
     }
   ],
   "docs": "https://schedjs.github.io/schedjs/docs/ui/tokens-list",
-  "version": "1.0.0"
+  "version": "1.0.1"
 }

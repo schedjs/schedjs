@@ -4,6 +4,16 @@ Version history for sched, newest first. Versioning is **per-package** (monorepo
 so each wave lists the version matrix it shipped. The full, commit-level history
 lives in the repository [`CHANGELOG.md`](https://github.com/schedjs/schedjs/blob/main/CHANGELOG.md){rel="&#x22;nofollow&#x22;"}.
 
+## 2026-12-28 — 0.64.0 source ceilings enforced at run, per-source manifest limits (core 0.64.0 / storage-mongo 0.9.2 / storage-mysql 0.9.2 / storage-postgres 0.9.3 / admin-api 0.9.2 / mcp 0.8.2 / ui-headless 1.0.1 / ui 1.2.1 / daemon 0.16.5 / cli 0.4.3)
+
+Source ceilings now hold at dispatch time.
+
+- **`maxParallelRuns`** — caps in-flight (`running`/`queued`) runs of a source's tasks; the next dispatch is a terminal `failed` run with `ceiling: … maxParallelRuns` (no retry, runner not called); a finished run frees the slot.
+- **Manifest limits** — a source may set tighter `ceiling.manifest.maxBytes` / `maxTasks` (subset of the global limits, `409` otherwise); global limits are enforced on every sync (`state=invalid`, `reason=limits`).
+- **Run-start checks** — global ceiling, source ceiling and the source's `secretsAllowlist` apply to every dispatch; runner keys must fit the source type's matrix.
+- **Serialized writes** — policy and source writes validate and write under one lock; `data.ceiling` is validated too.
+- **Other fixes** — orphan sweep pages past 1000 tasks; the Sources screen is covered by the admin UI checks.
+
 ## 2026-12-28 — 0.63.2 filtered run counts with a table prefix (storage-postgres 0.9.2)
 
 - **Filtered run count** — with `tablePrefix` set, the Postgres adapter's `countRuns` now counts rows in the prefixed table; before it queried `task_runs` directly and failed.
@@ -1236,13 +1246,13 @@ file block and the stored policy is
 logged as `WARN policy-drift: …` and surfaced as the `policy-drift` flag
 (`@schedjs/core` → `readPolicyStatus(storage, fileRunners)`), never silently merged.
 
-| Ceiling            | Shape                                                                                                                                                                                         |
-| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `runners.<name>`   | allowedTools patterns (exact or trailing-`*`) — same matcher as before, per runner (`http` matches `config.url`, `docker` image`@`command, `process`/`ssh` command head, `mcp` `server:tool`) |
-| `httpBlockPrivate` | `true` → reject loopback/private/link-local http targets (SSRF guard, opt-in; default `false`)                                                                                                |
-| `secrets`          | `{ pattern?: regex-source, deny?: string[] }` — permitted secret names / always-denied names                                                                                                  |
-| `manifest`         | `{ maxBytes?, maxTasks? }` — manifest limits                                                                                                                                                  |
-| source ceiling     | subset of global + `maxParallelRuns`, `timeoutMsCeiling`, `pullIntervalMs`, `degradedAfter`, `secretsAllowlist`                                                                               |
+| Ceiling            | Shape                                                                                                                                                                                                                                                             |
+| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `runners.<name>`   | allowedTools patterns (exact or trailing-`*`) — same matcher as before, per runner (`http` matches `config.url`, `docker` image`@`command, `process`/`ssh` command head, `mcp` `server:tool`)                                                                     |
+| `httpBlockPrivate` | `true` → reject loopback/private/link-local http targets (SSRF guard, opt-in; default `false`)                                                                                                                                                                    |
+| `secrets`          | `{ pattern?: regex-source, deny?: string[] }` — permitted secret names / always-denied names                                                                                                                                                                      |
+| `manifest`         | `{ maxBytes?, maxTasks? }` — manifest limits, enforced on every source sync (over-limit → `state=invalid`, `reason=limits`, previous good manifest stays); a source ceiling may set tighter limits (subset of global)                                             |
+| source ceiling     | subset of global + `maxParallelRuns` (cap on in-flight runs of the source's tasks), `manifest` (tighter `maxBytes`/`maxTasks`), `timeoutMsCeiling`, `pullIntervalMs`, `degradedAfter`, `secretsAllowlist`; `runners` keys must belong to the source type's matrix |
 
 Enforcement happens at **run start**: a run whose task breaks the ceiling is
 recorded `failed` with `error` starting with `ceiling:` — the runner is never
@@ -6649,7 +6659,8 @@ source type), `inputSchema`, `schedules`, `tz`, `priority`, `retry`,
   diff.
 
 Validation reasons: `schema` | `field` | `runner` | `refs` | `duplicate-id` |
-`validate-config`.
+`validate-config` | `limits` (manifest over the global `manifest.maxBytes` /
+`manifest.maxTasks` ceiling — measured on the manifest JSON / `tasks` length).
 
 ## Transports
 
@@ -6725,18 +6736,25 @@ tasks up again.
 Ceilings are runtime policy in storage, edited without a restart through
 `/api/policy` (global) and `/api/sources` (`ceiling` per source):
 
-| Ceiling                                                                                      | Scope           | What it bounds                                                                                        |
-| -------------------------------------------------------------------------------------------- | --------------- | ----------------------------------------------------------------------------------------------------- |
-| `runners.<name>`                                                                             | global + source | allowedTools patterns (http URL, docker `image@command`, process/ssh command head, mcp `server:tool`) |
-| `httpBlockPrivate`                                                                           | global          | reject private/loopback http targets (SSRF guard)                                                     |
-| `secrets`                                                                                    | global          | `{ pattern?, deny? }` — permitted / always-denied secret names                                        |
-| `manifest`                                                                                   | global          | `{ maxBytes?, maxTasks? }`                                                                            |
-| `maxParallelRuns`, `timeoutMsCeiling`, `pullIntervalMs`, `degradedAfter`, `secretsAllowlist` | source          | per-source runtime limits                                                                             |
+| Ceiling                                                                   | Scope           | What it bounds                                                                                                                                                                                                                                                                |
+| ------------------------------------------------------------------------- | --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `runners.<name>`                                                          | global + source | allowedTools patterns (http URL, docker `image@command`, process/ssh command head, mcp `server:tool`)                                                                                                                                                                         |
+| `httpBlockPrivate`                                                        | global          | reject private/loopback http targets (SSRF guard)                                                                                                                                                                                                                             |
+| `secrets`                                                                 | global          | `{ pattern?, deny? }` — permitted / always-denied secret names                                                                                                                                                                                                                |
+| `manifest`                                                                | global + source | `{ maxBytes?, maxTasks? }` — the global limit applies to every source; a source may set a tighter limit (must be a subset, `409` otherwise)                                                                                                                                   |
+| `timeoutMsCeiling`, `pullIntervalMs`, `degradedAfter`, `secretsAllowlist` | source          | per-source runtime limits (enforced on import and at run start)                                                                                                                                                                                                               |
+| `maxParallelRuns`                                                         | source          | cap on in-flight (`running`/`queued`) runs of the source's tasks, checked at run start (excess dispatch = `failed` run with `ceiling: … maxParallelRuns`); serialized in-process per storage object (another process — daemon + embedded host — on the same DB is not fenced) |
 
 - `source ⊆ global`: creating or updating a source with a ceiling outside the
   global one fails with `409 policy-conflict`; narrowing the global ceiling
   that breaks an existing source fails with `409` listing the conflicting
-  source ids.
+  source ids. `runners` keys must be runners of the source type's matrix
+  (`http` source → `http` only). Policy and source writes are serialized inside
+  the admin API (check + write is one unit), so two concurrent writes cannot
+  slip a source past the invariant.
+- Note: while a previous apply left skipped tasks (ceiling/conflict errors in
+  the sync report), a repeat sync with the same digest is **not** a no-op — it
+  re-applies so a widened ceiling can pick the skipped tasks up.
 - Checks run on **import** (a violating task is skipped and reported in the
   sync result) and at **run start** (a run outside the ceiling fails with
   `error` starting with `ceiling:`, no retry, no source degradation).
@@ -6930,7 +6948,7 @@ Sched registry component `alert` — React and Vue, built on `@ui-sdk/core`.
 
 **Adds:** `components/ui/alert.tsx` (React), `components/ui/alert.vue` (Vue).
 
-**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.0` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.0` in `dependencies`.
+**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.1` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.1` in `dependencies`.
 
 ## Usage
 
@@ -7002,7 +7020,7 @@ React frame (1280): `docs/public/ui/alert-react.png`. Frame manifest: `docs/publ
 
 ## Changelog
 
-- `1.0.0` — first publication of the item.
+- `1.0.1` — first publication of the item.
 
 ## FAQ
 
@@ -7100,7 +7118,7 @@ Sched registry component `badge` — React and Vue, built on `@ui-sdk/core`.
 
 **Adds:** `components/ui/badge.tsx` (React), `components/ui/badge.vue` (Vue).
 
-**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.0` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.0` in `dependencies`.
+**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.1` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.1` in `dependencies`.
 
 ## Usage
 
@@ -7218,7 +7236,7 @@ React frame (1280): `docs/public/ui/badge-react.png`. Frame manifest: `docs/publ
 
 ## Changelog
 
-- `1.0.0` — first publication of the item.
+- `1.0.1` — first publication of the item.
 
 ## FAQ
 
@@ -7316,7 +7334,7 @@ Sched registry component `button` — React and Vue, built on `@ui-sdk/core`.
 
 **Adds:** `components/ui/button.tsx` (React), `components/ui/button.vue` (Vue).
 
-**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.0` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.0` in `dependencies`.
+**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.1` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.1` in `dependencies`.
 
 ## Usage
 
@@ -7404,7 +7422,7 @@ React frame (1280): `docs/public/ui/button-react.png`. Frame manifest: `docs/pub
 
 ## Changelog
 
-- `1.0.0` — first publication of the item.
+- `1.0.1` — first publication of the item.
 
 ## FAQ
 
@@ -7502,7 +7520,7 @@ Sched registry component `card` — React and Vue, built on `@ui-sdk/core`.
 
 **Adds:** `components/ui/card.tsx` (React), `components/ui/card.vue` (Vue).
 
-**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.0` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.0` in `dependencies`.
+**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.1` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.1` in `dependencies`.
 
 ## Usage
 
@@ -7587,7 +7605,7 @@ React frame (1280): `docs/public/ui/card-react.png`. Frame manifest: `docs/publi
 
 ## Changelog
 
-- `1.0.0` — first publication of the item.
+- `1.0.1` — first publication of the item.
 
 ## FAQ
 
@@ -7685,7 +7703,7 @@ Sched registry component `create-dialog` — React and Vue, built on `@ui-sdk/co
 
 **Adds:** `components/ui/create-dialog.tsx` (React), `components/ui/create-dialog.vue` (Vue).
 
-**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.0` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.0` in `dependencies`.
+**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.1` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.1` in `dependencies`.
 
 ## Usage
 
@@ -7764,7 +7782,7 @@ React frame (1280): `docs/public/ui/create-dialog-react.png`. Frame manifest: `d
 
 ## Changelog
 
-- `1.0.0` — first publication of the item.
+- `1.0.1` — first publication of the item.
 
 ## FAQ
 
@@ -7862,7 +7880,7 @@ Sched registry component `cron-field` — React and Vue, built on `@ui-sdk/core`
 
 **Adds:** `components/ui/cron-field.tsx` (React), `components/ui/cron-field.vue` (Vue).
 
-**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.0`, `cron-parser@5.10.0` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.0`, `cron-parser@5.10.0` in `dependencies`.
+**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.1`, `cron-parser@5.10.0` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.1`, `cron-parser@5.10.0` in `dependencies`.
 
 ## Usage
 
@@ -7967,7 +7985,7 @@ React frame (1280): `docs/public/ui/cron-field-react.png`. Frame manifest: `docs
 
 ## Changelog
 
-- `1.0.0` — first publication of the item.
+- `1.0.1` — first publication of the item.
 
 ## FAQ
 
@@ -8065,7 +8083,7 @@ Sched registry component `data-table` — React and Vue, built on `@ui-sdk/core`
 
 **Adds:** `components/ui/data-table.tsx` (React), `components/ui/data-table.vue` (Vue).
 
-**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.0`, `@tanstack/react-table@9.0.0` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.0`, `@tanstack/vue-table@9.0.0` in `dependencies`.
+**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.1`, `@tanstack/react-table@9.0.0` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.1`, `@tanstack/vue-table@9.0.0` in `dependencies`.
 
 ## Usage
 
@@ -8190,7 +8208,7 @@ React frame (1280): `docs/public/ui/data-table-react.png`. Frame manifest: `docs
 
 ## Changelog
 
-- `1.0.0` — first publication of the item.
+- `1.0.1` — first publication of the item.
 
 ## FAQ
 
@@ -8288,7 +8306,7 @@ Sched registry component `date-picker` — React and Vue, built on `@ui-sdk/core
 
 **Adds:** `components/ui/date-picker.tsx` (React), `components/ui/date-picker.vue` (Vue).
 
-**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.0` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.0` in `dependencies`.
+**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.1` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.1` in `dependencies`.
 
 ## Usage
 
@@ -8353,7 +8371,7 @@ React frame (1280): `docs/public/ui/date-picker-react.png`. Frame manifest: `doc
 
 ## Changelog
 
-- `1.0.0` — first publication of the item.
+- `1.0.1` — first publication of the item.
 
 ## FAQ
 
@@ -8451,7 +8469,7 @@ Sched registry component `field` — React and Vue, built on `@ui-sdk/core`.
 
 **Adds:** `components/ui/field.tsx` (React), `components/ui/field.vue` (Vue).
 
-**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.0` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.0` in `dependencies`.
+**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.1` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.1` in `dependencies`.
 
 ## Usage
 
@@ -8537,7 +8555,7 @@ React frame (1280): `docs/public/ui/field-react.png`. Frame manifest: `docs/publ
 
 ## Changelog
 
-- `1.0.0` — first publication of the item.
+- `1.0.1` — first publication of the item.
 
 ## FAQ
 
@@ -8635,7 +8653,7 @@ Sched registry component `input` — React and Vue, built on `@ui-sdk/core`.
 
 **Adds:** `components/ui/input.tsx` (React), `components/ui/input.vue` (Vue).
 
-**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.0` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.0` in `dependencies`.
+**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.1` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.1` in `dependencies`.
 
 ## Usage
 
@@ -8725,7 +8743,7 @@ React frame (1280): `docs/public/ui/input-react.png`. Frame manifest: `docs/publ
 
 ## Changelog
 
-- `1.0.0` — first publication of the item.
+- `1.0.1` — first publication of the item.
 
 ## FAQ
 
@@ -8823,7 +8841,7 @@ Sched registry component `queue-health` — React and Vue, built on `@ui-sdk/cor
 
 **Adds:** `components/ui/queue-health.tsx` (React), `components/ui/queue-health.vue` (Vue).
 
-**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.0` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.0` in `dependencies`.
+**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.1` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.1` in `dependencies`.
 
 ## Usage
 
@@ -8925,7 +8943,7 @@ React frame (1280): `docs/public/ui/queue-health-react.png`. Frame manifest: `do
 
 ## Changelog
 
-- `1.0.0` — first publication of the item.
+- `1.0.1` — first publication of the item.
 
 ## FAQ
 
@@ -9023,7 +9041,7 @@ Sched registry component `run-log` — React and Vue, built on `@ui-sdk/core`.
 
 **Adds:** `components/ui/run-log.tsx` (React), `components/ui/run-log.vue` (Vue).
 
-**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.0`, `@tanstack/react-virtual@3.15.3` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.0`, `@tanstack/vue-virtual@3.14.3` in `dependencies`.
+**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.1`, `@tanstack/react-virtual@3.15.3` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.1`, `@tanstack/vue-virtual@3.14.3` in `dependencies`.
 
 ## Usage
 
@@ -9128,7 +9146,7 @@ React frame (1280): `docs/public/ui/run-log-react.png`. Frame manifest: `docs/pu
 
 ## Changelog
 
-- `1.0.0` — first publication of the item.
+- `1.0.1` — first publication of the item.
 
 ## FAQ
 
@@ -9226,7 +9244,7 @@ Sched registry component `run-status` — React and Vue, built on `@ui-sdk/core`
 
 **Adds:** `components/ui/run-status.tsx` (React), `components/ui/run-status.vue` (Vue).
 
-**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.0` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.0` in `dependencies`.
+**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.1` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.1` in `dependencies`.
 
 ## Usage
 
@@ -9360,7 +9378,7 @@ React frame (1280): `docs/public/ui/run-status-react.png`. Frame manifest: `docs
 
 ## Changelog
 
-- `1.0.0` — first publication of the item.
+- `1.0.1` — first publication of the item.
 
 ## FAQ
 
@@ -9458,7 +9476,7 @@ Sched registry component `runs-block` — React and Vue, built on `@ui-sdk/core`
 
 **Adds:** `components/ui/runs-block.tsx` (React), `components/ui/runs-block.vue` (Vue).
 
-**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.0`, `@tanstack/react-table@9.0.0` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.0`, `@tanstack/vue-table@9.0.0` in `dependencies`.
+**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.1`, `@tanstack/react-table@9.0.0` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.1`, `@tanstack/vue-table@9.0.0` in `dependencies`.
 
 ## Usage
 
@@ -9555,7 +9573,7 @@ React frame (1280): `docs/public/ui/runs-block-react.png`. Frame manifest: `docs
 
 ## Changelog
 
-- `1.0.0` — first publication of the item.
+- `1.0.1` — first publication of the item.
 
 ## FAQ
 
@@ -9653,7 +9671,7 @@ Sched registry component `schedule-form` — React and Vue, built on `@ui-sdk/co
 
 **Adds:** `components/ui/schedule-form.tsx` (React), `components/ui/schedule-form.vue` (Vue).
 
-**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.0`, `cron-parser@5.10.0` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.0`, `cron-parser@5.10.0` in `dependencies`.
+**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.1`, `cron-parser@5.10.0` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.1`, `cron-parser@5.10.0` in `dependencies`.
 
 ## Usage
 
@@ -9743,7 +9761,7 @@ React frame (1280): `docs/public/ui/schedule-form-react.png`. Frame manifest: `d
 
 ## Changelog
 
-- `1.0.0` — first publication of the item.
+- `1.0.1` — first publication of the item.
 
 ## FAQ
 
@@ -9841,7 +9859,7 @@ Sched registry component `segmented-control` — React and Vue, built on `@ui-sd
 
 **Adds:** `components/ui/segmented-control.tsx` (React), `components/ui/segmented-control.vue` (Vue).
 
-**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.0` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.0` in `dependencies`.
+**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.1` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.1` in `dependencies`.
 
 ## Usage
 
@@ -9931,7 +9949,7 @@ React frame (1280): `docs/public/ui/segmented-control-react.png`. Frame manifest
 
 ## Changelog
 
-- `1.0.0` — first publication of the item.
+- `1.0.1` — first publication of the item.
 
 ## FAQ
 
@@ -10029,7 +10047,7 @@ Sched registry component `select` — React and Vue, built on `@ui-sdk/core`.
 
 **Adds:** `components/ui/select.tsx` (React), `components/ui/select.vue` (Vue).
 
-**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.0` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.0` in `dependencies`.
+**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.1` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.1` in `dependencies`.
 
 ## Usage
 
@@ -10097,7 +10115,7 @@ React frame (1280): `docs/public/ui/select-react.png`. Frame manifest: `docs/pub
 
 ## Changelog
 
-- `1.0.0` — first publication of the item.
+- `1.0.1` — first publication of the item.
 
 ## FAQ
 
@@ -10195,7 +10213,7 @@ Sched registry component `separator` — React and Vue, built on `@ui-sdk/core`.
 
 **Adds:** `components/ui/separator.tsx` (React), `components/ui/separator.vue` (Vue).
 
-**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.0` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.0` in `dependencies`.
+**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.1` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.1` in `dependencies`.
 
 ## Usage
 
@@ -10281,7 +10299,7 @@ React frame (1280): `docs/public/ui/separator-react.png`. Frame manifest: `docs/
 
 ## Changelog
 
-- `1.0.0` — first publication of the item.
+- `1.0.1` — first publication of the item.
 
 ## FAQ
 
@@ -10379,7 +10397,7 @@ Sched registry component `sidebar` — React and Vue, built on `@ui-sdk/core`.
 
 **Adds:** `components/ui/sidebar.tsx` (React), `components/ui/sidebar.vue` (Vue).
 
-**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.0` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.0` in `dependencies`.
+**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.1` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.1` in `dependencies`.
 
 ## Usage
 
@@ -10451,7 +10469,7 @@ React frame (1280): `docs/public/ui/sidebar-react.png`. Frame manifest: `docs/pu
 
 ## Changelog
 
-- `1.0.0` — first publication of the item.
+- `1.0.1` — first publication of the item.
 
 ## FAQ
 
@@ -10549,7 +10567,7 @@ Sched registry component `time-input` — React and Vue, built on `@ui-sdk/core`
 
 **Adds:** `components/ui/time-input.tsx` (React), `components/ui/time-input.vue` (Vue).
 
-**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.0` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.0` in `dependencies`.
+**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.1` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.1` in `dependencies`.
 
 ## Usage
 
@@ -10631,7 +10649,7 @@ React frame (1280): `docs/public/ui/time-input-react.png`. Frame manifest: `docs
 
 ## Changelog
 
-- `1.0.0` — first publication of the item.
+- `1.0.1` — first publication of the item.
 
 ## FAQ
 
@@ -10729,7 +10747,7 @@ Sched registry component `tokens-list` — React and Vue, built on `@ui-sdk/core
 
 **Adds:** `components/ui/tokens-list.tsx` (React), `components/ui/tokens-list.vue` (Vue).
 
-**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.0` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.0` in `dependencies`.
+**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.1` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.1` in `dependencies`.
 
 ## Usage
 
@@ -10816,7 +10834,7 @@ React frame (1280): `docs/public/ui/tokens-list-react.png`. Frame manifest: `doc
 
 ## Changelog
 
-- `1.0.0` — first publication of the item.
+- `1.0.1` — first publication of the item.
 
 ## FAQ
 
@@ -10914,7 +10932,7 @@ Sched registry component `tooltip` — React and Vue, built on `@ui-sdk/core`.
 
 **Adds:** `components/ui/tooltip.tsx` (React), `components/ui/tooltip.vue` (Vue).
 
-**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.0` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.0` in `dependencies`.
+**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.1` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.1` in `dependencies`.
 
 ## Usage
 
@@ -10984,7 +11002,7 @@ React frame (1280): `docs/public/ui/tooltip-react.png`. Frame manifest: `docs/pu
 
 ## Changelog
 
-- `1.0.0` — first publication of the item.
+- `1.0.1` — first publication of the item.
 
 ## FAQ
 
@@ -11082,7 +11100,7 @@ Sched registry component `upcoming-runs` — React and Vue, built on `@ui-sdk/co
 
 **Adds:** `components/ui/upcoming-runs.tsx` (React), `components/ui/upcoming-runs.vue` (Vue).
 
-**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.0`, `cron-parser@5.10.0` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.0`, `cron-parser@5.10.0` in `dependencies`.
+**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.1`, `cron-parser@5.10.0` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.1`, `cron-parser@5.10.0` in `dependencies`.
 
 ## Usage
 
@@ -11186,7 +11204,7 @@ React frame (1280): `docs/public/ui/upcoming-runs-react.png`. Frame manifest: `d
 
 ## Changelog
 
-- `1.0.0` — first publication of the item.
+- `1.0.1` — first publication of the item.
 
 ## FAQ
 
@@ -11284,7 +11302,7 @@ Sched registry component `webhook-deliveries` — React and Vue, built on `@ui-s
 
 **Adds:** `components/ui/webhook-deliveries.tsx` (React), `components/ui/webhook-deliveries.vue` (Vue).
 
-**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.0` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.0` in `dependencies`.
+**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.1` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.1` in `dependencies`.
 
 ## Usage
 
@@ -11375,7 +11393,7 @@ React frame (1280): `docs/public/ui/webhook-deliveries-react.png`. Frame manifes
 
 ## Changelog
 
-- `1.0.0` — first publication of the item.
+- `1.0.1` — first publication of the item.
 
 ## FAQ
 

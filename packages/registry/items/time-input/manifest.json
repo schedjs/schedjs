@@ -4,12 +4,12 @@
   "title": "Time input",
   "description": "Time field with hour and minute segments, on @ui-sdk/core time-input.",
   "docs": "https://schedjs.github.io/schedjs/docs/ui/time-input",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "records": {
     "react": {
       "dependencies": [
         "lucide-react@1.94.0",
-        "@schedjs/ui-headless@1.0.0"
+        "@schedjs/ui-headless@1.0.1"
       ],
       "peerDependencies": [
         "@ui-sdk/core@0.1.0-beta.25",
@@ -26,7 +26,7 @@
     "vue": {
       "dependencies": [
         "@lucide/vue@1.94.0",
-        "@schedjs/ui-headless@1.0.0"
+        "@schedjs/ui-headless@1.0.1"
       ],
       "peerDependencies": [
         "@ui-sdk/core@0.1.0-beta.25",

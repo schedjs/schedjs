@@ -141,7 +141,8 @@ idempotency key. The same digest is a zero-write no-op; a new digest is a
 diff.
 
 Validation reasons: `schema` | `field` | `runner` | `refs` | `duplicate-id` |
-`validate-config`.
+`validate-config` | `limits` (manifest over the global `manifest.maxBytes` /
+`manifest.maxTasks` ceiling — measured on the manifest JSON / `tasks` length).
 
 ## Transports
 
@@ -584,23 +585,25 @@ Ceilings are runtime policy in storage, edited without a restart through
     </td>
     
     <td>
-      global
+      global + source
     </td>
     
     <td>
       <code>
         { maxBytes?, maxTasks? }
       </code>
+      
+       — the global limit applies to every source; a source may set a tighter limit (must be a subset, <code>
+        409
+      </code>
+      
+       otherwise)
     </td>
   </tr>
   
   <tr>
     <td>
       <code>
-        maxParallelRuns
-      </code>
-      
-      , <code>
         timeoutMsCeiling
       </code>
       
@@ -622,7 +625,39 @@ Ceilings are runtime policy in storage, edited without a restart through
     </td>
     
     <td>
-      per-source runtime limits
+      per-source runtime limits (enforced on import and at run start)
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        maxParallelRuns
+      </code>
+    </td>
+    
+    <td>
+      source
+    </td>
+    
+    <td>
+      cap on in-flight (<code>
+        running
+      </code>
+      
+      /<code>
+        queued
+      </code>
+      
+      ) runs of the source's tasks, checked at run start (excess dispatch = <code>
+        failed
+      </code>
+      
+       run with <code>
+        ceiling: … maxParallelRuns
+      </code>
+      
+      ); serialized in-process per storage object (another process — daemon + embedded host — on the same DB is not fenced)
     </td>
   </tr>
 </tbody>
@@ -631,7 +666,13 @@ Ceilings are runtime policy in storage, edited without a restart through
 - `source ⊆ global`: creating or updating a source with a ceiling outside the
 global one fails with `409 policy-conflict`; narrowing the global ceiling
 that breaks an existing source fails with `409` listing the conflicting
-source ids.
+source ids. `runners` keys must be runners of the source type's matrix
+(`http` source → `http` only). Policy and source writes are serialized inside
+the admin API (check + write is one unit), so two concurrent writes cannot
+slip a source past the invariant.
+- Note: while a previous apply left skipped tasks (ceiling/conflict errors in
+the sync report), a repeat sync with the same digest is **not** a no-op — it
+re-applies so a widened ceiling can pick the skipped tasks up.
 - Checks run on **import** (a violating task is skipped and reported in the
 sync result) and at **run start** (a run outside the ceiling fails with
 `error` starting with `ceiling:`, no retry, no source degradation).

@@ -6,7 +6,7 @@
   "description": "Webhook delivery log: rows with status/attempts/time, status filter, server paging and loading/empty/error states.",
   "dependencies": [
     "lucide-react@1.94.0",
-    "@schedjs/ui-headless@1.0.0"
+    "@schedjs/ui-headless@1.0.1"
   ],
   "peerDependencies": [
     "@ui-sdk/core@0.1.0-beta.25",
@@ -22,5 +22,5 @@
     }
   ],
   "docs": "https://schedjs.github.io/schedjs/docs/ui/webhook-deliveries",
-  "version": "1.0.0"
+  "version": "1.0.1"
 }

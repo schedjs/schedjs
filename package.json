@@ -33,7 +33,9 @@
     "ui:gate": "yarn workspace @schedjs/ui-registry build && node scripts/ui-gate.mjs --only=artifacts,docs-sync",
     "ui:gate:browser": "yarn workspace @schedjs/ui-registry build && node scripts/ui-gate.mjs --only=browser",
     "ui:gate:update": "yarn workspace @schedjs/ui-registry build && node scripts/ui-gate.mjs --only=browser --update",
-    "ui:gate:install": "yarn workspace @schedjs/ui-registry build && node scripts/ui-gate.mjs --only=install"
+    "ui:gate:install": "yarn workspace @schedjs/ui-registry build && node scripts/ui-gate.mjs --only=install",
+    "admin:gate": "yarn workspace @schedjs/admin-ui build && yarn workspace @schedjs/ui build && node scripts/admin-gate.mjs",
+    "admin:gate:update": "yarn workspace @schedjs/admin-ui build && yarn workspace @schedjs/ui build && node scripts/admin-gate.mjs --update"
   },
   "devDependencies": {
     "@tailwindcss/vite": "4.3.3",

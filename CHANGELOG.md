@@ -1,5 +1,85 @@
 # Changelog
 
+## [0.64.0] — 2026-12-28
+
+core 0.64.0 · storage-mongo 0.9.2 · storage-mysql 0.9.2 · storage-postgres 0.9.3 · admin-api 0.9.2 · mcp 0.8.2 · ui-headless 1.0.1 · ui 1.2.1 · daemon 0.16.5 · cli 0.4.3
+
+### Added
+
+- **`maxParallelRuns` is enforced** — a source ceiling cap on in-flight
+  (`running`/`queued`) runs of the source's tasks: when the cap is reached the
+  next dispatch is a `failed` run with `error` starting `ceiling: … maxParallelRuns`
+  (no retry, runner not invoked); a finished run frees the slot. Previously the
+  field was validated and documented but never applied.
+- **Per-source manifest limits** — `ceiling.manifest.maxBytes/maxTasks` on a
+  source (must be a subset of the global limits, `409` otherwise). The effective
+  limit on sync is the source limit when set, else the global one.
+- **`validateSourceCeiling(input, sourceType?)`** now rejects `runners` keys
+  outside the source type's runner matrix (`http` source → `http` only; `mcp`
+  source → `mcp`, no `runner` key).
+
+### Fixed
+
+- **Review follow-ups (commit after 2741b1e)** — `maxParallelRuns` check-then-act
+  race closed with a per-source in-process dispatch mutex around the whole
+  pre-check → run-row creation section (a late competitor that arrives while a
+  same-source run is already in the runner is rejected by the pre-check);
+  in-flight runs are matched by the `<source-id>:` name prefix (no task-table
+  scan); the overflow is decided before secrets are resolved (`prepareDispatch`),
+  and the alert/advance bookkeeping (`completeScheduleRun`/`recordFinish`) runs
+  after the dispatch slot is released (a slow alert endpoint no longer stalls
+  the source's dispatches); the failure row of a ceiling/secret-rejected run is
+  created terminal (`status: failed`, `finishedAt`, `error`) inside the slot so
+  it never occupies a `maxParallelRuns` slot; the per-source chain map drops
+  idle keys;
+  `PATCH /api/sources/:id` validates the ceiling that ends up stored against the
+  (possibly new) source type and the global ceiling even when the ceiling was not
+  touched; `DELETE /api/sources/:id` and source edits take the shared
+  per-(storage, source) lock that `syncSource` holds (taken before the policy
+  lock, so a slow sync blocks only its own source), so a concurrent sync cannot
+  overwrite an edit or revive an archived source; request bodies are read before
+  taking the write lock; `effectiveManifestLimits` takes the tighter of source /
+  global limits (fail closed on a bad source row).
+- **Source ceiling is enforced at run start** — a task with `origin` `source:<id>`
+  is checked against the global ceiling **and** its own source ceiling on every
+  dispatch. Before this, only the global ceiling applied at run time, so
+  narrowing a source ceiling after import did not stop runs. A violation is a
+  `failed` run with `error` starting `ceiling:`, no retry, no source degradation
+  (matches the runtime ceiling policy docs).
+- **Source ceiling inside `data.ceiling` is validated** — `POST /api/sources` and
+  `PATCH /api/sources/:id` now apply the `source ⊆ global` subset check to
+  `data.ceiling` as well (previously only the top-level `ceiling` field was
+  checked, so a ceiling outside the global one could be stored through `data`).
+  Violation → `409 policy-conflict`, malformed shape → `400`.
+- **Source `secretsAllowlist` now applies at run start** — the engine resolves the
+  task's source ceiling from the source record (`source.data.ceiling`), the same
+  place `/api/sources` writes it; before, the run-time secret check read a
+  `policy` row keyed `source:<id>` that nothing ever wrote, so a real source's
+  `secretsAllowlist` was only enforced on import. (The legacy policy row remains
+  as a fallback.)
+- **Policy/source writes are serialized** — `PUT /api/policy`, `POST /api/sources`
+  and `PATCH /api/sources/:id` now run their `source ⊆ global` check-and-write
+  under a per-storage write lock, so two concurrent writes cannot slip a source
+  past the invariant (requirements:197 §17).
+- **Orphan sweep no longer capped at 1000 tasks** — task scans in `syncSource`
+  and source delete/purge page through `listTasks` instead of reading a single
+  1000-row page, so source tasks past the first page become `orphaned` too.
+- **Manifest limits are enforced** — `manifest.maxBytes` / `manifest.maxTasks`
+  from the global policy are checked on every sync: an over-limit manifest is
+  rejected with `state=invalid`, `reason=limits`; the previous good manifest
+  stays in force and the transport failure counter does not grow.
+
+### Changed
+
+- Admin UI gate (`scripts/admin-gate.mjs`; new scripts `yarn admin:gate` /
+  `yarn admin:gate:update`) now covers the Sources screen, runs the contrast
+  sampler next to axe in every scenario, and is wired into CI as the `admin-ui`
+  job; screenshot manifest regenerated (6 PNG incl. `sources-light.png`).
+- **Lockstep patch bumps** — every dependant re-pinned to `@schedjs/core` 0.64.0
+  (storage adapters, admin-api, mcp, ui/ui-headless, daemon, cli);
+  `@schedjs/ui-headless` 1.0.1 carries no code change and is a maintenance
+  republish that confirms the package's npm trusted-publisher link.
+
 All notable changes to sched. The format follows [Keep a Changelog](https://keepachangelog.com/);
 versioning is per-package (monorepo), so every release lists the versions it shipped.
 

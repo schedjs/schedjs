@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { nextRun } from './cron.js';
 import { InputValidationError, validateInput } from './input-schema.js';
 import { resolveSchedulePolicy } from './policy.js';
-import { ceilingViolation, GLOBAL_POLICY_ID } from './policy-ceilings.js';
+import { ceilingViolation, GLOBAL_POLICY_ID, sourceCeilingOfData } from './policy-ceilings.js';
 import type { GlobalCeiling, SourceCeiling } from './policy-ceilings.js';
 import {
   SecretError,
@@ -282,6 +282,9 @@ export interface RunFinalContext {
   /** Terminal (persistent) failures of the current streak BEFORE this run (0 = fresh incident). */
   previousFailures: number;
 }
+
+/** Per-(storage, source) dispatch chains — keeps check+createRun atomic for maxParallelRuns. */
+const dispatchChains = new WeakMap<object, Map<string, Promise<unknown>>>();
 
 export interface EngineConfig {
   storage: Storage;
@@ -1269,16 +1272,119 @@ export function createEngine(config: EngineConfig): Engine {
    * with origin tasks.json/api are checked against the global ceiling only.
    * Returns the failure message (`ceiling: ...`) or null.
    */
+  /** Source ceiling of the task's origin (`source:<id>` → source.data.ceiling); legacy tasks carry none. */
+  async function sourceCeilingFor(task: TaskRecord): Promise<SourceCeiling | undefined> {
+    const origin = task.origin;
+    if (typeof origin !== 'string' || !origin.startsWith('source:')) return undefined;
+    const source = await storage.getSource(origin.slice('source:'.length));
+    return source ? sourceCeilingOfData(source.data) : undefined;
+  }
+
+  /** Page size for full-table scans of in-flight runs (dispatch hot path). */
+  const SCAN_PAGE = 500;
+
+  /** Source id of a source-owned task (origin `source:<id>`), else null. */
+  function sourceIdOf(task: TaskRecord): string | null {
+    const origin = task.origin;
+    return typeof origin === 'string' && origin.startsWith('source:') ? origin.slice('source:'.length) : null;
+  }
+
+  /**
+   * In-flight (running/queued) runs of one source, ordered deterministically by
+   * (startedAt, id). Imported tasks are always named `<source-id>:<id>`
+   * (requirements:197 §8), so the name prefix identifies the source's runs
+   * without scanning the task table.
+   */
+  async function sourceInFlightRuns(sourceId: string): Promise<Array<{ id: string; startedAt: number }>> {
+    const prefix = `${sourceId}:`;
+    const runs: Array<{ id: string; startedAt: number }> = [];
+    for (const status of ['running', 'queued'] as const) {
+      for (let offset = 0; ; offset += SCAN_PAGE) {
+        const page = await storage.listRuns({ status, limit: SCAN_PAGE, offset });
+        for (const r of page) {
+          if (r.taskName.startsWith(prefix)) {
+            runs.push({ id: r.id, startedAt: new Date(r.startedAt).getTime() });
+          }
+        }
+        if (page.length < SCAN_PAGE) break;
+      }
+    }
+    runs.sort((a, b) => a.startedAt - b.startedAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    return runs;
+  }
+
+  /**
+   * Per-source dispatch mutex (requirements:197 §6 maxParallelRuns): the
+   * pre-check → run-row creation sequence must be atomic, otherwise two
+   * concurrent dispatches of one source both see the free slot and both start
+   * (a post-create rank sort cannot fix that: the earlier run already passed
+   * its check before the later row exists). Non-reentrant — never call
+   * dispatch paths from inside.
+   */
+  function withDispatchSlot<T>(task: TaskRecord, fn: () => Promise<T>): Promise<T> {
+    const sourceId = sourceIdOf(task);
+    if (sourceId === null) return fn();
+    let map = dispatchChains.get(storage);
+    if (!map) {
+      map = new Map();
+      dispatchChains.set(storage, map);
+    }
+    const key = `source:${sourceId}`;
+    const prev = map.get(key) ?? Promise.resolve();
+    const next = prev.then(fn, fn);
+    const tail = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    map.set(key, tail);
+    // drop the entry once the chain is idle (no leak per source id)
+    void tail.then(() => {
+      if (map.get(key) === tail) map.delete(key);
+    });
+    return next;
+  }
+
+  function maxParallelCap(sourceCeiling: SourceCeiling | undefined): number | null {
+    const cap = sourceCeiling?.maxParallelRuns;
+    return typeof cap === 'number' && cap > 0 ? cap : null;
+  }
+
+  /**
+   * `maxParallelRuns` gate: the source already has the cap in in-flight runs
+   * (running/queued) → the run is failed with `ceiling: …` before a run row is
+   * created. Called inside {@link withDispatchSlot}, so the check and the run
+   * row creation are one unit within this process.
+   */
+  async function maxParallelFailure(task: TaskRecord, sourceCeiling: SourceCeiling | undefined): Promise<string | null> {
+    const sourceId = sourceIdOf(task);
+    const cap = maxParallelCap(sourceCeiling);
+    if (sourceId === null || cap === null) return null;
+    const inFlight = await sourceInFlightRuns(sourceId);
+    return inFlight.length >= cap
+      ? `source '${sourceId}' maxParallelRuns ${cap} reached (${inFlight.length} in flight)`
+      : null;
+  }
+
   async function ceilingFailure(task: TaskRecord): Promise<string | null> {
     const row = await storage.getPolicy(GLOBAL_POLICY_ID);
-    if (!row) return null;
-    const data = row.data;
-    if (data === null || typeof data !== 'object' || Array.isArray(data)) {
-      // fail closed: a malformed ceiling document must not silently disable the gate
-      return 'ceiling: stored global policy is malformed (expected an object)';
+    let global: GlobalCeiling = {};
+    if (row) {
+      const data = row.data;
+      if (data === null || typeof data !== 'object' || Array.isArray(data)) {
+        // fail closed: a malformed ceiling document must not silently disable the gate
+        return 'ceiling: stored global policy is malformed (expected an object)';
+      }
+      global = data as GlobalCeiling;
     }
-    const violation = ceilingViolation(task, data as GlobalCeiling);
-    return violation ? `ceiling: ${violation}` : null;
+    // requirements:197 §6: source ceiling is enforced on import AND on run — a
+    // source task is checked against global + its own source ceiling (legacy
+    // tasks.json/api tasks carry no source ceiling, §16.4).
+    const sourceCeiling = await sourceCeilingFor(task);
+    if (!row && !sourceCeiling) return null;
+    const violation = ceilingViolation(task, global, sourceCeiling);
+    if (violation) return `ceiling: ${violation}`;
+    const parallel = await maxParallelFailure(task, sourceCeiling);
+    return parallel ? `ceiling: ${parallel}` : null;
   }
 
   // --- secret store + resolver seam (requirements:197 §7, §16.2; task:5786) ---
@@ -1305,11 +1411,18 @@ export function createEngine(config: EngineConfig): Engine {
     if (config.sourceCeiling) {
       sourceCeiling = await config.sourceCeiling(task);
     } else {
-      const origin = (task as { origin?: unknown }).origin;
-      if (typeof origin === 'string' && origin.startsWith('source:')) {
-        const row = await storage.getPolicy(origin);
-        if (row && row.data !== null && typeof row.data === 'object' && !Array.isArray(row.data)) {
-          sourceCeiling = row.data as SourceCeiling;
+      // Source tasks carry their ceiling on the source record (`data.ceiling`) —
+      // that is where /api/sources writes it. The legacy `policy` row keyed by
+      // `source:<id>` stays as a fallback for hosts that seeded one by hand.
+      const byTask = await sourceCeilingFor(task);
+      if (byTask) sourceCeiling = byTask;
+      else {
+        const origin = (task as { origin?: unknown }).origin;
+        if (typeof origin === 'string' && origin.startsWith('source:')) {
+          const row = await storage.getPolicy(origin);
+          if (row && row.data !== null && typeof row.data === 'object' && !Array.isArray(row.data)) {
+            sourceCeiling = row.data as SourceCeiling;
+          }
         }
       }
     }
@@ -1546,73 +1659,85 @@ export function createEngine(config: EngineConfig): Engine {
     try {
       fire({ type: 'claim', taskName: task.name, runId, attempt: schedule.retryCount + 1 });
       const startedAt = now;
-      const ceilingErr = await ceilingFailure(task);
-      if (ceilingErr) {
-        // ceiling failure = the run is recorded as failed, no retry planned and
-        // the runner is never invoked (requirements:197 §16.4).
-        await storage.createRun(
-          ceilingRun({
-            task,
-            runId,
-            startedAt,
-            data: schedule.data ?? task.config.data ?? task.config.body ?? null,
-            attempt: schedule.retryCount + 1,
-            trigger: 'schedule',
-            triggeredBy: null,
-            scheduleId: schedule.id,
-            temporary: false,
-            retryOf: schedule.retryCount > 0 ? schedule.lastRunId : null,
-          }),
-        );
-        await completeScheduleRun(schedule, task, runId, { status: 'failed', error: ceilingErr }, clock(), { retry: false });
-        return;
-      }
-      const view = dispatchView(task, schedule.data);
-      const prep = await prepareDispatch(task, view, runId);
-      if (!prep.ok) {
-        // unresolved/denied secret = run failed(reason=secret), no retry, no runner call
-        await storage.createRun(
-          ceilingRun({
-            task,
-            runId,
-            startedAt,
-            data: schedule.data ?? task.config.data ?? task.config.body ?? null,
-            attempt: schedule.retryCount + 1,
-            trigger: 'schedule',
-            triggeredBy: null,
-            scheduleId: schedule.id,
-            temporary: false,
-            retryOf: schedule.retryCount > 0 ? schedule.lastRunId : null,
-          }),
-        );
-        await completeScheduleRun(schedule, task, runId, { status: 'failed', error: prep.error }, clock(), { retry: false });
-        return;
-      }
-      await storage.createRun({
-        id: runId,
-        taskName: task.name,
-        runner: task.runner,
-        startedAt,
-        finishedAt: null,
-        status: 'running',
-        // the run takes its parameters FROM THE SCHEDULE (slice 2); a schedule
-        // without data falls back to the task's defaults (v1 parity).
-        data: schedule.data ?? task.config.data ?? task.config.body ?? null,
-        result: null,
-        error: null,
-        progress: null,
-        log: null,
-        artifacts: null,
-        workerRef: null,
-        attempt: schedule.retryCount + 1,
-        trigger: 'schedule',
-        triggeredBy: null,
-        scheduleId: schedule.id, // audit: which schedule shot — per-tenant usage falls out of it
-        temporary: false,
-        // retry-linking: a run dispatched while a retry is pending is a retry of
-        // the previous finished run (schedule.lastRunId written at its finish).
-        retryOf: schedule.retryCount > 0 ? schedule.lastRunId : null,
+      const dispatchResult = await withDispatchSlot(task, async () => {
+        const ceilingErr = await ceilingFailure(task);
+        if (ceilingErr) {
+          // ceiling failure = the run is recorded as failed, no retry planned and
+          // the runner is never invoked (requirements:197 §16.4).
+          await storage.createRun({
+            ...ceilingRun({
+              task,
+              runId,
+              startedAt,
+              data: schedule.data ?? task.config.data ?? task.config.body ?? null,
+              attempt: schedule.retryCount + 1,
+              trigger: 'schedule',
+              triggeredBy: null,
+              scheduleId: schedule.id,
+              temporary: false,
+              retryOf: schedule.retryCount > 0 ? schedule.lastRunId : null,
+            }),
+            status: 'failed' as const,
+            error: ceilingErr,
+            finishedAt: clock(),
+          });
+          return { kind: 'failed' as const, error: ceilingErr };
+        }
+        const view = dispatchView(task, schedule.data);
+        const prep = await prepareDispatch(task, view, runId);
+        if (!prep.ok) {
+          // unresolved/denied secret = run failed(reason=secret), no retry, no runner call
+          await storage.createRun({
+            ...ceilingRun({
+              task,
+              runId,
+              startedAt,
+              data: schedule.data ?? task.config.data ?? task.config.body ?? null,
+              attempt: schedule.retryCount + 1,
+              trigger: 'schedule',
+              triggeredBy: null,
+              scheduleId: schedule.id,
+              temporary: false,
+              retryOf: schedule.retryCount > 0 ? schedule.lastRunId : null,
+            }),
+            status: 'failed' as const,
+            error: prep.error,
+            finishedAt: clock(),
+          });
+          return { kind: 'failed' as const, error: prep.error };
+        }
+        await storage.createRun({
+          id: runId,
+          taskName: task.name,
+          runner: task.runner,
+          startedAt,
+          finishedAt: null,
+          status: 'running',
+          // the run takes its parameters FROM THE SCHEDULE (slice 2); a schedule
+          // without data falls back to the task's defaults (v1 parity).
+          data: schedule.data ?? task.config.data ?? task.config.body ?? null,
+          result: null,
+          error: null,
+          progress: null,
+          log: null,
+          artifacts: null,
+          workerRef: null,
+          attempt: schedule.retryCount + 1,
+          trigger: 'schedule',
+          triggeredBy: null,
+          scheduleId: schedule.id, // audit: which schedule shot — per-tenant usage falls out of it
+          temporary: false,
+          // retry-linking: a run dispatched while a retry is pending is a retry of
+          // the previous finished run (schedule.lastRunId written at its finish).
+          retryOf: schedule.retryCount > 0 ? schedule.lastRunId : null,
+        });
+        return { kind: 'ok' as const, prep };
       });
+      if (dispatchResult.kind === 'failed') {
+        await completeScheduleRun(schedule, task, runId, { status: 'failed', error: dispatchResult.error }, clock(), { retry: false });
+        return;
+      }
+      const prep = dispatchResult.prep;
 
       let outcome: RunOutcome;
       fire({ type: 'dispatch', taskName: task.name, runId, runner: task.runner, attempt: schedule.retryCount + 1 });
@@ -2007,80 +2132,86 @@ export function createEngine(config: EngineConfig): Engine {
         if (!res.ok) throw new InputValidationError(res.issues);
         merged = res.data;
       }
-      const ceilingErr = await ceilingFailure(task);
-      if (ceilingErr) {
-        await storage.createRun(
-          ceilingRun({
-            task,
-            runId,
-            startedAt: at,
-            data: merged,
-            attempt: task.retryCount + 1,
-            trigger: 'manual',
-            triggeredBy: opts?.triggeredBy ?? null,
-            scheduleId: null,
-            temporary: opts?.temporary ?? false,
-            retryOf: null,
-          }),
-        );
-        const finishedAt = clock();
-        await recordFinish(name, runId, { status: 'failed', error: ceilingErr }, task.retryCount + 1, true);
-        await storage.completeTask(task.name, {
-          nextRunAt: task.nextRunAt,
-          lastRunAt: finishedAt,
-          failed: true,
-          lastRunId: runId,
+      const dispatchResult = await withDispatchSlot(task, async () => {
+        const ceilingErr = await ceilingFailure(task);
+        if (ceilingErr) {
+          await storage.createRun({
+            ...ceilingRun({
+              task,
+              runId,
+              startedAt: at,
+              data: merged,
+              attempt: task.retryCount + 1,
+              trigger: 'manual',
+              triggeredBy: opts?.triggeredBy ?? null,
+              scheduleId: null,
+              temporary: opts?.temporary ?? false,
+              retryOf: null,
+            }),
+            status: 'failed' as const,
+            error: ceilingErr,
+            finishedAt: clock(),
+          });
+          const finishedAt = clock();
+          return { kind: 'failed' as const, error: ceilingErr };
+        }
+        const manualView = dispatchView(task, opts?.data !== undefined ? merged : undefined);
+        const manualPrep = await prepareDispatch(task, manualView, runId);
+        if (!manualPrep.ok) {
+          await storage.createRun({
+            ...ceilingRun({
+              task,
+              runId,
+              startedAt: at,
+              data: merged,
+              attempt: task.retryCount + 1,
+              trigger: 'manual',
+              triggeredBy: opts?.triggeredBy ?? null,
+              scheduleId: null,
+              temporary: opts?.temporary ?? false,
+              retryOf: null,
+            }),
+            status: 'failed' as const,
+            error: manualPrep.error,
+            finishedAt: clock(),
+          });
+          return { kind: 'failed' as const, error: manualPrep.error };
+        }
+        await storage.createRun({
+          id: runId,
+          taskName: name,
+          runner: task.runner,
+          startedAt: at,
+          finishedAt: null,
+          status: 'running',
+          data: merged,
+          result: null,
+          error: null,
+          progress: null,
+          log: null,
+          artifacts: null,
+          workerRef: null,
+          attempt: task.retryCount + 1,
+          trigger: 'manual',
+          triggeredBy: opts?.triggeredBy ?? null,
+          scheduleId: null, // manual runs never carry a schedule
+          temporary: opts?.temporary ?? false,
+          retryOf: null,
         });
-        return storage.getRun(runId);
-      }
-      const manualView = dispatchView(task, opts?.data !== undefined ? merged : undefined);
-      const manualPrep = await prepareDispatch(task, manualView, runId);
-      if (!manualPrep.ok) {
-        await storage.createRun(
-          ceilingRun({
-            task,
-            runId,
-            startedAt: at,
-            data: merged,
-            attempt: task.retryCount + 1,
-            trigger: 'manual',
-            triggeredBy: opts?.triggeredBy ?? null,
-            scheduleId: null,
-            temporary: opts?.temporary ?? false,
-            retryOf: null,
-          }),
-        );
-        const finishedAt = clock();
-        await recordFinish(name, runId, { status: 'failed', error: manualPrep.error }, task.retryCount + 1, true);
-        await storage.completeTask(task.name, {
-          nextRunAt: task.nextRunAt,
-          lastRunAt: finishedAt,
-          failed: true,
-          lastRunId: runId,
-        });
-        return storage.getRun(runId);
-      }
-      await storage.createRun({
-        id: runId,
-        taskName: name,
-        runner: task.runner,
-        startedAt: at,
-        finishedAt: null,
-        status: 'running',
-        data: merged,
-        result: null,
-        error: null,
-        progress: null,
-        log: null,
-        artifacts: null,
-        workerRef: null,
-        attempt: task.retryCount + 1,
-        trigger: 'manual',
-        triggeredBy: opts?.triggeredBy ?? null,
-        scheduleId: null, // manual runs never carry a schedule
-        temporary: opts?.temporary ?? false,
-        retryOf: null,
+        return { kind: 'ok' as const, prep: manualPrep };
       });
+      if (dispatchResult.kind === 'failed') {
+        const finishedAt = clock();
+        await recordFinish(name, runId, { status: 'failed', error: dispatchResult.error }, task.retryCount + 1, true);
+        await storage.completeTask(task.name, {
+          nextRunAt: task.nextRunAt,
+          lastRunAt: finishedAt,
+          failed: true,
+          lastRunId: runId,
+        });
+        return storage.getRun(runId);
+      }
+      const manualPrep = dispatchResult.prep;
 
       let outcome: RunOutcome;
       fire({ type: 'dispatch', taskName: name, runId, runner: task.runner, attempt: task.retryCount + 1 });
@@ -2142,80 +2273,85 @@ export function createEngine(config: EngineConfig): Engine {
       if (!task) return null; // run survived but its task is gone — nothing to execute
 
       const newRunId = randomUUID();
-      const ceilingErr = await ceilingFailure(task);
-      if (ceilingErr) {
-        await storage.createRun(
-          ceilingRun({
-            task,
-            runId: newRunId,
-            startedAt: at,
-            data: original.data,
-            attempt: task.retryCount + 1,
-            trigger: 'manual',
-            triggeredBy: opts?.triggeredBy ?? null,
-            scheduleId: null,
-            temporary: original.temporary,
-            retryOf: original.id,
-          }),
-        );
-        const finishedAt = clock();
-        await recordFinish(original.taskName, newRunId, { status: 'failed', error: ceilingErr }, task.retryCount + 1, true);
-        await storage.completeTask(task.name, {
-          nextRunAt: task.nextRunAt,
-          lastRunAt: finishedAt,
-          failed: true,
-          lastRunId: newRunId,
+      const dispatchResult = await withDispatchSlot(task, async () => {
+        const ceilingErr = await ceilingFailure(task);
+        if (ceilingErr) {
+          await storage.createRun({
+            ...ceilingRun({
+              task,
+              runId: newRunId,
+              startedAt: at,
+              data: original.data,
+              attempt: task.retryCount + 1,
+              trigger: 'manual',
+              triggeredBy: opts?.triggeredBy ?? null,
+              scheduleId: null,
+              temporary: original.temporary,
+              retryOf: original.id,
+            }),
+            status: 'failed' as const,
+            error: ceilingErr,
+            finishedAt: clock(),
+          });
+          return { kind: 'failed' as const, error: ceilingErr };
+        }
+        const retryView = dispatchView(task, original.data);
+        const retryPrep = await prepareDispatch(task, retryView, newRunId);
+        if (!retryPrep.ok) {
+          await storage.createRun({
+            ...ceilingRun({
+              task,
+              runId: newRunId,
+              startedAt: at,
+              data: original.data,
+              attempt: task.retryCount + 1,
+              trigger: 'manual',
+              triggeredBy: opts?.triggeredBy ?? null,
+              scheduleId: null,
+              temporary: original.temporary,
+              retryOf: original.id,
+            }),
+            status: 'failed' as const,
+            error: retryPrep.error,
+            finishedAt: clock(),
+          });
+          return { kind: 'failed' as const, error: retryPrep.error };
+        }
+        await storage.createRun({
+          id: newRunId,
+          taskName: original.taskName,
+          runner: task.runner,
+          startedAt: at,
+          finishedAt: null,
+          status: 'running',
+          data: original.data,
+          result: null,
+          error: null,
+          progress: null,
+          log: null,
+          artifacts: null,
+          workerRef: null,
+          attempt: task.retryCount + 1,
+          trigger: 'manual',
+          triggeredBy: opts?.triggeredBy ?? null,
+          scheduleId: null, // manual retries are not schedule-fired
+          temporary: original.temporary, // retention class inherited from the original
+          retryOf: original.id, // predecessor — the run being retried
         });
-        return storage.getRun(newRunId);
-      }
-      const retryView = dispatchView(task, original.data);
-      const retryPrep = await prepareDispatch(task, retryView, newRunId);
-      if (!retryPrep.ok) {
-        await storage.createRun(
-          ceilingRun({
-            task,
-            runId: newRunId,
-            startedAt: at,
-            data: original.data,
-            attempt: task.retryCount + 1,
-            trigger: 'manual',
-            triggeredBy: opts?.triggeredBy ?? null,
-            scheduleId: null,
-            temporary: original.temporary,
-            retryOf: original.id,
-          }),
-        );
-        const finishedAt = clock();
-        await recordFinish(original.taskName, newRunId, { status: 'failed', error: retryPrep.error }, task.retryCount + 1, true);
-        await storage.completeTask(task.name, {
-          nextRunAt: task.nextRunAt,
-          lastRunAt: finishedAt,
-          failed: true,
-          lastRunId: newRunId,
-        });
-        return storage.getRun(newRunId);
-      }
-      await storage.createRun({
-        id: newRunId,
-        taskName: original.taskName,
-        runner: task.runner,
-        startedAt: at,
-        finishedAt: null,
-        status: 'running',
-        data: original.data,
-        result: null,
-        error: null,
-        progress: null,
-        log: null,
-        artifacts: null,
-        workerRef: null,
-        attempt: task.retryCount + 1,
-        trigger: 'manual',
-        triggeredBy: opts?.triggeredBy ?? null,
-        scheduleId: null, // manual retries are not schedule-fired
-        temporary: original.temporary, // retention class inherited from the original
-        retryOf: original.id, // predecessor — the run being retried
+        return { kind: 'ok' as const, prep: retryPrep };
       });
+      if (dispatchResult.kind === 'failed') {
+        const finishedAt = clock();
+        await recordFinish(original.taskName, newRunId, { status: 'failed', error: dispatchResult.error }, task.retryCount + 1, true);
+        await storage.completeTask(task.name, {
+          nextRunAt: task.nextRunAt,
+          lastRunAt: finishedAt,
+          failed: true,
+          lastRunId: newRunId,
+        });
+        return storage.getRun(newRunId);
+      }
+      const retryPrep = dispatchResult.prep;
 
       let outcome: RunOutcome;
       fire({ type: 'dispatch', taskName: original.taskName, runId: newRunId, runner: task.runner, attempt: task.retryCount + 1 });

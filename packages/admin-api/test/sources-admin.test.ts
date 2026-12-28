@@ -221,6 +221,296 @@ describe('admin api — sources, secrets, policy (task:5791)', () => {
     expect(await r.json()).toMatchObject({ error: 'policy-conflict', conflicts: ['src1'] });
   });
 
+  it('source ceiling smuggled inside data.ceiling (POST/PATCH) is validated against global — 409/400, not stored', async () => {
+    const storage = new MemoryStorage();
+    const { base } = await startApi(storage);
+    let r = await req(base, 'PUT', '/policy', { global: { runners: { http: ['https://allowed.example/*'] } } });
+    expect(r.status).toBe(200);
+
+    // POST with ceiling inside data → subset check still applies
+    r = await req(base, 'POST', '/sources', {
+      id: 'src1',
+      type: 'http',
+      data: { url: 'https://m.example/v1.json', ceiling: { runners: { http: ['https://other.example/*'] } } },
+    });
+    expect(r.status).toBe(409);
+    expect(((await r.json()) as { error: string }).error).toBe('policy-conflict');
+    expect(await storage.getSource('src1')).toBeNull();
+
+    // malformed ceiling inside data → 400
+    r = await req(base, 'POST', '/sources', {
+      id: 'src1',
+      type: 'http',
+      data: { url: 'https://m.example/v1.json', ceiling: { runners: { http: 'nope' } } },
+    });
+    expect(r.status).toBe(400);
+    expect(await storage.getSource('src1')).toBeNull();
+
+    // inside global → accepted and visible in the source view
+    r = await req(base, 'POST', '/sources', {
+      id: 'src1',
+      type: 'http',
+      data: { url: 'https://m.example/v1.json', ceiling: { runners: { http: ['https://allowed.example/run'] } } },
+    });
+    expect(r.status).toBe(201);
+
+    // PATCH with data.ceiling outside global → 409, stored ceiling untouched
+    r = await req(base, 'PATCH', '/sources/src1', {
+      data: { ceiling: { runners: { http: ['https://other.example/*'] } } },
+    });
+    expect(r.status).toBe(409);
+    expect(await r.json()).toMatchObject({ error: 'policy-conflict', conflicts: ['src1'] });
+    expect(((await storage.getSource('src1'))!.data as { ceiling: { runners: { http: string[] } } }).ceiling.runners.http).toEqual([
+      'https://allowed.example/run',
+    ]);
+
+    // PATCH with data.ceiling widening past global (was subset) → 409 too
+    r = await req(base, 'PATCH', '/sources/src1', {
+      data: { ceiling: { runners: { http: ['https://allowed.example/*'] } } },
+    });
+    expect(r.status).toBe(200);
+  });
+
+  it('source ceiling runners must belong to the source-type matrix; per-source manifest limits must fit the global ones', async () => {
+    const storage = new MemoryStorage();
+    const { base } = await startApi(storage);
+
+    // runner outside the matrix of the source type → 400
+    let r = await req(base, 'POST', '/sources', {
+      id: 'h1',
+      type: 'http',
+      data: { url: 'https://m.example/v1.json' },
+      ceiling: { runners: { process: ['node'] } },
+    });
+    expect(r.status).toBe(400);
+    expect(await storage.getSource('h1')).toBeNull();
+
+    // http runner on an internal source → 400
+    r = await req(base, 'POST', '/sources', {
+      id: 'i1',
+      type: 'internal',
+      data: { provider: 'i1' },
+      ceiling: { runners: { http: ['https://x.example/*'] } },
+    });
+    expect(r.status).toBe(400);
+
+    // runner from the matrix is accepted
+    r = await req(base, 'POST', '/sources', {
+      id: 'p1',
+      type: 'process',
+      data: { command: ['node', 'a.mjs'] },
+      ceiling: { runners: { process: ['node'] } },
+    });
+    expect(r.status).toBe(201);
+
+    // per-source manifest limits: shape → 400, above global → 409, inside → 201
+    await req(base, 'PUT', '/policy', { global: { runners: { process: ['node'] }, manifest: { maxTasks: 5 } } });
+    r = await req(base, 'POST', '/sources', {
+      id: 'p2',
+      type: 'process',
+      data: { command: ['node', 'b.mjs'] },
+      ceiling: { manifest: { maxTasks: 0 } },
+    });
+    expect(r.status).toBe(400);
+    r = await req(base, 'POST', '/sources', {
+      id: 'p2',
+      type: 'process',
+      data: { command: ['node', 'b.mjs'] },
+      ceiling: { manifest: { maxTasks: 9 } },
+    });
+    expect(r.status).toBe(409);
+    r = await req(base, 'POST', '/sources', {
+      id: 'p2',
+      type: 'process',
+      data: { command: ['node', 'b.mjs'] },
+      ceiling: { manifest: { maxTasks: 2 } },
+    });
+    expect(r.status).toBe(201);
+
+    // narrowing global below an existing source manifest limit → 409
+    r = await req(base, 'PUT', '/policy', { global: { runners: { process: ['node'] }, manifest: { maxTasks: 1 } } });
+    expect(r.status).toBe(409);
+    expect(await r.json()).toMatchObject({ error: 'policy-conflict', conflicts: ['p2'] });
+  });
+
+  it('policy/source writes are serialized: a concurrent PUT /policy narrowing cannot race a POST /sources into an invalid state', async () => {
+    const storage = new MemoryStorage();
+    const origPutPolicy = storage.putPolicy.bind(storage);
+    let slowPutPolicy = true;
+    storage.putPolicy = async (row: Parameters<typeof origPutPolicy>[0]) => {
+      if (slowPutPolicy) await new Promise((resolve) => setTimeout(resolve, 40));
+      return origPutPolicy(row);
+    };
+    const { base } = await startApi(storage);
+    let r = await req(base, 'PUT', '/policy', {
+      global: { runners: { http: ['https://a.example/*', 'https://b.example/*'] } },
+    });
+    expect(r.status).toBe(200);
+
+    // the narrowing PUT is in flight (its policy write sleeps 40ms); the source POST
+    // arrives in that window and would see the OLD wide global without the write lock
+    const narrow = req(base, 'PUT', '/policy', { global: { runners: { http: ['https://a.example/*'] } } });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const create = req(base, 'POST', '/sources', {
+      id: 'race1',
+      type: 'http',
+      data: { url: 'https://m.example/x' },
+      ceiling: { runners: { http: ['https://b.example/*'] } },
+    });
+    const [narrowRes, createRes] = await Promise.all([narrow, create]);
+    expect(narrowRes.status).toBe(200);
+    expect(createRes.status).toBe(409);
+    expect(await storage.getSource('race1')).toBeNull();
+    slowPutPolicy = false;
+  });
+
+  it('PATCH: a kept ceiling must still fit the (possibly new) source type and the global ceiling; ceiling: null clears it; lock survives errors', async () => {
+    const storage = new MemoryStorage();
+    const { base } = await startApi(storage);
+    let r = await req(base, 'PUT', '/policy', { global: { runners: { http: ['https://a.example/*'], docker: ['registry/img:1'] } } });
+    expect(r.status).toBe(200);
+    r = await req(base, 'POST', '/sources', {
+      id: 'src1',
+      type: 'http',
+      data: { url: 'https://m.example/v1.json' },
+      ceiling: { runners: { http: ['https://a.example/*'] } },
+    });
+    expect(r.status).toBe(201);
+
+    // type change keeps the old ceiling → http runner is outside the docker matrix → 400, row untouched
+    r = await req(base, 'PATCH', '/sources/src1', { type: 'docker' });
+    expect(r.status).toBe(400);
+    expect((await storage.getSource('src1'))!.type).toBe('http');
+
+    // ceiling: null clears it; explicit ceiling after that works again (the write lock released)
+    r = await req(base, 'PATCH', '/sources/src1', { ceiling: null });
+    expect(r.status).toBe(200);
+    expect(((await storage.getSource('src1'))!.data as Record<string, unknown>).ceiling).toBeUndefined();
+
+    // a rejected write (409) does not wedge the lock: the next write goes through
+    r = await req(base, 'PATCH', '/sources/src1', { ceiling: { runners: { http: ['https://b.example/*'] } } });
+    expect(r.status).toBe(409);
+    r = await req(base, 'PATCH', '/sources/src1', { ceiling: { runners: { http: ['https://a.example/*'] } } });
+    expect(r.status).toBe(200);
+  });
+
+  it('policy/source writes are serialized for PATCH too: a concurrent PUT /policy narrowing cannot race a PATCH ceiling widening', async () => {
+    const storage = new MemoryStorage();
+    const origPutPolicy = storage.putPolicy.bind(storage);
+    let slowPutPolicy = true;
+    storage.putPolicy = async (row: Parameters<typeof origPutPolicy>[0]) => {
+      if (slowPutPolicy) await new Promise((resolve) => setTimeout(resolve, 40));
+      return origPutPolicy(row);
+    };
+    const { base } = await startApi(storage);
+    let r = await req(base, 'PUT', '/policy', {
+      global: { runners: { http: ['https://a.example/*', 'https://b.example/*'] } },
+    });
+    expect(r.status).toBe(200);
+    r = await req(base, 'POST', '/sources', {
+      id: 'src1',
+      type: 'http',
+      data: { url: 'https://m.example/v1.json' },
+      ceiling: { runners: { http: ['https://a.example/*'] } },
+    });
+    expect(r.status).toBe(201);
+
+    const narrow = req(base, 'PUT', '/policy', { global: { runners: { http: ['https://a.example/*'] } } });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const widen = req(base, 'PATCH', '/sources/src1', { ceiling: { runners: { http: ['https://b.example/*'] } } });
+    const [narrowRes, widenRes] = await Promise.all([narrow, widen]);
+    expect(narrowRes.status).toBe(200);
+    expect(widenRes.status).toBe(409);
+    const stored = (await storage.getSource('src1'))!;
+    expect(((stored.data as { ceiling: { runners: { http: string[] } } }).ceiling.runners.http)).toEqual(['https://a.example/*']);
+    slowPutPolicy = false;
+  });
+
+  it('a concurrent sync cannot overwrite a PATCH ceiling edit (shared per-source lock)', async () => {
+    const storage = new MemoryStorage();
+    let releaseFetch!: () => void;
+    const fetchGate = new Promise<void>((resolve) => (releaseFetch = resolve));
+    const man = manifest([mcpTask()]);
+    const api = createAdminApi({
+      engine: { triggerTask: async () => null, retryRun: async () => null, cancelRun: async () => null } as never,
+      storage,
+      now: () => NOW,
+      sourceFetcher: async () => {
+        await fetchGate;
+        return man;
+      },
+      auth: { mode: 'none' },
+    });
+    const port = await api.listen(0);
+    const base = `http://127.0.0.1:${port}`;
+    servers.push({ close: () => api.close() });
+
+    let r = await req(base, 'PUT', '/policy', { global: { runners: { http: ['https://worker.example/*'] } } });
+    expect(r.status).toBe(200);
+    r = await req(base, 'POST', '/sources', { id: 'src1', type: 'http', data: { url: 'https://m.example/v1.json' } });
+    expect(r.status).toBe(201);
+
+    // sync starts and blocks inside the manifest fetch (it holds the source lock)
+    const sync = req(base, 'POST', '/sources/src1/refresh');
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    // PATCH ceiling while the sync is in flight: waits for the sync, then applies on the fresh row
+    const patch = req(base, 'PATCH', '/sources/src1', {
+      ceiling: { runners: { http: ['https://worker.example/*'] } },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    releaseFetch();
+    const [syncRes, patchRes] = await Promise.all([sync, patch]);
+    expect(syncRes.status).toBe(200);
+    expect(patchRes.status).toBe(200);
+    const stored = (await storage.getSource('src1'))!;
+    expect((stored.data as { ceiling: { runners: { http: string[] } } }).ceiling.runners.http).toEqual([
+      'https://worker.example/*',
+    ]);
+    expect(stored.state).toBe('ok');
+    expect(await storage.getTask('src1:t1')).not.toBeNull();
+  });
+
+  it('a slow sync blocks only its own source: policy writes answer while a PATCH waits on the source lock', async () => {
+    const storage = new MemoryStorage();
+    let releaseFetch!: () => void;
+    const fetchGate = new Promise<void>((resolve) => (releaseFetch = resolve));
+    const man = manifest([mcpTask()]);
+    const api = createAdminApi({
+      engine: { triggerTask: async () => null, retryRun: async () => null, cancelRun: async () => null } as never,
+      storage,
+      now: () => NOW,
+      sourceFetcher: async () => {
+        await fetchGate;
+        return man;
+      },
+      auth: { mode: 'none' },
+    });
+    const port = await api.listen(0);
+    const base = `http://127.0.0.1:${port}`;
+    servers.push({ close: () => api.close() });
+
+    let r = await req(base, 'POST', '/sources', { id: 'src1', type: 'http', data: { url: 'https://m.example/v1.json' } });
+    expect(r.status).toBe(201);
+
+    // sync holds the source lock while its manifest fetch is blocked
+    const sync = req(base, 'POST', '/sources/src1/refresh');
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    // a PATCH of the same source waits on the source lock…
+    const patch = req(base, 'PATCH', '/sources/src1', { ceiling: { runners: { http: ['https://worker.example/*'] } } });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    // …and a global policy write is NOT blocked by that (lock order: source → policy)
+    const started = Date.now();
+    const policy = await req(base, 'PUT', '/policy', { global: { runners: { http: ['https://worker.example/*'] } } });
+    const elapsed = Date.now() - started;
+    expect(policy.status).toBe(200);
+    expect(elapsed).toBeLessThan(250);
+
+    releaseFetch();
+    const [syncRes, patchRes] = await Promise.all([sync, patch]);
+    expect(syncRes.status).toBe(200);
+    expect(patchRes.status).toBe(200);
+  });
+
   it('push endpoint: 401 without/foreign/revoked token, 200 with the source token and triggers a sync', async () => {
     const storage = new MemoryStorage();
     const { base, setManifest } = await startApi(storage);

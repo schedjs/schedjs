@@ -1,6 +1,6 @@
 {
   "name": "@schedjs/ui-registry",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "description": "shadcn-compatible registry sources for sched admin UI — items, manifest validator, bundler (private; published records go to docs/public/ui/r)",
   "type": "module",

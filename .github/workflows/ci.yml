@@ -35,6 +35,23 @@ jobs:
       - name: Test (unit; storage adapters need live DBs — run locally/on release)
         run: yarn vitest run --config vitest.ci.config.ts
 
+  admin-ui:
+    name: admin UI gate (axe/contrast/PNG)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Enable corepack (yarn 4)
+        run: corepack enable
+      - name: Install
+        run: yarn install --immutable
+      - name: Build packages (dist for cross-package types)
+        run: yarn workspaces foreach --all -pt --exclude docs run build
+      - name: Admin UI gate (axe + contrast + screenshot manifest, sources screen included)
+        run: node scripts/admin-gate.mjs
+
   docs:
     name: docs (GitHub Pages)
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'

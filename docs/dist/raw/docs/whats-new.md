@@ -4,6 +4,16 @@ Version history for sched, newest first. Versioning is **per-package** (monorepo
 so each wave lists the version matrix it shipped. The full, commit-level history
 lives in the repository [`CHANGELOG.md`](https://github.com/schedjs/schedjs/blob/main/CHANGELOG.md).
 
+## 2026-12-28 — 0.64.0 source ceilings enforced at run, per-source manifest limits (core 0.64.0 / storage-mongo 0.9.2 / storage-mysql 0.9.2 / storage-postgres 0.9.3 / admin-api 0.9.2 / mcp 0.8.2 / ui-headless 1.0.1 / ui 1.2.1 / daemon 0.16.5 / cli 0.4.3)
+
+Source ceilings now hold at dispatch time.
+
+- **maxParallelRuns** — caps in-flight (`running`/`queued`) runs of a source's tasks; the next dispatch is a terminal `failed` run with `ceiling: … maxParallelRuns` (no retry, runner not called); a finished run frees the slot.
+- **Manifest limits** — a source may set tighter `ceiling.manifest.maxBytes` / `maxTasks` (subset of the global limits, `409` otherwise); global limits are enforced on every sync (`state=invalid`, `reason=limits`).
+- **Run-start checks** — global ceiling, source ceiling and the source's `secretsAllowlist` apply to every dispatch; runner keys must fit the source type's matrix.
+- **Serialized writes** — policy and source writes validate and write under one lock; `data.ceiling` is validated too.
+- **Other fixes** — orphan sweep pages past 1000 tasks; the Sources screen is covered by the admin UI checks.
+
 ## 2026-12-28 — 0.63.2 filtered run counts with a table prefix (storage-postgres 0.9.2)
 
 - **Filtered run count** — with `tablePrefix` set, the Postgres adapter's `countRuns` now counts rows in the prefixed table; before it queried `task_runs` directly and failed.

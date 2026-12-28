@@ -4,12 +4,12 @@
   "title": "Create dialog",
   "description": "Modal create dialog over the list: title and description top-left, corner close button, one column of fields and right-aligned dialog actions.",
   "docs": "https://schedjs.github.io/schedjs/docs/ui/create-dialog",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "records": {
     "react": {
       "dependencies": [
         "lucide-react@1.94.0",
-        "@schedjs/ui-headless@1.0.0"
+        "@schedjs/ui-headless@1.0.1"
       ],
       "peerDependencies": [
         "@ui-sdk/core@0.1.0-beta.25",
@@ -26,7 +26,7 @@
     "vue": {
       "dependencies": [
         "@lucide/vue@1.94.0",
-        "@schedjs/ui-headless@1.0.0"
+        "@schedjs/ui-headless@1.0.1"
       ],
       "peerDependencies": [
         "@ui-sdk/core@0.1.0-beta.25",

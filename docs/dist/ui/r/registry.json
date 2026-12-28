@@ -2,17 +2,17 @@
   "$schema": "https://ui.shadcn.com/schema/registry.json",
   "name": "sched",
   "homepage": "https://schedjs.github.io/schedjs/ui",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "items": [
     {
       "name": "alert",
       "type": "registry:component",
       "title": "Alert",
       "description": "Destructive alert surface — one error look for app and item errors (role=alert, warning icon, red-tinted box).",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "dependencies": [
         "lucide-react@1.94.0",
-        "@schedjs/ui-headless@1.0.0"
+        "@schedjs/ui-headless@1.0.1"
       ],
       "peerDependencies": [
         "@ui-sdk/core@0.1.0-beta.25",
@@ -33,10 +33,10 @@
       "type": "registry:component",
       "title": "Badge",
       "description": "Status badge with status dot, count and semantic tone variants (secondary = neutral/paused, success, warning, destructive, info; outline/default kept for compat).",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "dependencies": [
         "lucide-react@1.94.0",
-        "@schedjs/ui-headless@1.0.0"
+        "@schedjs/ui-headless@1.0.1"
       ],
       "peerDependencies": [
         "@ui-sdk/core@0.1.0-beta.25",
@@ -57,10 +57,10 @@
       "type": "registry:component",
       "title": "Button",
       "description": "Button with variants, sizes and pending state, on @ui-sdk/core button.",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "dependencies": [
         "lucide-react@1.94.0",
-        "@schedjs/ui-headless@1.0.0"
+        "@schedjs/ui-headless@1.0.1"
       ],
       "peerDependencies": [
         "@ui-sdk/core@0.1.0-beta.25",
@@ -81,10 +81,10 @@
       "type": "registry:component",
       "title": "Card",
       "description": "Card surface with header, title, description, action, content and footer parts.",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "dependencies": [
         "lucide-react@1.94.0",
-        "@schedjs/ui-headless@1.0.0"
+        "@schedjs/ui-headless@1.0.1"
       ],
       "peerDependencies": [
         "@ui-sdk/core@0.1.0-beta.25",
@@ -105,10 +105,10 @@
       "type": "registry:component",
       "title": "Create dialog",
       "description": "Modal create dialog over the list: title and description top-left, corner close button, one column of fields and right-aligned dialog actions.",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "dependencies": [
         "lucide-react@1.94.0",
-        "@schedjs/ui-headless@1.0.0"
+        "@schedjs/ui-headless@1.0.1"
       ],
       "peerDependencies": [
         "@ui-sdk/core@0.1.0-beta.25",
@@ -129,10 +129,10 @@
       "type": "registry:component",
       "title": "Cron field",
       "description": "Cron expression field with validation, human-readable description and upcoming runs.",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "dependencies": [
         "lucide-react@1.94.0",
-        "@schedjs/ui-headless@1.0.0",
+        "@schedjs/ui-headless@1.0.1",
         "cron-parser@5.10.0"
       ],
       "peerDependencies": [
@@ -154,10 +154,10 @@
       "type": "registry:block",
       "title": "Data table",
       "description": "Server-mode data table on TanStack Table v9 headless with ui-sdk DOM: pagination, sorting, filtering, row selection, row expand and column visibility.",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "dependencies": [
         "lucide-react@1.94.0",
-        "@schedjs/ui-headless@1.0.0",
+        "@schedjs/ui-headless@1.0.1",
         "@tanstack/react-table@9.0.0"
       ],
       "peerDependencies": [
@@ -179,10 +179,10 @@
       "type": "registry:component",
       "title": "Date picker",
       "description": "Date field with a typed date, a calendar popup, clear and presets.",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "dependencies": [
         "lucide-react@1.94.0",
-        "@schedjs/ui-headless@1.0.0"
+        "@schedjs/ui-headless@1.0.1"
       ],
       "peerDependencies": [
         "@ui-sdk/core@0.1.0-beta.25",
@@ -203,10 +203,10 @@
       "type": "registry:component",
       "title": "Field",
       "description": "Form field parts: label, control, description, error and field set/group.",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "dependencies": [
         "lucide-react@1.94.0",
-        "@schedjs/ui-headless@1.0.0"
+        "@schedjs/ui-headless@1.0.1"
       ],
       "peerDependencies": [
         "@ui-sdk/core@0.1.0-beta.25",
@@ -227,10 +227,10 @@
       "type": "registry:component",
       "title": "Input",
       "description": "Text input and input group with clear button, on @ui-sdk/core input.",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "dependencies": [
         "lucide-react@1.94.0",
-        "@schedjs/ui-headless@1.0.0"
+        "@schedjs/ui-headless@1.0.1"
       ],
       "peerDependencies": [
         "@ui-sdk/core@0.1.0-beta.25",
@@ -251,10 +251,10 @@
       "type": "registry:block",
       "title": "Queue health",
       "description": "Queue state panel: active/queued/concurrency, paused badge, progress stripe, pause/resume callbacks, loading/empty/error/disabled states.",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "dependencies": [
         "lucide-react@1.94.0",
-        "@schedjs/ui-headless@1.0.0"
+        "@schedjs/ui-headless@1.0.1"
       ],
       "peerDependencies": [
         "@ui-sdk/core@0.1.0-beta.25",
@@ -275,10 +275,10 @@
       "type": "registry:block",
       "title": "Run log",
       "description": "Virtualized run log viewer: 10k lines windowed, follow toggle, load more, loading/empty/error states.",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "dependencies": [
         "lucide-react@1.94.0",
-        "@schedjs/ui-headless@1.0.0",
+        "@schedjs/ui-headless@1.0.1",
         "@tanstack/react-virtual@3.15.3"
       ],
       "peerDependencies": [
@@ -300,10 +300,10 @@
       "type": "registry:component",
       "title": "Run status",
       "description": "Status badge for a sched run: five statuses, attempt/retry, optional progress, size and state variants.",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "dependencies": [
         "lucide-react@1.94.0",
-        "@schedjs/ui-headless@1.0.0"
+        "@schedjs/ui-headless@1.0.1"
       ],
       "peerDependencies": [
         "@ui-sdk/core@0.1.0-beta.25",
@@ -324,10 +324,10 @@
       "type": "registry:block",
       "title": "Runs block",
       "description": "Runs block: data rows with status/task/runner/time filters, server paging, bulk cancel/retry (max 100), two-step delete and auto-refresh.",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "dependencies": [
         "lucide-react@1.94.0",
-        "@schedjs/ui-headless@1.0.0",
+        "@schedjs/ui-headless@1.0.1",
         "@tanstack/react-table@9.0.0"
       ],
       "peerDependencies": [
@@ -349,10 +349,10 @@
       "type": "registry:block",
       "title": "Schedule form",
       "description": "Schedule form: cron input with validation and description, upcoming runs preview in a timezone, submit/cancel states.",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "dependencies": [
         "lucide-react@1.94.0",
-        "@schedjs/ui-headless@1.0.0",
+        "@schedjs/ui-headless@1.0.1",
         "cron-parser@5.10.0"
       ],
       "peerDependencies": [
@@ -374,10 +374,10 @@
       "type": "registry:component",
       "title": "Segmented control",
       "description": "A row of options where exactly one is on, with a sliding indicator.",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "dependencies": [
         "lucide-react@1.94.0",
-        "@schedjs/ui-headless@1.0.0"
+        "@schedjs/ui-headless@1.0.1"
       ],
       "peerDependencies": [
         "@ui-sdk/core@0.1.0-beta.25",
@@ -398,10 +398,10 @@
       "type": "registry:component",
       "title": "Select",
       "description": "Select field and popup list with items, groups, labels and indicators.",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "dependencies": [
         "lucide-react@1.94.0",
-        "@schedjs/ui-headless@1.0.0"
+        "@schedjs/ui-headless@1.0.1"
       ],
       "peerDependencies": [
         "@ui-sdk/core@0.1.0-beta.25",
@@ -422,10 +422,10 @@
       "type": "registry:component",
       "title": "Separator",
       "description": "A hairline between groups of content, horizontal or vertical, with optional label.",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "dependencies": [
         "lucide-react@1.94.0",
-        "@schedjs/ui-headless@1.0.0"
+        "@schedjs/ui-headless@1.0.1"
       ],
       "peerDependencies": [
         "@ui-sdk/core@0.1.0-beta.25",
@@ -446,10 +446,10 @@
       "type": "registry:component",
       "title": "Sidebar",
       "description": "App sidebar shell: provider, sidebar, trigger, groups, menu buttons, badges and inset.",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "dependencies": [
         "lucide-react@1.94.0",
-        "@schedjs/ui-headless@1.0.0"
+        "@schedjs/ui-headless@1.0.1"
       ],
       "peerDependencies": [
         "@ui-sdk/core@0.1.0-beta.25",
@@ -470,10 +470,10 @@
       "type": "registry:component",
       "title": "Time input",
       "description": "Time field with hour and minute segments, on @ui-sdk/core time-input.",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "dependencies": [
         "lucide-react@1.94.0",
-        "@schedjs/ui-headless@1.0.0"
+        "@schedjs/ui-headless@1.0.1"
       ],
       "peerDependencies": [
         "@ui-sdk/core@0.1.0-beta.25",
@@ -494,10 +494,10 @@
       "type": "registry:component",
       "title": "Tokens list",
       "description": "Trigger tokens list: label/task/created/last used, two-step revoke with confirmation, empty/loading/error states.",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "dependencies": [
         "lucide-react@1.94.0",
-        "@schedjs/ui-headless@1.0.0"
+        "@schedjs/ui-headless@1.0.1"
       ],
       "peerDependencies": [
         "@ui-sdk/core@0.1.0-beta.25",
@@ -518,10 +518,10 @@
       "type": "registry:component",
       "title": "Tooltip",
       "description": "A short hint that appears on hover or keyboard focus, with arrow and shortcut parts.",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "dependencies": [
         "lucide-react@1.94.0",
-        "@schedjs/ui-headless@1.0.0"
+        "@schedjs/ui-headless@1.0.1"
       ],
       "peerDependencies": [
         "@ui-sdk/core@0.1.0-beta.25",
@@ -542,10 +542,10 @@
       "type": "registry:block",
       "title": "Upcoming runs",
       "description": "Upcoming run times for a cron expression in a timezone, with loading, empty and error states.",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "dependencies": [
         "lucide-react@1.94.0",
-        "@schedjs/ui-headless@1.0.0",
+        "@schedjs/ui-headless@1.0.1",
         "cron-parser@5.10.0"
       ],
       "peerDependencies": [
@@ -567,10 +567,10 @@
       "type": "registry:block",
       "title": "Webhook deliveries",
       "description": "Webhook delivery log: rows with status/attempts/time, status filter, server paging and loading/empty/error states.",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "dependencies": [
         "lucide-react@1.94.0",
-        "@schedjs/ui-headless@1.0.0"
+        "@schedjs/ui-headless@1.0.1"
       ],
       "peerDependencies": [
         "@ui-sdk/core@0.1.0-beta.25",
