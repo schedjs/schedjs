@@ -2,7 +2,7 @@
 
 ## [0.65.0] — 2026-12-29
 
-core 0.65.0 · storage-mongo 0.10.0 · storage-mysql 0.10.0 · storage-postgres 0.10.0 · admin-api 0.10.0 · mcp 0.9.0 · ui-headless 1.0.1 · ui 1.3.0 · daemon 0.17.0 · cli 0.4.4
+core 0.65.0 · storage-mongo 0.10.0 · storage-mysql 0.10.0 · storage-postgres 0.10.0 · admin-api 0.10.0 · mcp 0.9.0 · ui-headless 1.0.1 · ui 1.3.0 · daemon 0.17.1 · cli 0.4.4
 
 ### Added
 
@@ -119,8 +119,12 @@ core 0.65.0 · storage-mongo 0.10.0 · storage-mysql 0.10.0 · storage-postgres 
   with `tablePrefix`/`schema` support.
 - **Lockstep bumps** — every dependant re-pinned to the wave versions: `@schedjs/core`
   0.65.0, storage adapters 0.10.0, `@schedjs/admin-api` 0.10.0, `@schedjs/mcp` 0.9.0,
-  `@schedjs/ui` 1.3.0, `@schedjs/daemon` 0.17.0, `@schedjs/cli` 0.4.4;
+  `@schedjs/ui` 1.3.0, `@schedjs/daemon` 0.17.1, `@schedjs/cli` 0.4.4;
   `@schedjs/ui-headless` 1.0.1 is unchanged (it has no `@schedjs` dependency to re-pin).
+- **`@schedjs/daemon` 0.17.1** — the `@schedjs/mcp` dependency is now a lockstep
+  workspace pin (`0.9.0` in the packed manifest) instead of `^0.8.0`, which for
+  0.x ranges does not cover 0.9.0 (a fresh daemon 0.17.0 install pulled mcp
+  0.8.2 with a nested core 0.64.0).
 
 ## [0.64.0] — 2026-12-28
 

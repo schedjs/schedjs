@@ -4125,17 +4125,6 @@ __metadata:
   languageName: unknown
   linkType: soft
 
-"@schedjs/core@npm:0.64.0":
-  version: 0.64.0
-  resolution: "@schedjs/core@npm:0.64.0"
-  dependencies:
-    chrono-node: "npm:^2.10.1"
-    cron-parser: "npm:^5.10.0"
-    ssh2: "npm:^1.17.0"
-  checksum: 10c0/d81708fa07fbe6bf545bc92f1a098fbac25b0174e0045056909aa7b5b6f30649f868bb2f9586894803bae54e0e13533f30570a56f035ab28f7204874c1ec1c10
-  languageName: node
-  linkType: hard
-
 "@schedjs/core@workspace:*, @schedjs/core@workspace:packages/core":
   version: 0.0.0-use.local
   resolution: "@schedjs/core@workspace:packages/core"
@@ -4154,25 +4143,13 @@ __metadata:
     "@aws-sdk/client-s3": "npm:^3.1111.0"
     "@schedjs/admin-api": "workspace:*"
     "@schedjs/core": "workspace:*"
-    "@schedjs/mcp": "npm:^0.8.0"
+    "@schedjs/mcp": "workspace:*"
   bin:
     schedd: dist/entry.js
   languageName: unknown
   linkType: soft
 
-"@schedjs/mcp@npm:^0.8.0":
-  version: 0.8.2
-  resolution: "@schedjs/mcp@npm:0.8.2"
-  dependencies:
-    "@modelcontextprotocol/sdk": "npm:^1.30.0"
-    "@schedjs/core": "npm:0.64.0"
-  bin:
-    sched-mcp: dist/cli.js
-  checksum: 10c0/021a4674582551925beed71def3773cea03103074e02f7de3d1e5706490d63f52d59abccc30cff1b598110b4536e2216cbdec58e0894333ee461c7ad84f47e14
-  languageName: node
-  linkType: hard
-
-"@schedjs/mcp@workspace:packages/mcp":
+"@schedjs/mcp@workspace:*, @schedjs/mcp@workspace:packages/mcp":
   version: 0.0.0-use.local
   resolution: "@schedjs/mcp@workspace:packages/mcp"
   dependencies:

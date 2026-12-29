@@ -4,7 +4,7 @@ Version history for sched, newest first. Versioning is **per-package** (monorepo
 so each wave lists the version matrix it shipped. The full, commit-level history
 lives in the repository [`CHANGELOG.md`](https://github.com/schedjs/schedjs/blob/main/CHANGELOG.md).
 
-## 2026-12-29 — outgoing webhooks (core 0.65.0 / storage-mongo 0.10.0 / storage-mysql 0.10.0 / storage-postgres 0.10.0 / admin-api 0.10.0 / mcp 0.9.0 / ui-headless 1.0.1 / ui 1.3.0 / daemon 0.17.0 / cli 0.4.4)
+## 2026-12-29 — outgoing webhooks (core 0.65.0 / storage-mongo 0.10.0 / storage-mysql 0.10.0 / storage-postgres 0.10.0 / admin-api 0.10.0 / mcp 0.9.0 / ui-headless 1.0.1 / ui 1.3.0 / daemon 0.17.1 / cli 0.4.4)
 
 sched now pushes signed events to your endpoints.
 
