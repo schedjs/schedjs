@@ -24,6 +24,12 @@ import type {
   SessionLookup,
   SessionRecord,
   UserRecord,
+  DisabledBy,
+  OutboundSubscriptionRecord,
+  OutboundEventRecord,
+  OutboundDeliveryRecord,
+  OutboundDeliveryStatus,
+  OutboundCancelReason,
 } from './types.js';
 
 export interface CompleteResult {
@@ -71,6 +77,8 @@ export interface RunFilter {
   scheduleId?: string;
   /** Exact runner match — 'docker', 'http', 'process'… (polyglot worker triage). */
   runner?: string;
+  /** Exact retry-parent match (C2): listRuns({retryOf: runId}) tells whether a retry child exists. */
+  retryOf?: string;
   limit?: number;
   offset?: number;
 }
@@ -150,6 +158,134 @@ export function assertApiKeyInvariant(key: Pick<ApiKeyRecord, 'scope' | 'taskNam
   if (!isTrigger && key.taskName !== null) {
     throw new Error('api key invariant: taskName is only allowed with scope=trigger');
   }
+}
+
+
+// --- outbound webhooks (intent:90, requirements:265; brainstorm:303 §23 C2) ---
+
+/** CAS request for `updateOutboundSubscription`: undefined = don't check, null = must be null (C2). */
+export interface OutboundSubscriptionCas {
+  expect?: {
+    disabled?: boolean;
+    disabledBy?: DisabledBy | null;
+    secret?: string;
+  };
+  patch: Partial<Omit<OutboundSubscriptionRecord, 'id' | 'createdAt'>>;
+}
+
+/** CAS request for `rotateOutboundSecret` (C2, C7): UPDATE WHERE id=? AND secret=expectSecret. */
+export interface OutboundSecretRotation {
+  expectSecret: string;
+  newSecret: string;
+  previousSecret: string;
+  previousSecretExpiresAt: Date;
+  updatedAt: Date;
+}
+
+/** CAS request for `updateOutboundEvent` (C2). */
+export interface OutboundEventCas {
+  expect: { fanoutDone?: boolean; fanoutAttempts?: number };
+  patch: { fanoutDone?: boolean; fanoutAttempts?: number };
+}
+
+/** Filter for `listOutboundEvents` (C2): occurredAt DESC, id DESC; since >=, until <; limit clamp 1..200. */
+export interface OutboundEventListFilter {
+  type?: string;
+  taskName?: string;
+  scheduleId?: string;
+  since?: Date;
+  until?: Date;
+  limit?: number;
+  cursor?: string;
+}
+
+export interface OutboundEventListResult {
+  items: OutboundEventRecord[];
+  nextCursor: string | null;
+}
+
+/** Filter for `listOutboundDeliveries` (C2): createdAt DESC, id DESC; eventType is an exact case-sensitive match. */
+export interface OutboundDeliveryListFilter {
+  subscriptionId?: string;
+  status?: OutboundDeliveryStatus;
+  eventId?: string;
+  eventType?: string;
+  limit?: number;
+  cursor?: string;
+}
+
+export interface OutboundDeliveryListResult {
+  items: OutboundDeliveryRecord[];
+  nextCursor: string | null;
+}
+
+export type OutboundDeliveryPatch = Partial<
+  Pick<
+    OutboundDeliveryRecord,
+    | 'status'
+    | 'reason'
+    | 'attempts'
+    | 'attemptLog'
+    | 'attemptLogSeq'
+    | 'nextAttemptAt'
+    | 'leaseToken'
+    | 'leaseUntil'
+    | 'lastStatusCode'
+    | 'lastError'
+    | 'finishedAt'
+    | 'resubmittedAt'
+    | 'resubmitCount'
+  >
+>;
+
+/** CAS request for `updateOutboundDelivery` (C2): undefined = don't check, null = must be null. */
+export interface OutboundDeliveryCas {
+  expect: { status?: OutboundDeliveryStatus; leaseToken?: string | null };
+  patch: OutboundDeliveryPatch;
+}
+
+/** Claim request for `claimOutboundDeliveries` (C2). */
+export interface ClaimOutboundDeliveriesRequest {
+  now: Date;
+  limit: number;
+  perSubscriptionLimit: number;
+  leaseToken: string;
+  leaseMs: number;
+}
+
+/** A claimed delivery carries the subscription's resolved send timeout (C2/R3). */
+export type ClaimedOutboundDelivery = OutboundDeliveryRecord & { resolvedTimeoutMs: number };
+
+/** Cancel all pending deliveries of one subscription (C2, C8). */
+export interface CancelPendingOutboundDeliveriesRequest {
+  subscriptionId: string;
+  now: Date;
+  reason: OutboundCancelReason;
+}
+
+/** Visibility snapshot for the outbound layer (C2, C10). */
+export interface OutboundStats {
+  pending: number;
+  inflight: number;
+  dead: number;
+  /** created_at of the oldest pending delivery; null when none. */
+  oldestPendingAt: Date | null;
+  /** finished_at of the oldest dead delivery; null when none. */
+  oldestDeadAt: Date | null;
+  subscriptions: number;
+  /** Dead count per subscription id, dangling (deleted) ids included; sum === dead. */
+  deadBySubscription: Record<string, number>;
+}
+
+/** Retention sweep filter for outbound rows (C2, C10). */
+export interface PruneOutboundFilter {
+  eventsBefore: Date;
+  deliveriesBefore: Date;
+}
+
+export interface PruneOutboundResult {
+  deliveries: number;
+  events: number;
 }
 
 /** CAS transition request for a delivery (K22). */
@@ -407,4 +543,102 @@ export interface Storage {
   listSourceTaskDrift(sourceId?: string): Promise<SourceTaskDriftRecord[]>;
   /** Delete one rejected-drift row; idempotent no-op when absent. */
   deleteSourceTaskDrift(sourceId: string, taskName: string, digest: string): Promise<void>;
+
+  // --- outbound webhooks (intent:90, requirements:265; brainstorm:303 §23 C2) ---
+  /** Insert or update by id; every field is written verbatim (callers compose). */
+  upsertOutboundSubscription(subscription: OutboundSubscriptionRecord): Promise<{ created: boolean }>;
+  getOutboundSubscription(id: string): Promise<OutboundSubscriptionRecord | null>;
+  /** All subscriptions, ordered by id ASC (no pagination). */
+  listOutboundSubscriptions(): Promise<OutboundSubscriptionRecord[]>;
+  deleteOutboundSubscription(id: string): Promise<boolean>;
+  /** CAS update (expect: undefined = skip, null = must be null); patch covers any field except id/createdAt. */
+  updateOutboundSubscription(id: string, cas: OutboundSubscriptionCas): Promise<boolean>;
+  /** CAS secret rotation: UPDATE WHERE id=? AND secret=expectSecret. false = CAS conflict. */
+  rotateOutboundSecret(id: string, rotation: OutboundSecretRotation): Promise<boolean>;
+  /** Create-if-absent by id: an existing event is untouched → {created:false}. */
+  appendOutboundEvent(event: OutboundEventRecord): Promise<{ created: boolean }>;
+  updateOutboundEvent(id: string, cas: OutboundEventCas): Promise<boolean>;
+  getOutboundEvent(id: string): Promise<OutboundEventRecord | null>;
+  /** occurredAt DESC, id DESC; since >=, until <; keyset cursor {a,i}; limit clamp 1..200 default 50. */
+  listOutboundEvents(filter?: OutboundEventListFilter): Promise<OutboundEventListResult>;
+  /** Create-if-absent by UNIQUE(event_id, subscription_id): existing row untouched → {created:false}. */
+  createOutboundDelivery(delivery: OutboundDeliveryRecord): Promise<{ created: boolean }>;
+  getOutboundDelivery(id: string): Promise<OutboundDeliveryRecord | null>;
+  /** createdAt DESC, id DESC; cursor {c,i}; eventType exact match; limit clamp 1..200 default 50. */
+  listOutboundDeliveries(filter?: OutboundDeliveryListFilter): Promise<OutboundDeliveryListResult>;
+  updateOutboundDelivery(id: string, cas: OutboundDeliveryCas): Promise<boolean>;
+  /**
+   * Claim due work: candidates are (pending && nextAttemptAt<=now) OR (inflight && leaseUntil<now),
+   * except rows of paused subscriptions. Exempt rows (missing/disabled subscription) first, then
+   * cap-gated; within a group nextAttemptAt ASC, createdAt ASC, id ASC. perSubscriptionLimit binds
+   * only cap-gated rows and counts the subscription's inflight rows in the snapshot before taking.
+   * Returns only rows whose CAS transition was actually applied. On claim: status=inflight,
+   * attempts+1, leaseToken/leaseUntil stamped; a reclaim (expired lease) also appends a
+   * `lease-expired` attemptLog entry and bumps attemptLogSeq atomically. resolvedTimeoutMs =
+   * subscription.timeoutMs ?? 15000 (missing → 15000).
+   */
+  claimOutboundDeliveries(request: ClaimOutboundDeliveriesRequest): Promise<ClaimedOutboundDelivery[]>;
+  /** pending → cancelled (reason, finishedAt=now, lease cleared) for one subscription; returns count. */
+  cancelPendingOutboundDeliveries(request: CancelPendingOutboundDeliveriesRequest): Promise<number>;
+  outboundStats(): Promise<OutboundStats>;
+  /**
+   * Delete terminal (delivered|cancelled|discarded) deliveries finished before deliveriesBefore
+   * (dead/pending/inflight never), then events created before eventsBefore whose fanout is done
+   * and that have no delivery rows left.
+   */
+  pruneOutbound(filter: PruneOutboundFilter): Promise<PruneOutboundResult>;
+}
+
+
+/** The outbound-webhook half of {@link Storage} (C2). */
+export type OutboundStorageMethods = Pick<
+  Storage,
+  | 'upsertOutboundSubscription'
+  | 'getOutboundSubscription'
+  | 'listOutboundSubscriptions'
+  | 'deleteOutboundSubscription'
+  | 'updateOutboundSubscription'
+  | 'rotateOutboundSecret'
+  | 'appendOutboundEvent'
+  | 'updateOutboundEvent'
+  | 'getOutboundEvent'
+  | 'listOutboundEvents'
+  | 'createOutboundDelivery'
+  | 'getOutboundDelivery'
+  | 'listOutboundDeliveries'
+  | 'updateOutboundDelivery'
+  | 'claimOutboundDeliveries'
+  | 'cancelPendingOutboundDeliveries'
+  | 'outboundStats'
+  | 'pruneOutbound'
+>;
+
+/**
+ * Loud placeholder for adapters that have not implemented the outbound layer
+ * yet (tasks 6066-6069 replace this spread with the real implementation).
+ */
+export function createUnimplementedOutboundStorage(): OutboundStorageMethods {
+  const fail = (method: string): never => {
+    throw new Error(`storage: ${method} is not implemented by this adapter (outbound webhooks, tasks 6066-6069)`);
+  };
+  return {
+    upsertOutboundSubscription: async () => fail('upsertOutboundSubscription'),
+    getOutboundSubscription: async () => fail('getOutboundSubscription'),
+    listOutboundSubscriptions: async () => fail('listOutboundSubscriptions'),
+    deleteOutboundSubscription: async () => fail('deleteOutboundSubscription'),
+    updateOutboundSubscription: async () => fail('updateOutboundSubscription'),
+    rotateOutboundSecret: async () => fail('rotateOutboundSecret'),
+    appendOutboundEvent: async () => fail('appendOutboundEvent'),
+    updateOutboundEvent: async () => fail('updateOutboundEvent'),
+    getOutboundEvent: async () => fail('getOutboundEvent'),
+    listOutboundEvents: async () => fail('listOutboundEvents'),
+    createOutboundDelivery: async () => fail('createOutboundDelivery'),
+    getOutboundDelivery: async () => fail('getOutboundDelivery'),
+    listOutboundDeliveries: async () => fail('listOutboundDeliveries'),
+    updateOutboundDelivery: async () => fail('updateOutboundDelivery'),
+    claimOutboundDeliveries: async () => fail('claimOutboundDeliveries'),
+    cancelPendingOutboundDeliveries: async () => fail('cancelPendingOutboundDeliveries'),
+    outboundStats: async () => fail('outboundStats'),
+    pruneOutbound: async () => fail('pruneOutbound'),
+  };
 }

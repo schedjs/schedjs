@@ -132,6 +132,78 @@ export const PARITY_SCENARIOS: ParityScenario[] = [
     ],
   },
   {
+    name: 'outbound-subscriptions',
+    props: {
+      subscriptions: [
+        {
+          id: 's1',
+          url: 'https://alerts.example/hook',
+          types: ['run.failed', 'run.succeeded'],
+          paused: false,
+          disabled: false,
+          hasSecret: true,
+          lastDeliveredAt: '2026-01-01T00:00:00.000Z',
+        },
+        { id: 's2', url: 'https://slow.example/hook', types: ['run.failed'], paused: true, disabled: false },
+        { id: 's3', url: 'https://gone.example/hook', types: ['run.failed'], paused: false, disabled: true, disabledBy: 'gone' },
+        { id: 's4', url: 'https://file.example/hook', types: ['run.failed'], paused: false, disabled: false, fileManaged: true },
+      ],
+      stats: { deadBySubscription: { s1: 2 } },
+    },
+    steps: [
+      { name: 'initial' },
+      { name: 'paused', steps: [{ ref: 'Outbound subscriptions', action: 'setAction', args: ['s1', 'pause'] }] },
+      { name: 'rotated', steps: [{ ref: 'Outbound subscriptions', action: 'rotate', args: ['s1'] }] },
+      { name: 'removed', steps: [{ ref: 'Outbound subscriptions', action: 'remove', args: ['s2'] }] },
+    ],
+  },
+  {
+    name: 'outbound-deliveries',
+    props: {
+      deliveries: [
+        {
+          id: 'dlv_1',
+          eventId: 'evt_1',
+          subscriptionId: 's1',
+          status: 'dead',
+          attempts: 10,
+          lastStatusCode: 500,
+          lastError: 'server error',
+          nextAttemptAt: '2026-01-01T01:00:00.000Z',
+        },
+        { id: 'dlv_2', eventId: 'evt_2', subscriptionId: 's2', status: 'delivered', attempts: 1, lastStatusCode: 200 },
+      ],
+      subscriptions: [
+        { id: 's1', url: 'https://alerts.example/hook' },
+        { id: 's2', url: 'https://slow.example/hook' },
+      ],
+      filter: { status: 'dead' },
+      detail: {
+        id: 'dlv_1',
+        eventId: 'evt_1',
+        subscriptionId: 's1',
+        status: 'dead',
+        attempts: 10,
+        attemptLog: [
+          { n: 1, at: '2026-01-01T00:00:00.000Z', statusCode: 500, durationMs: 120, error: 'server error', responseBody: 'oops' },
+        ],
+        event: {
+          id: 'evt_1',
+          type: 'run.failed',
+          occurredAt: '2026-01-01T00:00:00.000Z',
+          payload: { type: 'run.failed', taskName: 'nightly' },
+        },
+      },
+    },
+    steps: [
+      { name: 'initial' },
+      { name: 'delivered-status', steps: [{ ref: 'Outbound deliveries', action: 'setStatus', args: ['delivered'] }] },
+      { name: 'subscription-set', steps: [{ ref: 'Outbound deliveries', action: 'setSubscription', args: ['s1'] }] },
+      { name: 'selected', steps: [{ ref: 'Outbound deliveries', action: 'select', args: ['dlv_1'] }] },
+      { name: 'resubmitted', steps: [{ ref: 'Outbound deliveries', action: 'resubmit', args: ['dlv_1'] }] },
+    ],
+  },
+  {
     name: 'badge',
     props: { variant: 'success', dot: true, count: 12, max: 10, text: '10+' },
     steps: [{ name: 'initial' }],

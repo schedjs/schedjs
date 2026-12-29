@@ -17,6 +17,8 @@ import { QueueHealth } from '../items/queue-health/react/queue-health.js';
 import { RunsBlock } from '../items/runs-block/react/runs-block.js';
 import { ScheduleForm } from '../items/schedule-form/react/schedule-form.js';
 import { WebhookDeliveries } from '../items/webhook-deliveries/react/webhook-deliveries.js';
+import { OutboundSubscriptions } from '../items/outbound-subscriptions/react/outbound-subscriptions.js';
+import { OutboundDeliveries } from '../items/outbound-deliveries/react/outbound-deliveries.js';
 import { TokensList } from '../items/tokens-list/react/tokens-list.js';
 import { UpcomingRuns } from '../items/upcoming-runs/react/upcoming-runs.js';
 import { DataTable } from '../items/data-table/react/data-table.js';
@@ -32,6 +34,8 @@ import QueueHealthVue from '../items/queue-health/vue/queue-health.vue';
 import RunsBlockVue from '../items/runs-block/vue/runs-block.vue';
 import ScheduleFormVue from '../items/schedule-form/vue/schedule-form.vue';
 import WebhookDeliveriesVue from '../items/webhook-deliveries/vue/webhook-deliveries.vue';
+import OutboundSubscriptionsVue from '../items/outbound-subscriptions/vue/outbound-subscriptions.vue';
+import OutboundDeliveriesVue from '../items/outbound-deliveries/vue/outbound-deliveries.vue';
 import TokensListVue from '../items/tokens-list/vue/tokens-list.vue';
 import UpcomingRunsVue from '../items/upcoming-runs/vue/upcoming-runs.vue';
 import DataTableVue from '../items/data-table/vue/data-table.vue';
@@ -52,6 +56,8 @@ const REACT: Record<string, AnyComponent> = {
   'runs-block': RunsBlock as never,
   'schedule-form': ScheduleForm as never,
   'webhook-deliveries': WebhookDeliveries as never,
+  'outbound-subscriptions': OutboundSubscriptions as never,
+  'outbound-deliveries': OutboundDeliveries as never,
   'tokens-list': TokensList as never,
   'upcoming-runs': UpcomingRuns as never,
   'data-table': DataTable as never,
@@ -69,6 +75,8 @@ const VUE: Record<string, AnyComponent> = {
   'runs-block': RunsBlockVue as never,
   'schedule-form': ScheduleFormVue as never,
   'webhook-deliveries': WebhookDeliveriesVue as never,
+  'outbound-subscriptions': OutboundSubscriptionsVue as never,
+  'outbound-deliveries': OutboundDeliveriesVue as never,
   'tokens-list': TokensListVue as never,
   'upcoming-runs': UpcomingRunsVue as never,
   'data-table': DataTableVue as never,

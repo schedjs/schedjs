@@ -31,6 +31,18 @@ import type {
   UserRole,
   RunUpdate,
   WebhookRecord,
+  CancelPendingOutboundDeliveriesRequest,
+  ClaimedOutboundDelivery,
+  ClaimOutboundDeliveriesRequest,
+  OutboundAttemptLogEntry,
+  OutboundDeliveryListResult,
+  OutboundDeliveryRecord,
+  OutboundEventListResult,
+  OutboundEventRecord,
+  OutboundPreset,
+  OutboundStats,
+  OutboundSubscriptionRecord,
+  PruneOutboundResult,
 } from '@schedjs/core';
 
 /** DB name from a postgres URI path (`postgres://u:p@host:5432/mydb` → `mydb`). */
@@ -484,6 +496,234 @@ function rowToTriggerToken(row: TriggerTokenRow): TriggerToken {
     revokedAt: date(num(row.revoked_at)),
     lastUsedAt: date(num(row.last_used_at)),
   };
+}
+
+interface OutboundSubscriptionRow {
+  id: string;
+  url: string;
+  secret: string;
+  previous_secret: string | null;
+  previous_secret_expires_at: string | number | null;
+  types_json: string;
+  task_names_json: string | null;
+  external_ids_json: string | null;
+  headers_json: string | null;
+  allow_private: boolean;
+  timeout_ms: string | number | null;
+  paused: boolean;
+  disabled: boolean;
+  disabled_by: string | null;
+  disabled_at: string | number | null;
+  enabled_at: string | number | null;
+  last_delivered_at: string | number | null;
+  preset: string | null;
+  preset_config_json: string | null;
+  file_managed: boolean;
+  dedup_key: string | null;
+  created_at: string | number;
+  updated_at: string | number;
+}
+
+interface OutboundEventRow {
+  id: string;
+  type: string;
+  contract_version: string | number;
+  occurred_at: string | number;
+  task_name: string | null;
+  schedule_id: string | null;
+  external_id: string | null;
+  run_id: string | null;
+  payload_json: string;
+  fanout_done: boolean;
+  fanout_attempts: string | number;
+  created_at: string | number;
+}
+
+interface OutboundDeliveryRow {
+  id: string;
+  event_id: string;
+  subscription_id: string;
+  status: string;
+  reason: string | null;
+  attempts: string | number;
+  attempt_log_seq: string | number;
+  next_attempt_at: string | number;
+  lease_token: string | null;
+  lease_until: string | number | null;
+  last_status_code: string | number | null;
+  last_error: string | null;
+  attempt_log_json: string;
+  created_at: string | number;
+  resubmitted_at: string | number | null;
+  resubmit_count: string | number;
+  finished_at: string | number | null;
+}
+
+type OutboundSqlValue = string | number | boolean | null;
+
+/** Clamp a list limit: 1..200, default 50 (non-finite input falls back to the default). */
+function clampOutboundLimit(limit: number | undefined): number {
+  const raw = Math.trunc(limit ?? 50);
+  return Math.min(200, Math.max(1, Number.isFinite(raw) ? raw : 50));
+}
+
+/** Binary id order (matches SQL collation, unlike localeCompare). */
+function compareOutboundIds(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/** Keyset cursor: base64url JSON — events {a: occurredAt ISO, i: id}, deliveries {c: createdAt ISO, i: id}. */
+function encodeOutboundCursor(payload: { a?: string; c?: string; i: string }): string {
+  return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+}
+
+function decodeOutboundCursor(cursor: string): { a?: string; c?: string; i: string } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
+  } catch {
+    throw new Error('invalid-cursor');
+  }
+  if (typeof parsed !== 'object' || parsed === null) throw new Error('invalid-cursor');
+  const { a, c, i } = parsed as { a?: unknown; c?: unknown; i?: unknown };
+  if (typeof i !== 'string') throw new Error('invalid-cursor');
+  if (a !== undefined && typeof a !== 'string') throw new Error('invalid-cursor');
+  if (c !== undefined && typeof c !== 'string') throw new Error('invalid-cursor');
+  return { ...(a === undefined ? {} : { a }), ...(c === undefined ? {} : { c }), i };
+}
+
+/** attemptLog round-trips through JSON with ISO dates for entry.at (C1). */
+function attemptLogToJson(log: OutboundAttemptLogEntry[]): string {
+  return JSON.stringify(log.map((entry) => ({ ...entry, at: entry.at.toISOString() })));
+}
+
+function attemptLogFromJson(raw: string | null): OutboundAttemptLogEntry[] {
+  const list = json(raw);
+  if (!Array.isArray(list)) return [];
+  return list.map((value) => {
+    const entry = value as Omit<OutboundAttemptLogEntry, 'at'> & { at: string };
+    return { ...entry, at: new Date(entry.at) };
+  });
+}
+
+function rowToOutboundSubscription(row: OutboundSubscriptionRow): OutboundSubscriptionRecord {
+  return {
+    id: row.id,
+    url: row.url,
+    secret: row.secret,
+    previousSecret: row.previous_secret,
+    previousSecretExpiresAt: date(num(row.previous_secret_expires_at)),
+    types: (json(row.types_json) as string[] | null) ?? [],
+    taskNames: row.task_names_json === null ? null : ((json(row.task_names_json) as string[] | null) ?? null),
+    externalIds: row.external_ids_json === null ? null : ((json(row.external_ids_json) as string[] | null) ?? null),
+    headers: row.headers_json === null ? null : ((json(row.headers_json) as Record<string, string> | null) ?? null),
+    allowPrivate: Boolean(row.allow_private),
+    timeoutMs: num(row.timeout_ms),
+    paused: Boolean(row.paused),
+    disabled: Boolean(row.disabled),
+    disabledBy: (row.disabled_by as DisabledBy | null) ?? null,
+    disabledAt: date(num(row.disabled_at)),
+    enabledAt: date(num(row.enabled_at)),
+    lastDeliveredAt: date(num(row.last_delivered_at)),
+    preset: (row.preset as OutboundPreset | null) ?? null,
+    presetConfig:
+      row.preset_config_json === null
+        ? null
+        : ((json(row.preset_config_json) as Record<string, unknown> | null) ?? null),
+    fileManaged: Boolean(row.file_managed),
+    dedupKey: row.dedup_key,
+    createdAt: new Date(Number(row.created_at)),
+    updatedAt: new Date(Number(row.updated_at)),
+  };
+}
+
+function rowToOutboundEvent(row: OutboundEventRow): OutboundEventRecord {
+  return {
+    id: row.id,
+    type: row.type,
+    contractVersion: Number(row.contract_version),
+    occurredAt: new Date(Number(row.occurred_at)),
+    taskName: row.task_name,
+    scheduleId: row.schedule_id,
+    externalId: row.external_id,
+    runId: row.run_id,
+    payload: (json(row.payload_json) as Record<string, unknown>) ?? {},
+    fanoutDone: Boolean(row.fanout_done),
+    fanoutAttempts: Number(row.fanout_attempts),
+    createdAt: new Date(Number(row.created_at)),
+  };
+}
+
+function rowToOutboundDelivery(row: OutboundDeliveryRow): OutboundDeliveryRecord {
+  return {
+    id: row.id,
+    eventId: row.event_id,
+    subscriptionId: row.subscription_id,
+    status: row.status as OutboundDeliveryRecord['status'],
+    reason: (row.reason as OutboundDeliveryRecord['reason']) ?? null,
+    attempts: Number(row.attempts),
+    attemptLogSeq: Number(row.attempt_log_seq),
+    nextAttemptAt: new Date(Number(row.next_attempt_at)),
+    leaseToken: row.lease_token,
+    leaseUntil: date(num(row.lease_until)),
+    lastStatusCode: num(row.last_status_code),
+    lastError: row.last_error,
+    attemptLog: attemptLogFromJson(row.attempt_log_json),
+    createdAt: new Date(Number(row.created_at)),
+    resubmittedAt: date(num(row.resubmitted_at)),
+    resubmitCount: Number(row.resubmit_count),
+    finishedAt: date(num(row.finished_at)),
+  };
+}
+
+/** Non-id subscription column values in INSERT/UPDATE binding order (22). */
+function outboundSubValues(sub: OutboundSubscriptionRecord): OutboundSqlValue[] {
+  return [
+    sub.url,
+    sub.secret,
+    sub.previousSecret,
+    epoch(sub.previousSecretExpiresAt),
+    JSON.stringify(sub.types ?? []),
+    jsonString(sub.taskNames),
+    jsonString(sub.externalIds),
+    jsonString(sub.headers),
+    sub.allowPrivate,
+    sub.timeoutMs,
+    sub.paused,
+    sub.disabled,
+    sub.disabledBy,
+    epoch(sub.disabledAt),
+    epoch(sub.enabledAt),
+    epoch(sub.lastDeliveredAt),
+    sub.preset,
+    jsonString(sub.presetConfig),
+    sub.fileManaged,
+    sub.dedupKey,
+    sub.createdAt.getTime(),
+    sub.updatedAt.getTime(),
+  ];
+}
+
+/** Non-id delivery column values in INSERT binding order (16). */
+function outboundDeliveryValues(d: OutboundDeliveryRecord): OutboundSqlValue[] {
+  return [
+    d.eventId,
+    d.subscriptionId,
+    d.status,
+    d.reason,
+    d.attempts,
+    d.attemptLogSeq,
+    d.nextAttemptAt.getTime(),
+    d.leaseToken,
+    epoch(d.leaseUntil),
+    d.lastStatusCode,
+    d.lastError,
+    attemptLogToJson(d.attemptLog ?? []),
+    d.createdAt.getTime(),
+    epoch(d.resubmittedAt),
+    d.resubmitCount,
+    epoch(d.finishedAt),
+  ];
 }
 
 function webhookValues(w: WebhookRecord): Array<string | number | null | boolean> {
@@ -941,6 +1181,89 @@ const MIGRATIONS: Array<{ version: number; up: Array<string | ((pool: Pool) => P
        ON CONFLICT DO NOTHING`,
     ],
   },
+  {
+    // v17 — outbound webhooks (task:6068; brainstorm:303 §23 C1): subscriptions,
+    // events, deliveries + the 9 C1 indexes. Timestamps follow this adapter's
+    // BIGINT epoch-ms convention (same as every other table here) — millisecond
+    // precision exactly like the sqlite/mysql schemas. Everything is
+    // IF NOT EXISTS, so a partially applied v17 resumes cleanly; re-open skips
+    // by version.
+    version: 17,
+    up: [
+      `CREATE TABLE IF NOT EXISTS outbound_subscriptions (
+        id                         VARCHAR(255) PRIMARY KEY,
+        url                        VARCHAR(2048) NOT NULL,
+        secret                     TEXT          NOT NULL,
+        previous_secret            TEXT,
+        previous_secret_expires_at BIGINT,
+        types_json                 TEXT          NOT NULL,
+        task_names_json            TEXT,
+        external_ids_json          TEXT,
+        headers_json               TEXT,
+        allow_private              BOOLEAN       NOT NULL DEFAULT false,
+        timeout_ms                 INT,
+        paused                     BOOLEAN       NOT NULL DEFAULT false,
+        disabled                   BOOLEAN       NOT NULL DEFAULT false,
+        disabled_by                VARCHAR(16),
+        disabled_at                BIGINT,
+        enabled_at                 BIGINT,
+        last_delivered_at          BIGINT,
+        preset                     VARCHAR(32),
+        preset_config_json         TEXT,
+        file_managed               BOOLEAN       NOT NULL DEFAULT true,
+        dedup_key                  VARCHAR(255),
+        created_at                 BIGINT        NOT NULL,
+        updated_at                 BIGINT        NOT NULL,
+        scope                      VARCHAR(64)   NOT NULL DEFAULT 'default'
+      )`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_outbound_subs_dedup ON outbound_subscriptions (dedup_key)`,
+      `CREATE TABLE IF NOT EXISTS outbound_events (
+        id               VARCHAR(255) PRIMARY KEY,
+        type             VARCHAR(64)  NOT NULL,
+        contract_version INT          NOT NULL DEFAULT 1,
+        occurred_at      BIGINT       NOT NULL,
+        task_name        VARCHAR(255),
+        schedule_id      VARCHAR(255),
+        external_id      VARCHAR(255),
+        run_id           VARCHAR(255),
+        payload_json     TEXT         NOT NULL,
+        fanout_done      BOOLEAN      NOT NULL DEFAULT false,
+        fanout_attempts  INT          NOT NULL DEFAULT 0,
+        created_at       BIGINT       NOT NULL,
+        scope            VARCHAR(64)  NOT NULL DEFAULT 'default'
+      )`,
+      // COLLATE "C" matches the `type COLLATE "C" = $n` predicates so the index stays usable
+      // (and the type match is case-sensitive regardless of the database collation).
+      `CREATE INDEX IF NOT EXISTS idx_outbound_events_type_at ON outbound_events (type COLLATE "C", occurred_at)`,
+      `CREATE INDEX IF NOT EXISTS idx_outbound_events_at ON outbound_events (occurred_at)`,
+      `CREATE INDEX IF NOT EXISTS idx_outbound_events_fanout ON outbound_events (fanout_done)`,
+      `CREATE TABLE IF NOT EXISTS outbound_deliveries (
+        id               VARCHAR(255) PRIMARY KEY,
+        event_id         VARCHAR(255) NOT NULL,
+        subscription_id  VARCHAR(255) NOT NULL,
+        status           VARCHAR(32)  NOT NULL,
+        reason           VARCHAR(32),
+        attempts         INT          NOT NULL DEFAULT 0,
+        attempt_log_seq  INT          NOT NULL DEFAULT 0,
+        next_attempt_at  BIGINT       NOT NULL,
+        lease_token      VARCHAR(255),
+        lease_until      BIGINT,
+        last_status_code INT,
+        last_error       VARCHAR(64),
+        attempt_log_json TEXT         NOT NULL,
+        created_at       BIGINT       NOT NULL,
+        resubmitted_at   BIGINT,
+        resubmit_count   INT          NOT NULL DEFAULT 0,
+        finished_at      BIGINT,
+        scope            VARCHAR(64)  NOT NULL DEFAULT 'default'
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_outbound_del_sub_at ON outbound_deliveries (subscription_id, created_at)`,
+      `CREATE INDEX IF NOT EXISTS idx_outbound_del_claim ON outbound_deliveries (status, next_attempt_at, created_at, id)`,
+      `CREATE INDEX IF NOT EXISTS idx_outbound_del_lease ON outbound_deliveries (status, lease_until)`,
+      `CREATE INDEX IF NOT EXISTS idx_outbound_del_event ON outbound_deliveries (event_id)`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_outbound_del_event_sub ON outbound_deliveries (event_id, subscription_id)`,
+    ],
+  },
 ];
 
 async function migrate(pool: Pool, rename: (sql: string) => string, schema?: string): Promise<void> {
@@ -1088,6 +1411,50 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
     return { sets, params };
   }
 
+  const OUTBOUND_SUB_COLUMNS: Record<string, { col: string; val: (v: unknown) => string | number | boolean | null }> = {
+    url: { col: 'url', val: (v) => v as string },
+    secret: { col: 'secret', val: (v) => v as string },
+    previousSecret: { col: 'previous_secret', val: (v) => (v as string | null) ?? null },
+    previousSecretExpiresAt: { col: 'previous_secret_expires_at', val: (v) => epoch((v as Date | null) ?? null) },
+    types: { col: 'types_json', val: (v) => JSON.stringify(v ?? []) },
+    taskNames: { col: 'task_names_json', val: (v) => jsonString(v) },
+    externalIds: { col: 'external_ids_json', val: (v) => jsonString(v) },
+    headers: { col: 'headers_json', val: (v) => jsonString(v) },
+    allowPrivate: { col: 'allow_private', val: (v) => Boolean(v) },
+    timeoutMs: { col: 'timeout_ms', val: (v) => (v as number | null) ?? null },
+    paused: { col: 'paused', val: (v) => Boolean(v) },
+    disabled: { col: 'disabled', val: (v) => Boolean(v) },
+    disabledBy: { col: 'disabled_by', val: (v) => (v as string | null) ?? null },
+    disabledAt: { col: 'disabled_at', val: (v) => epoch((v as Date | null) ?? null) },
+    enabledAt: { col: 'enabled_at', val: (v) => epoch((v as Date | null) ?? null) },
+    lastDeliveredAt: { col: 'last_delivered_at', val: (v) => epoch((v as Date | null) ?? null) },
+    preset: { col: 'preset', val: (v) => (v as string | null) ?? null },
+    presetConfig: { col: 'preset_config_json', val: (v) => jsonString(v) },
+    fileManaged: { col: 'file_managed', val: (v) => Boolean(v) },
+    dedupKey: { col: 'dedup_key', val: (v) => (v as string | null) ?? null },
+    updatedAt: { col: 'updated_at', val: (v) => (v as Date).getTime() },
+  };
+  const OUTBOUND_DELIVERY_COLUMNS: Record<string, { col: string; val: (v: unknown) => string | number | boolean | null }> = {
+    status: { col: 'status', val: (v) => v as string },
+    reason: { col: 'reason', val: (v) => (v as string | null) ?? null },
+    attempts: { col: 'attempts', val: (v) => v as number },
+    attemptLog: { col: 'attempt_log_json', val: (v) => attemptLogToJson((v as OutboundAttemptLogEntry[] | undefined) ?? []) },
+    attemptLogSeq: { col: 'attempt_log_seq', val: (v) => v as number },
+    nextAttemptAt: { col: 'next_attempt_at', val: (v) => (v as Date).getTime() },
+    leaseToken: { col: 'lease_token', val: (v) => (v as string | null) ?? null },
+    leaseUntil: { col: 'lease_until', val: (v) => epoch((v as Date | null) ?? null) },
+    lastStatusCode: { col: 'last_status_code', val: (v) => (v as number | null) ?? null },
+    lastError: { col: 'last_error', val: (v) => (v as string | null) ?? null },
+    finishedAt: { col: 'finished_at', val: (v) => epoch((v as Date | null) ?? null) },
+    resubmittedAt: { col: 'resubmitted_at', val: (v) => epoch((v as Date | null) ?? null) },
+    resubmitCount: { col: 'resubmit_count', val: (v) => v as number },
+  };
+  async function loadOutboundDelivery(id: string): Promise<OutboundDeliveryRecord | null> {
+    const res = await query(`SELECT * FROM outbound_deliveries WHERE id = $1`, [id]);
+    const row = res.rows[0] as OutboundDeliveryRow | undefined;
+    return row ? rowToOutboundDelivery(row) : null;
+  }
+
   async function upsertWebhookRow(w: WebhookRecord): Promise<void> {
     await query(
       `INSERT INTO webhooks
@@ -1162,6 +1529,483 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
   }
 
   return {
+    // --- outbound webhooks (task:6068; brainstorm:303 §23 C2) ---
+    async upsertOutboundSubscription(subscription) {
+      const values = outboundSubValues(subscription);
+      // Single atomic statement: `created` comes from `xmax = 0` (true only for a
+      // fresh insert), and the conflict target is the PK alone so a dedup_key
+      // collision with another id surfaces as an error instead of a fake
+      // "updated" (review 6097 §3). scope stays INSERT-only ownership.
+      const res = await query(
+        `INSERT INTO outbound_subscriptions
+          (id, url, secret, previous_secret, previous_secret_expires_at, types_json, task_names_json, external_ids_json,
+           headers_json, allow_private, timeout_ms, paused, disabled, disabled_by, disabled_at, enabled_at,
+           last_delivered_at, preset, preset_config_json, file_managed, dedup_key, created_at, updated_at, scope)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
+         ON CONFLICT (id) DO UPDATE SET
+          url = EXCLUDED.url, secret = EXCLUDED.secret, previous_secret = EXCLUDED.previous_secret,
+          previous_secret_expires_at = EXCLUDED.previous_secret_expires_at, types_json = EXCLUDED.types_json,
+          task_names_json = EXCLUDED.task_names_json, external_ids_json = EXCLUDED.external_ids_json,
+          headers_json = EXCLUDED.headers_json, allow_private = EXCLUDED.allow_private, timeout_ms = EXCLUDED.timeout_ms,
+          paused = EXCLUDED.paused, disabled = EXCLUDED.disabled, disabled_by = EXCLUDED.disabled_by,
+          disabled_at = EXCLUDED.disabled_at, enabled_at = EXCLUDED.enabled_at, last_delivered_at = EXCLUDED.last_delivered_at,
+          preset = EXCLUDED.preset, preset_config_json = EXCLUDED.preset_config_json, file_managed = EXCLUDED.file_managed,
+          dedup_key = EXCLUDED.dedup_key, created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at
+         RETURNING (xmax = 0) AS created`,
+        [subscription.id, ...values, currentScope()],
+      );
+      return { created: Boolean(res.rows[0]?.created) };
+    },
+
+    async getOutboundSubscription(id) {
+      const res = await query(`SELECT * FROM outbound_subscriptions WHERE id = $1`, [id]);
+      const row = res.rows[0] as OutboundSubscriptionRow | undefined;
+      return row ? rowToOutboundSubscription(row) : null;
+    },
+
+    async listOutboundSubscriptions() {
+      const res = await query(`SELECT * FROM outbound_subscriptions ORDER BY id ASC`);
+      return (res.rows as unknown as OutboundSubscriptionRow[]).map(rowToOutboundSubscription);
+    },
+
+    async deleteOutboundSubscription(id) {
+      const res = await query(`DELETE FROM outbound_subscriptions WHERE id = $1`, [id]);
+      return (res.rowCount ?? 0) > 0;
+    },
+
+    async updateOutboundSubscription(id, cas) {
+      const { sets, params } = buildSets(OUTBOUND_SUB_COLUMNS, cas.patch as unknown as Record<string, unknown>);
+      const p: OutboundSqlValue[] = [...params];
+      const ph = () => `$${p.length + 1}`;
+      const where: string[] = [`id = ${ph()}`];
+      p.push(id);
+      const expect = cas.expect ?? {};
+      if (expect.disabled !== undefined) {
+        where.push(`disabled = ${ph()}`);
+        p.push(Boolean(expect.disabled));
+      }
+      if (expect.disabledBy !== undefined) {
+        if (expect.disabledBy === null) where.push('disabled_by IS NULL');
+        else {
+          where.push(`disabled_by COLLATE "C" = ${ph()}`);
+          p.push(expect.disabledBy);
+        }
+      }
+      if (expect.secret !== undefined) {
+        where.push(`secret COLLATE "C" = ${ph()}`);
+        p.push(expect.secret);
+      }
+      if (sets.length === 0) {
+        const res = await query(`SELECT 1 FROM outbound_subscriptions WHERE ${where.join(' AND ')}`, p);
+        return res.rows.length > 0;
+      }
+      const res = await query(
+        `UPDATE outbound_subscriptions SET ${sets.join(', ')} WHERE ${where.join(' AND ')}`,
+        p,
+      );
+      return res.rowCount === 1;
+    },
+
+    async rotateOutboundSecret(id, rotation) {
+      const res = await query(
+        `UPDATE outbound_subscriptions
+         SET secret = $1, previous_secret = $2, previous_secret_expires_at = $3, updated_at = $4
+         WHERE id = $5 AND secret COLLATE "C" = $6`,
+        [
+          rotation.newSecret,
+          rotation.previousSecret,
+          rotation.previousSecretExpiresAt.getTime(),
+          rotation.updatedAt.getTime(),
+          id,
+          rotation.expectSecret,
+        ],
+      );
+      return res.rowCount === 1;
+    },
+
+    async appendOutboundEvent(event) {
+      const res = await query(
+        `INSERT INTO outbound_events
+          (id, type, contract_version, occurred_at, task_name, schedule_id, external_id, run_id, payload_json,
+           fanout_done, fanout_attempts, created_at, scope)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+         ON CONFLICT (id) DO NOTHING`,
+        [
+          event.id,
+          event.type,
+          event.contractVersion,
+          event.occurredAt.getTime(),
+          event.taskName,
+          event.scheduleId,
+          event.externalId,
+          event.runId,
+          jsonString(event.payload) ?? 'null',
+          event.fanoutDone,
+          event.fanoutAttempts,
+          event.createdAt.getTime(),
+          currentScope(),
+        ],
+      );
+      return { created: (res.rowCount ?? 0) > 0 };
+    },
+
+    async updateOutboundEvent(id, cas) {
+      const sets: string[] = [];
+      const p: OutboundSqlValue[] = [];
+      if (cas.patch.fanoutDone !== undefined) {
+        p.push(Boolean(cas.patch.fanoutDone));
+        sets.push(`fanout_done = $${p.length}`);
+      }
+      if (cas.patch.fanoutAttempts !== undefined) {
+        p.push(cas.patch.fanoutAttempts);
+        sets.push(`fanout_attempts = $${p.length}`);
+      }
+      const where: string[] = [`id = $${p.length + 1}`];
+      p.push(id);
+      if (cas.expect.fanoutDone !== undefined) {
+        where.push(`fanout_done = $${p.length + 1}`);
+        p.push(Boolean(cas.expect.fanoutDone));
+      }
+      if (cas.expect.fanoutAttempts !== undefined) {
+        where.push(`fanout_attempts = $${p.length + 1}`);
+        p.push(cas.expect.fanoutAttempts);
+      }
+      if (sets.length === 0) {
+        const res = await query(`SELECT 1 FROM outbound_events WHERE ${where.join(' AND ')}`, p);
+        return res.rows.length > 0;
+      }
+      const res = await query(
+        `UPDATE outbound_events SET ${sets.join(', ')} WHERE ${where.join(' AND ')}`,
+        p,
+      );
+      return res.rowCount === 1;
+    },
+
+    async getOutboundEvent(id) {
+      const res = await query(`SELECT * FROM outbound_events WHERE id = $1`, [id]);
+      const row = res.rows[0] as OutboundEventRow | undefined;
+      return row ? rowToOutboundEvent(row) : null;
+    },
+
+    async listOutboundEvents(filter = {}) {
+      const limit = clampOutboundLimit(filter.limit);
+      const where: string[] = [];
+      const params: OutboundSqlValue[] = [];
+      if (filter.type !== undefined) {
+        where.push(`type COLLATE "C" = $${params.length + 1}`);
+        params.push(filter.type);
+      }
+      if (filter.taskName !== undefined) {
+        where.push(`task_name = $${params.length + 1}`);
+        params.push(filter.taskName);
+      }
+      if (filter.scheduleId !== undefined) {
+        where.push(`schedule_id = $${params.length + 1}`);
+        params.push(filter.scheduleId);
+      }
+      if (filter.since !== undefined) {
+        where.push(`occurred_at >= $${params.length + 1}`);
+        params.push(filter.since.getTime());
+      }
+      if (filter.until !== undefined) {
+        where.push(`occurred_at < $${params.length + 1}`);
+        params.push(filter.until.getTime());
+      }
+      if (filter.cursor !== undefined) {
+        const { a, i } = decodeOutboundCursor(filter.cursor);
+        if (a === undefined) throw new Error('invalid-cursor');
+        const aMs = Date.parse(a);
+        if (!Number.isFinite(aMs)) throw new Error('invalid-cursor');
+        const p1 = params.length + 1;
+        const p2 = params.length + 2;
+        const p3 = params.length + 3;
+        where.push(`(occurred_at < $${p1} OR (occurred_at = $${p2} AND id < $${p3}))`);
+        params.push(aMs, aMs, i);
+      }
+      params.push(limit + 1);
+      const sql =
+        `SELECT * FROM outbound_events ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ` +
+        `ORDER BY occurred_at DESC, id DESC LIMIT $${params.length}`;
+      const res = await query(sql, params);
+      const all = res.rows as unknown as OutboundEventRow[];
+      const hasMore = all.length > limit;
+      const page = hasMore ? all.slice(0, limit) : all;
+      const lastRow = page[page.length - 1];
+      const result: OutboundEventListResult = {
+        items: page.map(rowToOutboundEvent),
+        nextCursor:
+          hasMore && lastRow
+            ? encodeOutboundCursor({ a: new Date(Number(lastRow.occurred_at)).toISOString(), i: lastRow.id })
+            : null,
+      };
+      return result;
+    },
+
+    async createOutboundDelivery(delivery) {
+      const res = await query(
+        `INSERT INTO outbound_deliveries
+          (id, event_id, subscription_id, status, reason, attempts, attempt_log_seq, next_attempt_at, lease_token,
+           lease_until, last_status_code, last_error, attempt_log_json, created_at, resubmitted_at, resubmit_count,
+           finished_at, scope)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+         ON CONFLICT DO NOTHING`,
+        [delivery.id, ...outboundDeliveryValues(delivery), currentScope()],
+      );
+      return { created: (res.rowCount ?? 0) > 0 };
+    },
+
+    async getOutboundDelivery(id) {
+      return loadOutboundDelivery(id);
+    },
+
+    async listOutboundDeliveries(filter = {}) {
+      const limit = clampOutboundLimit(filter.limit);
+      const where: string[] = [];
+      const params: OutboundSqlValue[] = [];
+      if (filter.subscriptionId !== undefined) {
+        where.push(`subscription_id = $${params.length + 1}`);
+        params.push(filter.subscriptionId);
+      }
+      if (filter.status !== undefined) {
+        where.push(`status = $${params.length + 1}`);
+        params.push(filter.status);
+      }
+      if (filter.eventId !== undefined) {
+        where.push(`event_id = $${params.length + 1}`);
+        params.push(filter.eventId);
+      }
+      if (filter.eventType !== undefined) {
+        where.push(`event_id IN (SELECT id FROM outbound_events WHERE type COLLATE "C" = $${params.length + 1})`);
+        params.push(filter.eventType);
+      }
+      if (filter.cursor !== undefined) {
+        const { c, i } = decodeOutboundCursor(filter.cursor);
+        if (c === undefined) throw new Error('invalid-cursor');
+        const cMs = Date.parse(c);
+        if (!Number.isFinite(cMs)) throw new Error('invalid-cursor');
+        const p1 = params.length + 1;
+        const p2 = params.length + 2;
+        const p3 = params.length + 3;
+        where.push(`(created_at < $${p1} OR (created_at = $${p2} AND id < $${p3}))`);
+        params.push(cMs, cMs, i);
+      }
+      params.push(limit + 1);
+      const sql =
+        `SELECT * FROM outbound_deliveries ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ` +
+        `ORDER BY created_at DESC, id DESC LIMIT $${params.length}`;
+      const res = await query(sql, params);
+      const all = res.rows as unknown as OutboundDeliveryRow[];
+      const hasMore = all.length > limit;
+      const page = hasMore ? all.slice(0, limit) : all;
+      const lastRow = page[page.length - 1];
+      const result: OutboundDeliveryListResult = {
+        items: page.map(rowToOutboundDelivery),
+        nextCursor:
+          hasMore && lastRow
+            ? encodeOutboundCursor({ c: new Date(Number(lastRow.created_at)).toISOString(), i: lastRow.id })
+            : null,
+      };
+      return result;
+    },
+
+    async updateOutboundDelivery(id, cas) {
+      const { sets, params } = buildSets(OUTBOUND_DELIVERY_COLUMNS, cas.patch as unknown as Record<string, unknown>);
+      const p: OutboundSqlValue[] = [...params];
+      const ph = () => `$${p.length + 1}`;
+      const where: string[] = [`id = ${ph()}`];
+      p.push(id);
+      if (cas.expect.status !== undefined) {
+        where.push(`status = ${ph()}`);
+        p.push(cas.expect.status);
+      }
+      if (cas.expect.leaseToken !== undefined) {
+        if (cas.expect.leaseToken === null) where.push('lease_token IS NULL');
+        else {
+          where.push(`lease_token COLLATE "C" = ${ph()}`);
+          p.push(cas.expect.leaseToken);
+        }
+      }
+      if (sets.length === 0) {
+        const res = await query(`SELECT 1 FROM outbound_deliveries WHERE ${where.join(' AND ')}`, p);
+        return res.rows.length > 0;
+      }
+      const res = await query(`UPDATE outbound_deliveries SET ${sets.join(', ')} WHERE ${where.join(' AND ')}`, p);
+      return res.rowCount === 1;
+    },
+
+    async claimOutboundDeliveries(request) {
+      const { now: nowDate, limit, perSubscriptionLimit, leaseToken, leaseMs } = request;
+      if (limit <= 0) return [];
+      const nowMs = nowDate.getTime();
+      const subs = new Map<string, { paused: boolean; disabled: boolean; timeoutMs: number | null }>();
+      const subRes = await query(`SELECT * FROM outbound_subscriptions`);
+      for (const row of subRes.rows as unknown as OutboundSubscriptionRow[]) {
+        subs.set(row.id, {
+          paused: Boolean(row.paused),
+          disabled: Boolean(row.disabled),
+          timeoutMs: num(row.timeout_ms),
+        });
+      }
+      const candidateRes = await query(
+        `SELECT d.* FROM outbound_deliveries d
+         LEFT JOIN outbound_subscriptions s ON s.id = d.subscription_id
+         WHERE (s.id IS NULL OR s.paused = false)
+           AND (
+             (d.status = 'pending' AND d.next_attempt_at <= $1)
+             OR (d.status = 'inflight' AND d.lease_until IS NOT NULL AND d.lease_until < $2)
+           )`,
+        [nowMs, nowMs],
+      );
+      const candidates = (candidateRes.rows as unknown as OutboundDeliveryRow[]).map(rowToOutboundDelivery);
+      const isExempt = (d: OutboundDeliveryRecord): boolean => {
+        const sub = subs.get(d.subscriptionId);
+        return sub === undefined || sub.disabled;
+      };
+      candidates.sort(
+        (a, b) =>
+          Number(isExempt(b)) - Number(isExempt(a)) ||
+          a.nextAttemptAt.getTime() - b.nextAttemptAt.getTime() ||
+          a.createdAt.getTime() - b.createdAt.getTime() ||
+          compareOutboundIds(a.id, b.id),
+      );
+      // perSubscriptionLimit counts inflight rows of the subscription in the snapshot before taking
+      const inflightBySub = new Map<string, number>();
+      const countRes = await query(
+        `SELECT subscription_id, COUNT(*) AS c FROM outbound_deliveries WHERE status = 'inflight' GROUP BY subscription_id`,
+      );
+      for (const row of countRes.rows as Array<{ subscription_id: string; c: string | number }>) {
+        inflightBySub.set(row.subscription_id, Number(row.c));
+      }
+
+      const newTaken = new Map<string, number>();
+      const selected: OutboundDeliveryRecord[] = [];
+      for (const d of candidates) {
+        if (selected.length >= limit) break;
+        if (isExempt(d)) {
+          selected.push(d); // exempt from the per-subscription cap
+          continue;
+        }
+        if (d.status === 'inflight') {
+          // reclaim keeps its own inflight slot: it is already counted in inflightBySub, so it
+          // neither consumes a new slot nor gets blocked by the cap (no stuck leases)
+          selected.push(d);
+          continue;
+        }
+        const taken = newTaken.get(d.subscriptionId) ?? 0;
+        const cap = Math.max(0, perSubscriptionLimit - (inflightBySub.get(d.subscriptionId) ?? 0));
+        if (taken >= cap) continue;
+        newTaken.set(d.subscriptionId, taken + 1);
+        selected.push(d);
+      }
+
+      const leaseUntilMs = nowMs + leaseMs;
+      const claimed: ClaimedOutboundDelivery[] = [];
+      for (const cur of selected) {
+        let applied = false;
+        if (cur.status === 'inflight') {
+          const seq = cur.attemptLogSeq + 1;
+          const log: OutboundAttemptLogEntry[] = [
+            ...cur.attemptLog,
+            { n: seq, at: nowDate, statusCode: null, durationMs: null, error: 'lease-expired', responseBody: null },
+          ];
+          const res = await query(
+            `UPDATE outbound_deliveries
+             SET status = 'inflight', attempts = attempts + 1, attempt_log_seq = $1, attempt_log_json = $2,
+                 lease_token = $3, lease_until = $4
+             WHERE id = $5 AND status = 'inflight' AND lease_until IS NOT NULL AND lease_until < $6
+               AND attempt_log_seq = $7`,
+            [seq, attemptLogToJson(log), leaseToken, leaseUntilMs, cur.id, nowMs, cur.attemptLogSeq],
+          );
+          applied = res.rowCount === 1;
+        } else {
+          const res = await query(
+            `UPDATE outbound_deliveries
+             SET status = 'inflight', attempts = attempts + 1, lease_token = $1, lease_until = $2
+             WHERE id = $3 AND status = 'pending' AND next_attempt_at <= $4`,
+            [leaseToken, leaseUntilMs, cur.id, nowMs],
+          );
+          applied = res.rowCount === 1;
+        }
+        if (!applied) continue; // CAS lost to another claimer
+        const row = await loadOutboundDelivery(cur.id);
+        if (!row) continue;
+        const sub = subs.get(cur.subscriptionId);
+        claimed.push({ ...row, resolvedTimeoutMs: sub?.timeoutMs ?? 15000 });
+      }
+      return claimed;
+    },
+
+    async cancelPendingOutboundDeliveries(request) {
+      const res = await query(
+        `UPDATE outbound_deliveries
+         SET status = 'cancelled', reason = $1, finished_at = $2, lease_token = NULL, lease_until = NULL
+         WHERE subscription_id = $3 AND status = 'pending'`,
+        [request.reason, request.now.getTime(), request.subscriptionId],
+      );
+      return res.rowCount ?? 0;
+    },
+
+    async outboundStats() {
+      let pending = 0;
+      let inflight = 0;
+      let dead = 0;
+      const countRes = await query(
+        `SELECT status, COUNT(*) AS c FROM outbound_deliveries WHERE status IN ('pending', 'inflight', 'dead') GROUP BY status`,
+      );
+      for (const row of countRes.rows as Array<{ status: string; c: string | number }>) {
+        if (row.status === 'pending') pending = Number(row.c);
+        else if (row.status === 'inflight') inflight = Number(row.c);
+        else if (row.status === 'dead') dead = Number(row.c);
+      }
+      const oldestPending = await query(
+        `SELECT MIN(created_at) AS m FROM outbound_deliveries WHERE status = 'pending'`,
+      );
+      const oldestDead = await query(
+        `SELECT MIN(finished_at) AS m FROM outbound_deliveries WHERE status = 'dead' AND finished_at IS NOT NULL`,
+      );
+      const subsRes = await query(`SELECT COUNT(*) AS c FROM outbound_subscriptions`);
+      const deadRes = await query(
+        `SELECT subscription_id, COUNT(*) AS c FROM outbound_deliveries WHERE status = 'dead' GROUP BY subscription_id`,
+      );
+      const deadBySubscription: Record<string, number> = {};
+      for (const row of deadRes.rows as Array<{ subscription_id: string; c: string | number }>) {
+        deadBySubscription[row.subscription_id] = Number(row.c);
+      }
+      const pendingMs = num((oldestPending.rows[0] as { m: string | number | null } | undefined)?.m ?? null);
+      const deadMs = num((oldestDead.rows[0] as { m: string | number | null } | undefined)?.m ?? null);
+      const subscriptions = Number((subsRes.rows[0] as { c: string | number } | undefined)?.c ?? 0);
+      const stats: OutboundStats = {
+        pending,
+        inflight,
+        dead,
+        oldestPendingAt: date(pendingMs),
+        oldestDeadAt: date(deadMs),
+        subscriptions,
+        deadBySubscription,
+      };
+      return stats;
+    },
+
+    async pruneOutbound(filter) {
+      const delRes = await query(
+        `DELETE FROM outbound_deliveries
+         WHERE status IN ('delivered', 'cancelled', 'discarded')
+           AND finished_at IS NOT NULL AND finished_at < $1`,
+        [filter.deliveriesBefore.getTime()],
+      );
+      const evRes = await query(
+        `DELETE FROM outbound_events
+         WHERE created_at < $1 AND fanout_done = true
+           AND NOT EXISTS (SELECT 1 FROM outbound_deliveries d WHERE d.event_id = outbound_events.id)`,
+        [filter.eventsBefore.getTime()],
+      );
+      const result: PruneOutboundResult = {
+        deliveries: delRes.rowCount ?? 0,
+        events: evRes.rowCount ?? 0,
+      };
+      return result;
+    },
+
     // --- tasks ---
     async upsertTask(task) {
       await query(
@@ -1461,6 +2305,10 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
         where.push('schedule_id = $' + (params.length + 1));
         params.push(filter.scheduleId);
       }
+      if (filter.retryOf !== undefined) {
+        where.push('retry_of = $' + (params.length + 1));
+        params.push(filter.retryOf);
+      }
       // Start-time window, both bounds inclusive (epoch ms) — served by idx_runs_started.
       if (filter.since !== undefined) {
         where.push('started_at >= $' + (params.length + 1));
@@ -1498,6 +2346,10 @@ export async function createPostgresStorage(pool: Pool, options: PostgresStorage
       if (filter.scheduleId !== undefined) {
         where.push('schedule_id = $' + (params.length + 1));
         params.push(filter.scheduleId);
+      }
+      if (filter.retryOf !== undefined) {
+        where.push('retry_of = $' + (params.length + 1));
+        params.push(filter.retryOf);
       }
       if (filter.since !== undefined) {
         where.push('started_at >= $' + (params.length + 1));

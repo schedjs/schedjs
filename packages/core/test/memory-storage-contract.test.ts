@@ -1,5 +1,5 @@
 import { describe, expect, it, beforeEach } from 'vitest';
-import { storageContractTests } from '../src/storage-contract.js';
+import { outboundStorageContractTests, storageContractTests } from '../src/storage-contract.js';
 import { MemoryStorage } from './helpers/memory-storage.js';
 
 /**
@@ -10,4 +10,8 @@ import { MemoryStorage } from './helpers/memory-storage.js';
  */
 describe('memory adapter (docs reference)', () => {
   storageContractTests({ describe, it, expect, beforeEach }, 'memory', () => new MemoryStorage());
+});
+
+describe('memory adapter — outbound webhooks contract (requirements:265)', () => {
+  outboundStorageContractTests({ describe, it, expect, beforeEach }, 'memory', () => new MemoryStorage());
 });

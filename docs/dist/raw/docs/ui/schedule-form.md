@@ -382,7 +382,7 @@ The component is built on `@ui-sdk/core`: `createAgent().snapshot()` sees parts 
 </tbody>
 </table>
 
-React frame (1280): `docs/public/ui/schedule-form-react.png`. Frame manifest: `docs/public/ui/manifest.json` (168 files: 24 items × 6 Vue frames + 24 React frames).
+React frame (1280): `docs/public/ui/schedule-form-react.png`. Frame manifest: `docs/public/ui/manifest.json` (182 files: 26 items × 6 Vue frames + 26 React frames).
 
 ## Changelog
 

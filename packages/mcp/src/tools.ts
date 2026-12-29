@@ -531,6 +531,184 @@ export const TOOL_DEFS: McpToolDef[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'list_outbound_subscriptions',
+    description:
+      'List outbound webhook subscriptions (secrets are never returned: hasSecret + previousSecretExpiresAt only; headers are names).',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'get_outbound_subscription',
+    description: 'Get one outbound subscription by id (secret values are write-only).',
+    inputSchema: {
+      type: 'object',
+      properties: { subscriptionId: { type: 'string', description: 'Subscription id' } },
+      required: ['subscriptionId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'create_outbound_subscription',
+    description:
+      'Create a runtime outbound webhook subscription (mutation). Returns {subscription, secret} — ' +
+      'the plaintext signing secret is shown exactly once. types are the event types to receive.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: 'HTTPS receiver URL' },
+        types: { type: 'array', items: { type: 'string' }, description: 'Event types to subscribe to' },
+        taskNames: { type: ['array', 'null'], items: { type: 'string' }, description: 'Task name globs (null = all)' },
+        externalIds: { type: ['array', 'null'], items: { type: 'string' }, description: 'External id globs (null = all)' },
+        headers: { type: ['object', 'null'], description: 'Extra request headers {name: value}' },
+        allowPrivate: { type: 'boolean', description: 'Allow private-network destinations (default false)' },
+        timeoutMs: { type: ['integer', 'null'], description: 'Request timeout in ms (null = default)' },
+        paused: { type: 'boolean', description: 'Create paused' },
+        secret: { type: 'string', description: 'Optional whsec_ secret (generated when omitted; write-only)' },
+      },
+      required: ['url', 'types'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'update_outbound_subscription',
+    description:
+      'Edit an outbound subscription in place (mutation, partial merge); only fields present change. ' +
+      'id/preset/fileManaged/dedupKey are immutable; file-managed rows → 409.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        subscriptionId: { type: 'string', description: 'Subscription id' },
+        url: { type: 'string' },
+        types: { type: 'array', items: { type: 'string' } },
+        taskNames: { type: ['array', 'null'], items: { type: 'string' } },
+        externalIds: { type: ['array', 'null'], items: { type: 'string' } },
+        headers: { type: ['object', 'null'] },
+        allowPrivate: { type: 'boolean' },
+        timeoutMs: { type: ['integer', 'null'] },
+        paused: { type: 'boolean' },
+      },
+      required: ['subscriptionId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'delete_outbound_subscription',
+    description:
+      'Delete an outbound subscription (mutation): pending deliveries are cancelled, delivery history is kept. Returns {deleted, cancelledDeliveries}.',
+    inputSchema: {
+      type: 'object',
+      properties: { subscriptionId: { type: 'string', description: 'Subscription id' } },
+      required: ['subscriptionId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'outbound_subscription_action',
+    description:
+      'Subscription lifecycle (mutation): pause|resume|disable|enable → subscription; ' +
+      'rotate → {id, secret, previousSecretExpiresAt} (new plaintext secret shown once, old stays valid 24h).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        subscriptionId: { type: 'string', description: 'Subscription id' },
+        action: { type: 'string', enum: ['pause', 'resume', 'disable', 'enable', 'rotate'] },
+      },
+      required: ['subscriptionId', 'action'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'list_outbound_event_types',
+    description: 'List the outbound event types with contract version and description.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'list_outbound_events',
+    description:
+      'List captured outbound events (keyset pagination: returns {events, nextCursor}). ' +
+      'Filters: type, taskName, scheduleId, since/until (ISO-8601), limit (1..200), cursor.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        type: { type: 'string', description: 'Event type (e.g. run.failed)' },
+        taskName: { type: 'string' },
+        scheduleId: { type: 'string' },
+        since: { type: 'string', description: 'ISO-8601 lower bound (inclusive)' },
+        until: { type: 'string', description: 'ISO-8601 upper bound (exclusive)' },
+        limit: { type: 'integer', minimum: 1, maximum: 200 },
+        cursor: { type: 'string', description: 'nextCursor from the previous page' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'get_outbound_event',
+    description: 'Get one captured outbound event by id (payload is the full envelope).',
+    inputSchema: {
+      type: 'object',
+      properties: { eventId: { type: 'string', description: 'Event id' } },
+      required: ['eventId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'list_outbound_deliveries',
+    description:
+      'List outbound deliveries without attemptLog/lease (keyset pagination: returns {deliveries, nextCursor}). ' +
+      'Filters: subscriptionId, status, eventId, eventType, limit (1..200), cursor.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        subscriptionId: { type: 'string' },
+        status: {
+          type: 'string',
+          enum: ['pending', 'inflight', 'delivered', 'dead', 'cancelled', 'discarded'],
+        },
+        eventId: { type: 'string' },
+        eventType: { type: 'string' },
+        limit: { type: 'integer', minimum: 1, maximum: 200 },
+        cursor: { type: 'string', description: 'nextCursor from the previous page' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'get_outbound_delivery',
+    description: 'Get one outbound delivery: summary + attemptLog + event snapshot (event is null when pruned).',
+    inputSchema: {
+      type: 'object',
+      properties: { deliveryId: { type: 'string', description: 'Delivery id' } },
+      required: ['deliveryId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'outbound_stats',
+    description:
+      'Outbound delivery backlog snapshot: pending/inflight/dead counts, oldestPendingAt/oldestDeadAt, ' +
+      'subscriptions, deadBySubscription.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'resubmit_outbound_delivery',
+    description: 'Resubmit a dead outbound delivery (mutation): back to pending, resubmitCount+1.',
+    inputSchema: {
+      type: 'object',
+      properties: { deliveryId: { type: 'string', description: 'Delivery id' } },
+      required: ['deliveryId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'discard_outbound_delivery',
+    description: 'Discard a dead outbound delivery (mutation, terminal discarded — no retry).',
+    inputSchema: {
+      type: 'object',
+      properties: { deliveryId: { type: 'string', description: 'Delivery id' } },
+      required: ['deliveryId'],
+      additionalProperties: false,
+    },
+  },
 ];
 
 /** Tools that change state — disabled in --readonly mode. */
@@ -564,6 +742,12 @@ export const MUTATIONS = new Set([
   'unpin_task',
   'set_secret',
   'set_policy',
+  'create_outbound_subscription',
+  'update_outbound_subscription',
+  'delete_outbound_subscription',
+  'outbound_subscription_action',
+  'resubmit_outbound_delivery',
+  'discard_outbound_delivery',
 ]);
 
 function requireStr(args: Record<string, unknown>, key: string): string {
@@ -574,7 +758,11 @@ function requireStr(args: Record<string, unknown>, key: string): string {
   return v;
 }
 
-function requireNum(args: Record<string, unknown>, key: string, opts: { min?: number } = {}): number | undefined {
+function requireNum(
+  args: Record<string, unknown>,
+  key: string,
+  opts: { min?: number; max?: number } = {},
+): number | undefined {
   const v = args[key];
   if (v === undefined) return undefined;
   if (typeof v !== 'number' || !Number.isInteger(v)) {
@@ -583,7 +771,94 @@ function requireNum(args: Record<string, unknown>, key: string, opts: { min?: nu
   if (opts.min !== undefined && v < opts.min) {
     throw new Error(`argument '${key}' must be >= ${opts.min}`);
   }
+  if (opts.max !== undefined && v > opts.max) {
+    throw new Error(`argument '${key}' must be <= ${opts.max}`);
+  }
   return v;
+}
+
+/** Fields accepted by create/update of an outbound subscription (task:6126). */
+const OUTBOUND_FIELDS = [
+  'url',
+  'types',
+  'taskNames',
+  'externalIds',
+  'headers',
+  'allowPrivate',
+  'timeoutMs',
+  'paused',
+  'secret',
+] as const;
+
+/** Local shape check for one outbound field (null = clear the nullable ones). */
+function validateOutboundField(key: (typeof OUTBOUND_FIELDS)[number], value: unknown): void {
+  const isStrArray = (v: unknown): v is string[] =>
+    Array.isArray(v) && v.every((item) => typeof item === 'string');
+  switch (key) {
+    case 'url':
+      if (typeof value !== 'string' || value.length === 0) {
+        throw new Error(`argument 'url' must be a non-empty string`);
+      }
+      return;
+    case 'types':
+      if (!isStrArray(value)) throw new Error(`argument 'types' must be an array of strings`);
+      return;
+    case 'taskNames':
+    case 'externalIds':
+      if (value !== null && !isStrArray(value)) {
+        throw new Error(`argument '${key}' must be an array of strings or null`);
+      }
+      return;
+    case 'headers': {
+      if (value === null) return;
+      if (typeof value !== 'object' || Array.isArray(value)) {
+        throw new Error(`argument 'headers' must be an object or null`);
+      }
+      for (const v of Object.values(value as Record<string, unknown>)) {
+        if (typeof v !== 'string') {
+          throw new Error(`argument 'headers' must map header names to strings`);
+        }
+      }
+      return;
+    }
+    case 'allowPrivate':
+    case 'paused':
+      if (typeof value !== 'boolean') throw new Error(`argument '${key}' must be a boolean`);
+      return;
+    case 'timeoutMs':
+      if (value !== null && (typeof value !== 'number' || !Number.isInteger(value))) {
+        throw new Error(`argument 'timeoutMs' must be an integer or null`);
+      }
+      return;
+    case 'secret':
+      if (typeof value !== 'string' || value.length === 0) {
+        throw new Error(`argument 'secret' must be a non-empty string`);
+      }
+      return;
+  }
+}
+
+/** Write-only fields that must never leave the MCP layer (defense in depth, task:6126). */
+const OUTBOUND_SECRET_KEYS = new Set(['secret', 'previousSecret', 'presetConfig']);
+
+function stripOutboundSecrets(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stripOutboundSecrets);
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [key, v] of Object.entries(value as Record<string, unknown>)) {
+      if (OUTBOUND_SECRET_KEYS.has(key)) continue;
+      out[key] = stripOutboundSecrets(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+/** Strip secrets from a subscription payload; `keepSecret` preserves a one-time top-level `secret`. */
+function outboundPayload(value: Record<string, unknown>, keepSecret = false): string {
+  const stripped = stripOutboundSecrets(value) as Record<string, unknown>;
+  if (keepSecret && typeof value.secret === 'string') stripped.secret = value.secret;
+  return JSON.stringify(stripped);
 }
 
 /** Execute one tool against the admin API; returns JSON text for the MCP result. */
@@ -852,6 +1127,99 @@ export async function runTool(
       }
       return JSON.stringify(await client.setPolicy(policy as Record<string, unknown>));
     }
+    case 'list_outbound_subscriptions':
+      return outboundPayload(await client.listOutboundSubscriptions());
+    case 'get_outbound_subscription':
+      return outboundPayload(await client.getOutboundSubscription(requireStr(args, 'subscriptionId')));
+    case 'create_outbound_subscription': {
+      const types = args.types;
+      validateOutboundField('types', types);
+      const payload: Record<string, unknown> = {
+        url: requireStr(args, 'url'),
+        types: types as string[],
+      };
+      for (const key of ['taskNames', 'externalIds', 'headers', 'allowPrivate', 'timeoutMs', 'paused', 'secret'] as const) {
+        if (args[key] !== undefined) {
+          validateOutboundField(key, args[key]);
+          payload[key] = args[key];
+        }
+      }
+      return outboundPayload(await client.createOutboundSubscription(payload), true);
+    }
+    case 'update_outbound_subscription': {
+      const patch: Record<string, unknown> = {};
+      for (const key of OUTBOUND_FIELDS) {
+        if (key === 'secret') continue;
+        if (args[key] !== undefined) {
+          validateOutboundField(key, args[key]);
+          patch[key] = args[key];
+        }
+      }
+      return outboundPayload(
+        await client.updateOutboundSubscription(requireStr(args, 'subscriptionId'), patch),
+      );
+    }
+    case 'delete_outbound_subscription':
+      return outboundPayload(await client.deleteOutboundSubscription(requireStr(args, 'subscriptionId')));
+    case 'outbound_subscription_action': {
+      const action = requireStr(args, 'action');
+      if (!['pause', 'resume', 'disable', 'enable', 'rotate'].includes(action)) {
+        throw new Error(`argument 'action' must be pause|resume|disable|enable|rotate`);
+      }
+      const out = await client.outboundSubscriptionAction(requireStr(args, 'subscriptionId'), action);
+      if (action === 'rotate') return outboundPayload(out, true);
+      return outboundPayload((out.subscription ?? out) as Record<string, unknown>);
+    }
+    case 'list_outbound_event_types':
+      return JSON.stringify(await client.listOutboundEventTypes());
+    case 'list_outbound_events': {
+      const filter: {
+        type?: string;
+        taskName?: string;
+        scheduleId?: string;
+        since?: string;
+        until?: string;
+        limit?: number;
+        cursor?: string;
+      } = {};
+      if (args.type !== undefined) filter.type = requireStr(args, 'type');
+      if (args.taskName !== undefined) filter.taskName = requireStr(args, 'taskName');
+      if (args.scheduleId !== undefined) filter.scheduleId = requireStr(args, 'scheduleId');
+      if (args.since !== undefined) filter.since = requireStr(args, 'since');
+      if (args.until !== undefined) filter.until = requireStr(args, 'until');
+      if (args.cursor !== undefined) filter.cursor = requireStr(args, 'cursor');
+      const limit = requireNum(args, 'limit', { min: 1, max: 200 });
+      if (limit !== undefined) filter.limit = limit;
+      return JSON.stringify(await client.listOutboundEvents(filter));
+    }
+    case 'get_outbound_event':
+      return JSON.stringify(await client.getOutboundEvent(requireStr(args, 'eventId')));
+    case 'list_outbound_deliveries': {
+      const filter: {
+        subscriptionId?: string;
+        status?: string;
+        eventId?: string;
+        eventType?: string;
+        limit?: number;
+        cursor?: string;
+      } = {};
+      if (args.subscriptionId !== undefined) filter.subscriptionId = requireStr(args, 'subscriptionId');
+      if (args.status !== undefined) filter.status = requireStr(args, 'status');
+      if (args.eventId !== undefined) filter.eventId = requireStr(args, 'eventId');
+      if (args.eventType !== undefined) filter.eventType = requireStr(args, 'eventType');
+      if (args.cursor !== undefined) filter.cursor = requireStr(args, 'cursor');
+      const limit = requireNum(args, 'limit', { min: 1, max: 200 });
+      if (limit !== undefined) filter.limit = limit;
+      return JSON.stringify(await client.listOutboundDeliveries(filter));
+    }
+    case 'get_outbound_delivery':
+      return JSON.stringify(await client.getOutboundDelivery(requireStr(args, 'deliveryId')));
+    case 'outbound_stats':
+      return JSON.stringify(await client.getOutboundStats());
+    case 'resubmit_outbound_delivery':
+      return JSON.stringify(await client.resubmitOutboundDelivery(requireStr(args, 'deliveryId')));
+    case 'discard_outbound_delivery':
+      return JSON.stringify(await client.discardOutboundDelivery(requireStr(args, 'deliveryId')));
     default:
       throw new Error(`unknown tool '${name}'`);
   }

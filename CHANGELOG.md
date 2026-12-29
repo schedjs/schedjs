@@ -1,5 +1,127 @@
 # Changelog
 
+## [0.65.0] — 2026-12-29
+
+core 0.65.0 · storage-mongo 0.10.0 · storage-mysql 0.10.0 · storage-postgres 0.10.0 · admin-api 0.10.0 · mcp 0.9.0 · ui-headless 1.0.1 · ui 1.3.0 · daemon 0.17.0 · cli 0.4.4
+
+### Added
+
+- **Outgoing webhooks for every task** — a native outbound event layer.
+  - **12 event types**: `run.started`, `run.succeeded`, `run.failed`,
+    `run.cancelled`, `run.orphaned`, `run.retry.scheduled`, `schedule.missed`,
+    `schedule.overlap-skipped`, `sync.failed`, `queue.paused`, `queue.resumed`,
+    `subscription.disabled`. Each payload is one flat envelope
+    `{version, event, type, timestamp, task, run, …}`; reconcilable events carry
+    a deterministic `evt_<sha256(key)[:24]>` id, transient events a random id.
+  - **Subscriptions** — runtime (`sub_<uuid>`) via admin API/MCP, or file-managed
+    `subscriptions[]` in `tasks.json` (`dedupKey` → `sub_<sha256(dedupKey)[:24]>`,
+    `${ENV}` in `secret` and header values, fail-fast on a missing variable,
+    reserved `alerts`/`alerts:*` keys rejected). Glob filters on `taskNames` and
+    `externalIds` (`*`, case-sensitive, `[A-Za-z0-9_.:-]`, `422 invalid-glob`).
+  - **Signed delivery** — Standard Webhooks v1 (`webhook-id`,
+    `webhook-timestamp`, `webhook-signature: v1,<base64 HMAC-SHA256(key,
+    "id.ts.body")>`, `User-Agent: sched/<version>`); `whsec_` keys are 32-byte
+    base64; rotation keeps the old secret for 24 h with a dual signature
+    (`409 rotate-conflict` on a lost race).
+  - **Durable delivery** — `pending → inflight → delivered|dead|cancelled|discarded`
+    with CAS lease, 1 s tick + nudge, retry ladder `5s/5m/30m/2h/5h/10h/14h/20h/24h`
+    (+10 % jitter, `Retry-After` honoured up to 24 h), 10 attempts, 96 h lifetime,
+    8 global / 2 per-subscription concurrency; `attemptLog` keeps 40 entries with
+    response bodies (2048 bytes) on the 3 newest; response read cap 8 KB; timeout
+    1..60 s (default 15 s).
+  - **DLQ** — `dead` deliveries can be resubmitted (attempts reset, lifetime
+    restarts, log kept) or discarded; HTTP 410 disables the subscription (`gone`),
+    and an auto-disable after a dead delivery follows the 24 h / 24 h / 7 d rule
+    (`subscription.disabled` event emitted).
+  - **SSRF guard** — URL/header/secret/timeout validation at create and send,
+    full IPv4/IPv6 block list (recursive embedded IPv4), DNS pinning in the
+    connect path (TLS SNI on the hostname), no redirects; `allowPrivate: true` is
+    an explicit trust grant.
+  - **Retention** — the hourly retention pass prunes terminal deliveries and
+    their completed events after 30 days; `dead`/`pending`/`inflight` and events
+    with live deliveries stay.
+  - **Admin API** — 15 routes under `/outbound/*` (event types, stats,
+    subscriptions CRUD, pause/resume/disable/enable/rotate, events, deliveries,
+    resubmit/discard) with endpoint-specific keyset cursors, write-only secrets,
+    and error codes `invalid-url/type/glob/timeout/header/secret/id/cursor`,
+    `file-managed`, `delivery-not-resubmittable`, `subscription-inactive`,
+    `not-dead`, `rotate-conflict`, `*-not-found`; OpenAPI spec + regenerated
+    TypeScript/Python clients.
+  - **MCP** — 14 outbound tools (`list_outbound_subscriptions`,
+    `get_outbound_subscription`, `create_outbound_subscription`,
+    `update_outbound_subscription`, `delete_outbound_subscription`,
+    `outbound_subscription_action`, `list_outbound_event_types`,
+    `list_outbound_events`, `get_outbound_event`, `list_outbound_deliveries`,
+    `get_outbound_delivery`, `outbound_stats`, `resubmit_outbound_delivery`,
+    `discard_outbound_delivery`).
+  - **Admin UI** — Webhooks split into Incoming | Outgoing tabs with
+    subscriptions, deliveries (filters, payload + attempt log as text,
+    resubmit/discard) and events screens; Overview shows DLQ counters; new
+    registry items `outbound-subscriptions` and `outbound-deliveries`
+    (React + Vue).
+  - **Daemon option** — `outbound: { enabled?, concurrency?,
+    perSubscriptionConcurrency?, reconcileIntervalMs?, reconcileWindowMs?,
+    deliveryMaxLifetimeMs? }`; emit → fanout → nudge → worker and the 60 s
+    reconciler (24 h window) are on by default.
+  - **`@schedjs/core` exports** — `fanoutEvent`, `createOutboundReconciler`,
+    `isFanoutCandidate`, `selectFanoutSubscriptions`, `matchGlob`,
+    `isValidGlob`, `validateGlob`, `OutboundGlobError`, `OUTBOUND_GLOB_RE`,
+    `OUTBOUND_FANOUT_MAX_ATTEMPTS`, `OUTBOUND_RECONCILE_INTERVAL_MS`,
+    `OUTBOUND_RECONCILE_WINDOW_MS`, `OUTBOUND_HISTORY_SCAN_LIMIT`;
+    `createOutboundEmitter`; `createOutboundWorker`, `deriveWebhookKey`,
+    `signWebhookV1`, `buildWebhookSignatureHeader`, `truncateResponseBody`,
+    `outboundLeaseMs`, `parseRetryAfterMs`, `resubmitOutboundDelivery`,
+    `discardOutboundDelivery`, the `OUTBOUND_DEFAULT_*` /
+    `OUTBOUND_RETRY_LADDER_MS` / `OUTBOUND_MAX_ATTEMPTS` /
+    `OUTBOUND_ATTEMPT_LOG_*` / `OUTBOUND_RESPONSE_BODY_MAX_BYTES` constants;
+    `OutboundError`, `RESERVED_HEADERS`, `createPinnedLookup`, `formatIp`,
+    `isLocalhostName`, `isPrivateIp`, `parseIpLiteral`, `postOutbound`,
+    `resolvePinnedAddress`, `validateOutboundSecret`,
+    `validateOutboundSubscription`, `validateOutboundUrl`;
+    `pauseOutboundSubscription`, `resumeOutboundSubscription`,
+    `disableOutboundSubscription`, `enableOutboundSubscription`,
+    `deleteOutboundSubscription`, `rotateOutboundSubscriptionSecret`;
+    `toAlertPresetSubscriptions`, `syncAlertPresetSubscriptions`,
+    `alertsPresetMatcher`, `alertPresetSubId`,
+    `legacyAlertsSignatureHeader`, `ALERTS_PRESET_TYPES`,
+    `ALERTS_SIGNATURE_HEADER`; `toOutboundSubscriptions`,
+    `syncOutboundSubscriptions`, `subscriptionIdFor`,
+    `loadTasksJsonDocument`; storage `pruneOutbound` + the outbound contract
+    methods on all adapters (migration v17: `outbound_subscriptions`,
+    `outbound_events`, `outbound_deliveries`).
+  - **Docs** — new [Outgoing webhooks](docs/content/docs/04.outbound-webhooks.md)
+    page; updated webhooks, admin API, MCP, security, tasks and UI pages.
+
+### Changed
+
+- **`alerts` runs on the outgoing webhook layer** — durable preset subscriptions
+  instead of the old 3-attempt delivery:
+  - the root `alerts` block becomes the `alerts` preset subscription
+    (`taskNames: null`); a task with its own `alerts.webhook` becomes a separate
+    `alerts:<sha256(taskName)[:16]>` preset and is excluded from the root;
+    preset subscriptions are file-managed (`409 file-managed`) and types are
+    `run.failed`, `run.succeeded`, `run.cancelled`, `schedule.missed`,
+    `sync.failed`;
+  - retries are **10 attempts over up to 96 h** instead of 3 attempts / 35 s;
+    every non-2xx except 410 retries (4xx other than 410 retried now);
+  - delivery timeout defaults to **15000 ms** (`alerts.webhook.timeoutMs` is
+    clamped to 1000..60000 with a warning);
+  - payload keeps the flat alerts shape and adds `type`, `timestamp` and
+    `scheduleId` fields;
+  - the legacy `X-Sched-Signature-256: sha256=<hex HMAC-SHA256(secret, body)>`
+    header is sent only when `alerts.webhook.secret` is configured (otherwise a
+    `whsec_` secret is generated); reserved headers are silently dropped and
+    `${ENV}` is not substituted, as before;
+  - `createAlerts` in `@schedjs/core` stays as a deprecated export for embedded
+    storage-less use; the daemon no longer calls it.
+- **Migration v17** (SQLite/MySQL/PostgreSQL; MongoDB collections + indexes in
+  `init`): `outbound_subscriptions`, `outbound_events`, `outbound_deliveries`
+  with `tablePrefix`/`schema` support.
+- **Lockstep bumps** — every dependant re-pinned to the wave versions: `@schedjs/core`
+  0.65.0, storage adapters 0.10.0, `@schedjs/admin-api` 0.10.0, `@schedjs/mcp` 0.9.0,
+  `@schedjs/ui` 1.3.0, `@schedjs/daemon` 0.17.0, `@schedjs/cli` 0.4.4;
+  `@schedjs/ui-headless` 1.0.1 is unchanged (it has no `@schedjs` dependency to re-pin).
+
 ## [0.64.0] — 2026-12-28
 
 core 0.64.0 · storage-mongo 0.9.2 · storage-mysql 0.9.2 · storage-postgres 0.9.3 · admin-api 0.9.2 · mcp 0.8.2 · ui-headless 1.0.1 · ui 1.2.1 · daemon 0.16.5 · cli 0.4.3

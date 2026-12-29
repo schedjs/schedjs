@@ -1,0 +1,44 @@
+{
+  "name": "outbound-deliveries",
+  "type": "registry:block",
+  "title": "Outbound deliveries",
+  "description": "Outgoing webhook delivery log: subscription/status/event-type filters, rows with attempts and last response, detail with event payload and attempt log as text, resubmit/discard for dead deliveries.",
+  "docs": "https://schedjs.github.io/schedjs/docs/ui/outbound-deliveries",
+  "version": "1.0.1",
+  "records": {
+    "react": {
+      "dependencies": [
+        "lucide-react@1.94.0",
+        "@schedjs/ui-headless@1.0.1"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/react@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "react/outbound-deliveries.tsx",
+          "target": "components/ui/outbound-deliveries.tsx"
+        }
+      ]
+    },
+    "vue": {
+      "dependencies": [
+        "@lucide/vue@1.94.0",
+        "@schedjs/ui-headless@1.0.1"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/vue@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "vue/outbound-deliveries.vue",
+          "target": "components/ui/outbound-deliveries.vue"
+        }
+      ]
+    }
+  }
+}

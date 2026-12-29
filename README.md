@@ -20,6 +20,10 @@ retries, priority, and alerts.
 - **Inbound webhooks** — opt-in ingress listener (`--ingress-port`) verifies
   provider signatures (generic, GitHub, Stripe, Telegram) and turns each event
   into a scheduled run with a delivery journal and secret rotation.
+- **Outbound webhooks** — 12 event types signed with Standard Webhooks,
+  durable deliveries with retries (10 attempts / 96 h) and a dead-letter queue
+  with resubmit/discard, an SSRF-guarded transport, `subscriptions[]` in
+  `tasks.json`, and the `alerts` block running on the same layer.
 
 Full documentation: [sched docs](docs/content/docs/01.introduction.md) — quick
 start, task format, [comparison with BullMQ, Agenda, pg-boss and friends](docs/content/docs/02.comparison.md),

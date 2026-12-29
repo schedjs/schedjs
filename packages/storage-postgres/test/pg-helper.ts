@@ -2,7 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import pg from 'pg';
 import { createPostgresStorage } from '../src/index.js';
 import type { Storage } from '@schedjs/core';
-import { makeTask, storageContractTests } from '@schedjs/core/storage-contract';
+import { makeTask, outboundStorageContractTests, storageContractTests } from '@schedjs/core/storage-contract';
 
 /**
  * Runs the shared storage contract suite against one Postgres database.
@@ -38,6 +38,9 @@ export function runPostgresContractSuite(name: string, url: string): void {
     }, 120_000);
 
     beforeEach(async () => {
+      await pool.query('DELETE FROM outbound_deliveries');
+      await pool.query('DELETE FROM outbound_events');
+      await pool.query('DELETE FROM outbound_subscriptions');
       await pool.query('DELETE FROM deliveries');
       await pool.query('DELETE FROM webhooks');
       await pool.query('DELETE FROM trigger_tokens');
@@ -57,9 +60,13 @@ export function runPostgresContractSuite(name: string, url: string): void {
     }, 15_000);
 
     storageContractTests({ describe, it, expect, beforeEach }, name, () => storage);
+    outboundStorageContractTests({ describe, it, expect, beforeEach }, name, () => storage);
 
     describe('migrations', () => {
       it('first open creates both tables, indexes and the version row', async () => {
+        await pool.query('DROP TABLE IF EXISTS outbound_deliveries');
+        await pool.query('DROP TABLE IF EXISTS outbound_events');
+        await pool.query('DROP TABLE IF EXISTS outbound_subscriptions');
         await pool.query('DROP TABLE IF EXISTS deliveries');
         await pool.query('DROP TABLE IF EXISTS webhooks');
         await pool.query('DROP TABLE IF EXISTS trigger_tokens');
@@ -79,6 +86,9 @@ export function runPostgresContractSuite(name: string, url: string): void {
         expect(names).toEqual([
           'api_keys',
           'deliveries',
+          'outbound_deliveries',
+          'outbound_events',
+          'outbound_subscriptions',
           'policy',
           'sched_schema_version',
           'scheduled_tasks',
@@ -177,6 +187,131 @@ export function runPostgresContractSuite(name: string, url: string): void {
         expect(scheds[0]!.file_managed).toBe(true);
       });
 
+      it('v17 applies outbound tables/indexes on an existing v16 DB, keeps ms precision, re-open is no-op', { timeout: 120_000 }, async () => {
+        // simulate an existing v16 database with REAL data: legacy task + schedule rows,
+        // outbound schema absent, version pinned to 16 (requirements:272 AC3)
+        await pool.query('DROP TABLE IF EXISTS outbound_deliveries');
+        await pool.query('DROP TABLE IF EXISTS outbound_events');
+        await pool.query('DROP TABLE IF EXISTS outbound_subscriptions');
+        await pool.query('UPDATE sched_schema_version SET version = 16');
+        // explicit guards: never depend on a previous it() having cleaned these rows
+        await pool.query(`DELETE FROM scheduled_tasks WHERE name = 'legacy-v16'`);
+        await pool.query(`DELETE FROM schedules WHERE id = 'legacy-v16'`);
+        await pool.query(
+          `INSERT INTO scheduled_tasks (name, runner, schedule_json, tz, config_json, created_at, updated_at)
+           VALUES ('legacy-v16', 'http', '{}', 'UTC', '{}', 1700000000000, 1700000000000)`,
+        );
+        await pool.query(
+          `INSERT INTO schedules (id, task_name, schedule_json, tz, created_at, updated_at)
+           VALUES ('legacy-v16', 'legacy-v16', $1, 'UTC', 1, 1)`,
+          [JSON.stringify({ kind: 'once', at: 1700000000000 })],
+        );
+
+        const storage17 = await createPostgresStorage(pool);
+
+        // non-empty DB: the pre-existing rows survive the v17 migration
+        expect((await pool.query(`SELECT COUNT(*) AS c FROM scheduled_tasks WHERE name = 'legacy-v16'`)).rows[0]!.c).toBe('1');
+        expect((await pool.query(`SELECT COUNT(*) AS c FROM schedules WHERE id = 'legacy-v16'`)).rows[0]!.c).toBe('1');
+        // baseline right after the migration: re-open must keep exactly this schema shape
+        const baselineTables = Number(
+          (await pool.query(
+            `SELECT COUNT(*) AS c FROM information_schema.tables
+             WHERE table_schema = 'public' AND table_name LIKE 'outbound_%'`,
+          )).rows[0]!.c,
+        );
+        const baselineIdx = Number(
+          (await pool.query(
+            `SELECT COUNT(*) AS c FROM (
+               SELECT DISTINCT tablename, indexname FROM pg_indexes
+               WHERE schemaname = 'public' AND tablename LIKE 'outbound_%' AND indexname LIKE 'idx_outbound_%'
+             ) t`,
+          )).rows[0]!.c,
+        );
+        expect(baselineTables).toBe(3);
+        expect(baselineIdx).toBe(9);
+
+        const tables = await pool.query(
+          `SELECT table_name AS name FROM information_schema.tables WHERE table_schema = 'public'`,
+        );
+        expect(tables.rows.map((r) => r.name as string)).toEqual(
+          expect.arrayContaining(['outbound_subscriptions', 'outbound_events', 'outbound_deliveries']),
+        );
+        const idx = await pool.query(
+          `SELECT tablename AS tbl, indexname AS name FROM pg_indexes WHERE schemaname = 'public'`,
+        );
+        const keys = idx.rows.map((r) => `${r.tbl as string}.${r.name as string}`);
+        expect(keys).toEqual(
+          expect.arrayContaining([
+            'outbound_subscriptions.idx_outbound_subs_dedup',
+            'outbound_events.idx_outbound_events_type_at',
+            'outbound_events.idx_outbound_events_at',
+            'outbound_events.idx_outbound_events_fanout',
+            'outbound_deliveries.idx_outbound_del_sub_at',
+            'outbound_deliveries.idx_outbound_del_claim',
+            'outbound_deliveries.idx_outbound_del_lease',
+            'outbound_deliveries.idx_outbound_del_event',
+            'outbound_deliveries.idx_outbound_del_event_sub',
+          ]),
+        );
+        const v = await pool.query('SELECT version FROM sched_schema_version LIMIT 1');
+        expect(Number(v.rows[0]!.version)).toBe(17);
+
+        // millisecond precision survives a round-trip on the new tables
+        const stamp = new Date('2026-08-16T09:00:00.123Z');
+        await storage17.upsertOutboundSubscription({
+          id: 'sub-ms',
+          url: 'https://hooks.example.test/ms',
+          secret: 'whsec_ms',
+          previousSecret: null,
+          previousSecretExpiresAt: null,
+          types: ['run.failed'],
+          taskNames: null,
+          externalIds: null,
+          headers: null,
+          allowPrivate: false,
+          timeoutMs: null,
+          paused: false,
+          disabled: false,
+          disabledBy: null,
+          disabledAt: null,
+          enabledAt: stamp,
+          lastDeliveredAt: null,
+          preset: null,
+          presetConfig: null,
+          fileManaged: false,
+          dedupKey: null,
+          createdAt: stamp,
+          updatedAt: stamp,
+        });
+        const got = (await storage17.getOutboundSubscription('sub-ms'))!;
+        expect(got.createdAt.getTime()).toBe(stamp.getTime());
+        expect(got.enabledAt?.getTime()).toBe(stamp.getTime());
+
+        // re-open: no version bump, no schema error, legacy + outbound data survives
+        await createPostgresStorage(pool);
+        const after = await pool.query('SELECT version FROM sched_schema_version LIMIT 1');
+        expect(Number(after.rows[0]!.version)).toBe(17);
+        expect((await storage17.getOutboundSubscription('sub-ms'))?.id).toBe('sub-ms');
+        expect((await pool.query(`SELECT COUNT(*) AS c FROM scheduled_tasks WHERE name = 'legacy-v16'`)).rows[0]!.c).toBe('1');
+        expect((await pool.query(`SELECT COUNT(*) AS c FROM schedules WHERE id = 'legacy-v16'`)).rows[0]!.c).toBe('1');
+        // idempotent schema: re-open keeps the same tables/indexes as right after the migration
+        const tablesAfter = await pool.query(
+          `SELECT COUNT(*) AS c FROM information_schema.tables
+           WHERE table_schema = 'public' AND table_name LIKE 'outbound_%'`,
+        );
+        expect(Number(tablesAfter.rows[0]!.c)).toBe(baselineTables);
+        const idxAfter = await pool.query(
+          `SELECT COUNT(*) AS c FROM (
+             SELECT DISTINCT tablename, indexname FROM pg_indexes
+             WHERE schemaname = 'public' AND tablename LIKE 'outbound_%' AND indexname LIKE 'idx_outbound_%'
+           ) t`,
+        );
+        expect(Number(idxAfter.rows[0]!.c)).toBe(baselineIdx);
+        // leave no fixture rows behind for the rest of the shared-DB contract suite
+        await pool.query(`DELETE FROM scheduled_tasks WHERE name = 'legacy-v16'`);
+        await pool.query(`DELETE FROM schedules WHERE id = 'legacy-v16'`);
+      });
+
       it('v16 migrates legacy trigger_tokens into api_keys: idempotent, race-safe, dual-write retry', { timeout: 120_000 }, async () => {
         await pool.query('DELETE FROM api_keys');
         await pool.query('DELETE FROM trigger_tokens');
@@ -237,7 +372,7 @@ export function runPostgresContractSuite(name: string, url: string): void {
           },
         ]);
         const v = await pool.query('SELECT version FROM sched_schema_version LIMIT 1');
-        expect(Number(v.rows[0]!.version)).toBe(16);
+        expect(Number(v.rows[0]!.version)).toBe(17);
         // legacy table is kept (drop is a next-major decision)
         expect(Number((await pool.query('SELECT COUNT(*) AS c FROM trigger_tokens')).rows[0]!.c)).toBe(2);
         // old plaintext hashes keep authenticating
@@ -313,7 +448,21 @@ export function runPostgresContractSuite(name: string, url: string): void {
 
     describe('scope seam (requirements:197 §16.3, task:5784)', () => {
       const SCOPED_EXISTING = ['scheduled_tasks', 'schedules', 'task_runs', 'webhooks', 'deliveries', 'trigger_tokens'];
-      const SCOPED_NEW = ['sources', 'source_tokens', 'secrets', 'policy', 'source_audit', 'source_task_drift', 'users', 'api_keys', 'sessions'];
+      const SCOPED_NEW = [
+        'sources',
+        'source_tokens',
+        'secrets',
+        'policy',
+        'source_audit',
+        'source_task_drift',
+        'users',
+        'api_keys',
+        'sessions',
+        // v17 outbound webhooks (task:6068) carry the same scope seam column
+        'outbound_subscriptions',
+        'outbound_events',
+        'outbound_deliveries',
+      ];
 
       it('v11 -> v12: old rows survive with scope=default, new tables and columns exist', async () => {
         // simulate a storage-postgres 0.7.x DB: pin version 11, drop the seam.

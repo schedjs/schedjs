@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it, beforeEach } from 'vitest';
 import { createSqliteStorage } from '../src/sqlite.js';
-import { storageContractTests, makeTask } from '../src/storage-contract.js';
+import { outboundStorageContractTests, storageContractTests, makeTask } from '../src/storage-contract.js';
 import type { RunRecord } from '../src/types.js';
 
 function makeRun(id: string, overrides: Partial<RunRecord> = {}): RunRecord {
@@ -31,6 +31,9 @@ function makeRun(id: string, overrides: Partial<RunRecord> = {}): RunRecord {
 
 describe('sqlite adapter', () => {
   storageContractTests({ describe, it, expect, beforeEach }, 'sqlite (:memory:)', () =>
+    createSqliteStorage(new DatabaseSync(':memory:')),
+  );
+  outboundStorageContractTests({ describe, it, expect, beforeEach }, 'sqlite (:memory:)', () =>
     createSqliteStorage(new DatabaseSync(':memory:')),
   );
 

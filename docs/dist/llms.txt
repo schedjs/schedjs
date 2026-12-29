@@ -12,8 +12,9 @@
 - [Introduction](https://schedjs.github.io/schedjs/raw/docs/introduction.md): What sched is and how it works
 - [Comparison](https://schedjs.github.io/schedjs/raw/docs/comparison.md): sched next to the Node.js job schedulers and queues it is usually weighed against — BullMQ (and its commercial BullMQ-Pro), Bull, Kue, Bee, pg-boss and Agenda
 - [Quick start](https://schedjs.github.io/schedjs/raw/docs/quick-start.md): Three ways to run sched — pick your scale
+- [Outgoing webhooks](https://schedjs.github.io/schedjs/raw/docs/outbound-webhooks.md): Native outbound event layer — 12 event types, durable deliveries, Standard Webhooks signatures, retries, DLQ with resubmit/discard, SSRF guard, subscriptions[] in tasks.json and the alerts preset
 - [Tasks](https://schedjs.github.io/schedjs/raw/docs/tasks.md): The tasks.json format — schedules, runners, config
-- [Incoming webhooks](https://schedjs.github.io/schedjs/raw/docs/webhooks.md): Turn provider webhook events into scheduled runs — ingress listener, tasks.json webhooks[], signature verification, filter/template mapping, delivery journal and secret rotation
+- [Webhooks — incoming and outgoing](https://schedjs.github.io/schedjs/raw/docs/webhooks.md): Incoming webhooks turn provider events into scheduled runs; outgoing webhooks push sched events to your endpoints — signatures, filters, mapping, delivery journals and rotation
 - [Runs](https://schedjs.github.io/schedjs/raw/docs/runs.md): The run lifecycle and RunRecord
 - [Runner protocol](https://schedjs.github.io/schedjs/raw/docs/protocol.md): The wire contract between sched and workers
 - [HTTP runner](https://schedjs.github.io/schedjs/raw/docs/runners/http.md): Run tasks over HTTP — request/response, sync or accepted + poll
@@ -32,7 +33,7 @@
 - [Memory storage](https://schedjs.github.io/schedjs/raw/docs/storage/custom/memory-storage.md): A complete in-memory storage adapter — the reference implementation for the build-your-own storage story
 - [Storage](https://schedjs.github.io/schedjs/raw/docs/storage.md): The pluggable storage contract — SQLite, MySQL/MariaDB, Postgres, Mongo, or build-your-own
 - [Logging & observability](https://schedjs.github.io/schedjs/raw/docs/logging.md): Run logs, terminal events, engine events — what sched logs and how to wire your own
-- [Admin API](https://schedjs.github.io/schedjs/raw/docs/admin-api.md): REST reference — health, runs, tasks, schedules, queue, webhooks, trigger tokens and deliveries
+- [Admin API](https://schedjs.github.io/schedjs/raw/docs/admin-api.md): REST reference — health, runs, tasks, schedules, queue, webhooks, outgoing webhooks, trigger tokens and deliveries
 - [Admin UI](https://schedjs.github.io/schedjs/raw/docs/ui.md): Four ways to consume the sched admin UI — standalone, embedded at a path, registry components, or your own on the admin api
 - [MCP server](https://schedjs.github.io/schedjs/raw/docs/mcp.md): [object Object]
 - [CLI & daemon](https://schedjs.github.io/schedjs/raw/docs/cli.md): schedd (daemon) flags, env vars, config + sched (operator CLI) commands, exit codes
@@ -51,6 +52,8 @@
 - [Date picker](https://schedjs.github.io/schedjs/raw/docs/ui/date-picker.md): Date field with a typed date, a calendar popup, clear and presets.
 - [Field](https://schedjs.github.io/schedjs/raw/docs/ui/field.md): Form field parts: label, control, description, error and field set/group.
 - [Input](https://schedjs.github.io/schedjs/raw/docs/ui/input.md): Text input and input group with clear button, on @ui-sdk/core input.
+- [Outbound deliveries](https://schedjs.github.io/schedjs/raw/docs/ui/outbound-deliveries.md): Outgoing webhook delivery log: subscription/status/event-type filters, rows with attempts and last response, detail with event payload and attempt log as text, resubmit/discard for dead deliveries.
+- [Outbound subscriptions](https://schedjs.github.io/schedjs/raw/docs/ui/outbound-subscriptions.md): Outgoing webhook subscriptions: URL, event types, state badges, dead counter, secret status, lifecycle actions (pause/resume/disable/enable/rotate/delete) and file-managed rows without mutations.
 - [Queue health](https://schedjs.github.io/schedjs/raw/docs/ui/queue-health.md): Queue state panel: active/queued/concurrency, paused badge, progress stripe, pause/resume callbacks, loading/empty/error/disabled states.
 - [Run log](https://schedjs.github.io/schedjs/raw/docs/ui/run-log.md): Virtualized run log viewer: 10k lines windowed, follow toggle, load more, loading/empty/error states.
 - [Run status](https://schedjs.github.io/schedjs/raw/docs/ui/run-status.md): Status badge for a sched run: five statuses, attempt/retry, optional progress, size and state variants.

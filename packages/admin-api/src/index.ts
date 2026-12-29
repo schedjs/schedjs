@@ -8,6 +8,14 @@ export type { ApiKeySpec, ParseApiKeySpecOptions } from './access/index.js';
 export { MIN_PASSWORD_LENGTH, auditDetail, createAuthService } from './access/index.js';
 export type { AuditDetailInput, AuditKind, AuthService, AuthServiceOptions } from './access/index.js';
 export { hashPassword, sha256Hex } from './access/index.js';
-export { apiKeyView, triggerApiKeyView, userView } from './views.js';
+export {
+  apiKeyView,
+  deliveryDetailView,
+  deliverySummaryView,
+  eventView,
+  subscriptionView,
+  triggerApiKeyView,
+  userView,
+} from './views.js';
 export { createTrustedProxyVerifier } from './access/index.js';
 export type { TrustedProxyVerifier, TrustedProxyVerifierOptions } from './access/index.js';

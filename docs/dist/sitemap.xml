@@ -13,6 +13,9 @@
     <loc>/docs/quick-start</loc>
   </url>
   <url>
+    <loc>/docs/outbound-webhooks</loc>
+  </url>
+  <url>
     <loc>/docs/tasks</loc>
   </url>
   <url>
@@ -128,6 +131,12 @@
   </url>
   <url>
     <loc>/docs/ui/input</loc>
+  </url>
+  <url>
+    <loc>/docs/ui/outbound-deliveries</loc>
+  </url>
+  <url>
+    <loc>/docs/ui/outbound-subscriptions</loc>
   </url>
   <url>
     <loc>/docs/ui/queue-health</loc>

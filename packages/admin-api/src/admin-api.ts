@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -6,6 +6,20 @@ import type { Engine } from '@schedjs/core';
 import type { RunFilter, ScheduleListFilter, Storage, TaskListFilter, TriggerToken } from '@schedjs/core';
 import { createTaskOps, mirrorWebhookState, sanitizeWebhook, validateFilter, validateTemplate, MappingValidationError, type TaskOps } from '@schedjs/core';
 import { InputValidationError, validateInput } from '@schedjs/core';
+import {
+  OUTBOUND_EVENTS,
+  OUTBOUND_EVENT_TYPES,
+  OutboundError,
+  deleteOutboundSubscription as deleteOutboundSubscriptionLifecycle,
+  disableOutboundSubscription,
+  discardOutboundDelivery,
+  enableOutboundSubscription,
+  pauseOutboundSubscription,
+  resubmitOutboundDelivery,
+  resumeOutboundSubscription,
+  rotateOutboundSubscriptionSecret,
+  validateOutboundSubscription,
+} from '@schedjs/core';
 import {
   initialNextRun,
   parseScheduleEntry,
@@ -45,6 +59,11 @@ import {
 } from '@schedjs/core';
 import type {
   GlobalCeiling,
+  OutboundDeliveryListFilter,
+  OutboundDeliveryRecord,
+  OutboundEventListFilter,
+  OutboundEventRecord,
+  OutboundSubscriptionRecord,
   SecretStore,
   SourceCeiling,
   SourceRecord,
@@ -63,7 +82,15 @@ import { actorKind, auditDetail, createAuthService } from './access/index.js';
 import { ApiKeySpecError, mintApiKey, parseApiKeySpec, type ApiKeySpec } from './access/index.js';
 import { HttpError as ApiError, errorResponse } from './errors.js';
 import { createTrustedProxyVerifier, type TrustedProxyVerifier } from './access/index.js';
-import { apiKeyView as keyView, triggerApiKeyView as triggerKeyView, userView } from './views.js';
+import {
+  apiKeyView as keyView,
+  deliveryDetailView,
+  deliverySummaryView,
+  eventView,
+  subscriptionView,
+  triggerApiKeyView as triggerKeyView,
+  userView,
+} from './views.js';
 import type { ApiKeyRecord, ApiKeyScope, AuditFilter, UserRecord, UserRole } from '@schedjs/core';
 
 /** Run statuses accepted on the wire (`GET /runs?status=`). */
@@ -485,6 +512,14 @@ const ROUTE_RULES: Array<[string, RegExp, RouteRule]> = [
   ['GET', /^\/webhooks$/, { role: 'viewer' }],
   ['GET', /^\/webhooks\/[^/]+$/, { role: 'viewer' }],
   ['GET', /^\/policy$/, { role: 'viewer' }],
+  ['GET', /^\/outbound\/event-types$/, { role: 'viewer' }],
+  ['GET', /^\/outbound\/subscriptions$/, { role: 'viewer' }],
+  ['GET', /^\/outbound\/subscriptions\/[^/]+$/, { role: 'viewer' }],
+  ['GET', /^\/outbound\/events$/, { role: 'viewer' }],
+  ['GET', /^\/outbound\/events\/[^/]+$/, { role: 'viewer' }],
+  ['GET', /^\/outbound\/deliveries$/, { role: 'viewer' }],
+  ['GET', /^\/outbound\/deliveries\/[^/]+$/, { role: 'viewer' }],
+  ['GET', /^\/outbound\/stats$/, { role: 'viewer' }],
   // operator+
   ['POST', /^\/queue\/(pause|resume)$/, { role: 'operator' }],
   ['POST', /^\/runs\/[^/]+\/(retry|cancel)$/, { role: 'operator' }],
@@ -535,6 +570,12 @@ const ROUTE_RULES: Array<[string, RegExp, RouteRule]> = [
   ['PUT', /^\/webhooks\/[^/]+$/, { role: 'admin' }],
   ['DELETE', /^\/webhooks\/[^/]+$/, { role: 'admin' }],
   ['POST', /^\/webhooks\/[^/]+\/(pause|resume|disable|enable|rotate)$/, { role: 'admin' }],
+  // outbound webhooks — mutations are operator+ (C13)
+  ['POST', /^\/outbound\/subscriptions$/, { role: 'operator' }],
+  ['PATCH', /^\/outbound\/subscriptions\/[^/]+$/, { role: 'operator' }],
+  ['DELETE', /^\/outbound\/subscriptions\/[^/]+$/, { role: 'operator' }],
+  ['POST', /^\/outbound\/subscriptions\/[^/]+\/(pause|resume|disable|enable|rotate)$/, { role: 'operator' }],
+  ['POST', /^\/outbound\/deliveries\/[^/]+\/(resubmit|discard)$/, { role: 'operator' }],
 ];
 
 function routeRule(method: string, path: string): RouteRule | null {
@@ -2519,8 +2560,284 @@ export function createAdminApi(options: AdminApiOptions): AdminApi {
           return json(res, 405, { error: 'method not allowed' });
         }
 
+        // --- outbound webhooks (canon C13, task:6080) ---
+        const outboundDetail = async (d: OutboundDeliveryRecord) =>
+          deliveryDetailView(d, await storage.getOutboundEvent(d.eventId));
+        const outboundSubOr404 = async (id: string): Promise<OutboundSubscriptionRecord> => {
+          const sub = await storage.getOutboundSubscription(id);
+          if (!sub) throw new ApiError(404, 'not-found');
+          return sub;
+        };
+        if (path === '/outbound/event-types' && method === 'GET') {
+          json(res, 200, {
+            types: OUTBOUND_EVENT_TYPES.map((type) => ({
+              type,
+              contractVersion: OUTBOUND_EVENTS[type].contractVersion,
+              description: OUTBOUND_EVENTS[type].description,
+            })),
+          });
+          return;
+        }
+        if (path === '/outbound/stats' && method === 'GET') {
+          const s = await storage.outboundStats();
+          json(res, 200, {
+            pending: s.pending,
+            inflight: s.inflight,
+            dead: s.dead,
+            oldestPendingAt: s.oldestPendingAt,
+            oldestDeadAt: s.oldestDeadAt,
+            subscriptions: s.subscriptions,
+            deadBySubscription: s.deadBySubscription,
+          });
+          return;
+        }
+        if (path === '/outbound/subscriptions' && method === 'GET') {
+          const subs = await storage.listOutboundSubscriptions();
+          json(res, 200, { subscriptions: subs.map(subscriptionView) });
+          return;
+        }
+        if (path === '/outbound/subscriptions' && method === 'POST') {
+          const body = await readJsonObject(req);
+          const allowedCreate = new Set([
+            'url',
+            'types',
+            'taskNames',
+            'externalIds',
+            'headers',
+            'allowPrivate',
+            'timeoutMs',
+            'paused',
+            'secret',
+          ]);
+          const unknown = Object.keys(body).filter((k) => !allowedCreate.has(k));
+          if (unknown.length > 0) {
+            throw new ApiError(400, 'bad-request', { message: `unknown field(s): ${unknown.join(', ')}` });
+          }
+          if ('allowPrivate' in body && typeof body.allowPrivate !== 'boolean') {
+            throw new ApiError(400, 'bad-request', { message: 'allowPrivate must be a boolean' });
+          }
+          if ('paused' in body && typeof body.paused !== 'boolean') {
+            throw new ApiError(400, 'bad-request', { message: 'paused must be a boolean' });
+          }
+          if (body.secret !== undefined && typeof body.secret !== 'string') {
+            throw new ApiError(422, 'invalid-secret');
+          }
+          const secret =
+            typeof body.secret === 'string' ? body.secret : `whsec_${randomBytes(32).toString('base64')}`;
+          const allowPrivate = body.allowPrivate === true;
+          const timeoutMs = (body.timeoutMs ?? null) as number | null;
+          const types = body.types as string[];
+          const taskNames = (body.taskNames ?? null) as string[] | null;
+          const externalIds = (body.externalIds ?? null) as string[] | null;
+          const headers = (body.headers ?? null) as Record<string, string> | null;
+          validateOutboundSubscription({
+            url: body.url as string,
+            secret,
+            timeoutMs,
+            types,
+            taskNames,
+            externalIds,
+            headers,
+            allowPrivate,
+          });
+          const now = clock();
+          const rec: OutboundSubscriptionRecord = {
+            id: `sub_${randomUUID()}`,
+            url: body.url as string,
+            secret,
+            previousSecret: null,
+            previousSecretExpiresAt: null,
+            types: [...types],
+            taskNames: taskNames === null ? null : [...taskNames],
+            externalIds: externalIds === null ? null : [...externalIds],
+            headers,
+            allowPrivate,
+            timeoutMs,
+            paused: body.paused === true,
+            disabled: false,
+            disabledBy: null,
+            disabledAt: null,
+            enabledAt: now,
+            lastDeliveredAt: null,
+            preset: null,
+            presetConfig: null,
+            fileManaged: false,
+            dedupKey: null,
+            createdAt: now,
+            updatedAt: now,
+          };
+          await storage.upsertOutboundSubscription(rec);
+          json(res, 201, { subscription: subscriptionView(rec), secret });
+          return;
+        }
+        const outboundSubAction = method === 'POST'
+          ? path.match(/^\/outbound\/subscriptions\/([^/]+)\/(pause|resume|disable|enable|rotate)$/)
+          : null;
+        if (outboundSubAction) {
+          const id = outboundId(outboundSubAction[1]!);
+          const action = outboundSubAction[2]!;
+          if (action === 'rotate') {
+            json(res, 200, await rotateOutboundSubscriptionSecret(storage, id, { now: clock }));
+            return;
+          }
+          const runLifecycle =
+            action === 'pause'
+              ? pauseOutboundSubscription
+              : action === 'resume'
+                ? resumeOutboundSubscription
+                : action === 'disable'
+                  ? disableOutboundSubscription
+                  : enableOutboundSubscription;
+          const row = await runLifecycle(storage, id, { now: clock });
+          json(res, 200, { subscription: subscriptionView(row) });
+          return;
+        }
+        const outboundSubMatch = path.match(/^\/outbound\/subscriptions\/([^/]+)$/);
+        if (outboundSubMatch) {
+          const id = outboundId(outboundSubMatch[1]!);
+          if (method === 'GET') {
+            json(res, 200, { subscription: subscriptionView(await outboundSubOr404(id)) });
+            return;
+          }
+          if (method === 'PATCH') {
+            const cur = await outboundSubOr404(id);
+            if (cur.fileManaged) throw new ApiError(409, 'file-managed');
+            const body = await readJsonObject(req);
+            const allowedPatch = new Set([
+              'url',
+              'types',
+              'taskNames',
+              'externalIds',
+              'headers',
+              'allowPrivate',
+              'timeoutMs',
+              'paused',
+            ]);
+            const badKeys = Object.keys(body).filter((k) => !allowedPatch.has(k));
+            if (badKeys.length > 0) {
+              throw new ApiError(400, 'bad-request', {
+                message: `unknown or immutable field(s): ${badKeys.join(', ')}`,
+              });
+            }
+            if ('allowPrivate' in body && typeof body.allowPrivate !== 'boolean') {
+              throw new ApiError(400, 'bad-request', { message: 'allowPrivate must be a boolean' });
+            }
+            if ('paused' in body && typeof body.paused !== 'boolean') {
+              throw new ApiError(400, 'bad-request', { message: 'paused must be a boolean' });
+            }
+            const merged = {
+              url: ('url' in body ? body.url : cur.url) as string,
+              types: ('types' in body ? body.types : cur.types) as string[],
+              taskNames: ('taskNames' in body ? body.taskNames : cur.taskNames) as string[] | null,
+              externalIds: ('externalIds' in body ? body.externalIds : cur.externalIds) as string[] | null,
+              headers: ('headers' in body ? body.headers : cur.headers) as Record<string, string> | null,
+              allowPrivate: ('allowPrivate' in body ? body.allowPrivate === true : cur.allowPrivate),
+              timeoutMs: ('timeoutMs' in body ? body.timeoutMs : cur.timeoutMs) as number | null,
+              paused: 'paused' in body ? body.paused === true : cur.paused,
+            };
+            validateOutboundSubscription({
+              url: merged.url,
+              secret: cur.secret,
+              timeoutMs: merged.timeoutMs,
+              types: merged.types,
+              taskNames: merged.taskNames,
+              externalIds: merged.externalIds,
+              headers: merged.headers,
+              allowPrivate: merged.allowPrivate,
+            });
+            const patch: Partial<Omit<OutboundSubscriptionRecord, 'id' | 'createdAt'>> = {
+              ...merged,
+              updatedAt: clock(),
+            };
+            await storage.updateOutboundSubscription(id, { patch });
+            json(res, 200, { subscription: subscriptionView(await outboundSubOr404(id)) });
+            return;
+          }
+          if (method === 'DELETE') {
+            json(res, 200, await deleteOutboundSubscriptionLifecycle(storage, id, { now: clock }));
+            return;
+          }
+          return json(res, 405, { error: 'method not allowed' });
+        }
+        if (path === '/outbound/events' && method === 'GET') {
+          const filter: OutboundEventListFilter = {};
+          const limit = outboundLimit(url.searchParams.get('limit'));
+          if (limit !== undefined) filter.limit = limit;
+          const cursor = outboundCursor(url.searchParams.get('cursor'), 'events');
+          if (cursor !== undefined) filter.cursor = cursor;
+          const type = url.searchParams.get('type');
+          if (type !== null) filter.type = type;
+          const taskName = url.searchParams.get('taskName');
+          if (taskName !== null) filter.taskName = taskName;
+          const scheduleId = url.searchParams.get('scheduleId');
+          if (scheduleId !== null) filter.scheduleId = scheduleId;
+          for (const name of ['since', 'until'] as const) {
+            const raw = url.searchParams.get(name);
+            if (raw === null) continue;
+            const parsed = new Date(raw);
+            if (Number.isNaN(parsed.getTime())) throw new ApiError(400, 'bad-request');
+            filter[name] = parsed;
+          }
+          const out = await storage.listOutboundEvents(filter);
+          json(res, 200, { events: out.items.map(eventView), nextCursor: out.nextCursor });
+          return;
+        }
+        const outboundEventMatch = path.match(/^\/outbound\/events\/([^/]+)$/);
+        if (outboundEventMatch && method === 'GET') {
+          const id = outboundId(outboundEventMatch[1]!);
+          const ev = await storage.getOutboundEvent(id);
+          if (!ev) throw new ApiError(404, 'event-not-found');
+          json(res, 200, { event: eventView(ev) });
+          return;
+        }
+        if (path === '/outbound/deliveries' && method === 'GET') {
+          const filter: OutboundDeliveryListFilter = {};
+          const limit = outboundLimit(url.searchParams.get('limit'));
+          if (limit !== undefined) filter.limit = limit;
+          const cursor = outboundCursor(url.searchParams.get('cursor'), 'deliveries');
+          if (cursor !== undefined) filter.cursor = cursor;
+          for (const name of ['subscriptionId', 'eventId', 'eventType'] as const) {
+            const raw = url.searchParams.get(name);
+            if (raw !== null) filter[name] = raw;
+          }
+          const status = url.searchParams.get('status');
+          if (status !== null) {
+            if (!OUTBOUND_DELIVERY_STATUSES.has(status)) throw new ApiError(400, 'bad-request');
+            filter.status = status as OutboundDeliveryRecord['status'];
+          }
+          const out = await storage.listOutboundDeliveries(filter);
+          json(res, 200, { deliveries: out.items.map(deliverySummaryView), nextCursor: out.nextCursor });
+          return;
+        }
+        const outboundDeliveryAction = method === 'POST'
+          ? path.match(/^\/outbound\/deliveries\/([^/]+)\/(resubmit|discard)$/)
+          : null;
+        if (outboundDeliveryAction) {
+          const id = outboundId(outboundDeliveryAction[1]!);
+          const action = outboundDeliveryAction[2]!;
+          const d =
+            action === 'resubmit'
+              ? await resubmitOutboundDelivery(storage, id, { now: clock })
+              : await discardOutboundDelivery(storage, id, { now: clock });
+          json(res, 200, { delivery: await outboundDetail(d) });
+          return;
+        }
+        const outboundDeliveryMatch = path.match(/^\/outbound\/deliveries\/([^/]+)$/);
+        if (outboundDeliveryMatch && method === 'GET') {
+          const id = outboundId(outboundDeliveryMatch[1]!);
+          const d = await storage.getOutboundDelivery(id);
+          if (!d) throw new ApiError(404, 'delivery-not-found');
+          json(res, 200, { delivery: await outboundDetail(d) });
+          return;
+        }
+
         json(res, 404, { error: 'not found' });
       } catch (err) {
+        if (err instanceof OutboundError) {
+          const mapped = outboundHttpError(err);
+          json(res, mapped.status, { error: mapped.code });
+          return;
+        }
         if (err instanceof ApiError) {
           const out = errorResponse(err);
           for (const [k, v] of Object.entries(out.headers)) res.setHeader(k, v);
@@ -2558,6 +2875,85 @@ export function createAdminApi(options: AdminApiOptions): AdminApi {
       });
     },
   };
+}
+
+const OUTBOUND_ID_RE = /^[A-Za-z0-9_.:-]{1,200}$/;
+const OUTBOUND_DELIVERY_STATUSES = new Set([
+  'pending',
+  'inflight',
+  'delivered',
+  'dead',
+  'cancelled',
+  'discarded',
+]);
+const OUTBOUND_HTTP_STATUS: Record<string, number> = {
+  'not-found': 404,
+  'subscription-not-found': 404,
+  'delivery-not-found': 404,
+  'event-not-found': 404,
+  'file-managed': 409,
+  'delivery-not-resubmittable': 409,
+  'subscription-inactive': 409,
+  'not-dead': 409,
+  'rotate-conflict': 409,
+  'invalid-url': 422,
+  'invalid-type': 422,
+  'invalid-glob': 422,
+  'invalid-timeout': 422,
+  'invalid-id': 422,
+  'invalid-header': 422,
+  'invalid-secret': 422,
+  'file-managed-create': 422,
+  'invalid-cursor': 422,
+};
+const outboundHttpError = (err: OutboundError): ApiError =>
+  new ApiError(OUTBOUND_HTTP_STATUS[err.code] ?? 400, err.code);
+
+/** Decode + validate an outbound `:id` segment (C0 regex); bad → 422 invalid-id. */
+function outboundId(raw: string): string {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    throw new HttpError(422, 'invalid-id');
+  }
+  if (!OUTBOUND_ID_RE.test(decoded)) throw new HttpError(422, 'invalid-id');
+  return decoded;
+}
+
+/** Outbound list limit: default 50 (omitted), 1..200, anything else → 400 bad-request. */
+function outboundLimit(v: string | null): number | undefined {
+  if (v === null) return undefined;
+  if (!/^\d+$/.test(v)) throw new HttpError(400, 'bad-request');
+  const n = Number(v);
+  if (n < 1 || n > 200) throw new HttpError(400, 'bad-request');
+  return n;
+}
+
+/** Endpoint-specific keyset cursor: events {a,i} vs deliveries {c,i}; foreign/bad → 422 invalid-cursor. */
+function outboundCursor(v: string | null, kind: 'events' | 'deliveries'): string | undefined {
+  if (v === null) return undefined;
+  let parsed: unknown;
+  try {
+    const text = Buffer.from(v, 'base64url').toString('utf8');
+    parsed = JSON.parse(text);
+  } catch {
+    throw new HttpError(422, 'invalid-cursor');
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new HttpError(422, 'invalid-cursor');
+  }
+  const obj = parsed as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  const expected = kind === 'events' ? ['a', 'i'] : ['c', 'i'];
+  if (keys.length !== 2 || keys[0] !== expected[0] || keys[1] !== expected[1]) {
+    throw new HttpError(422, 'invalid-cursor');
+  }
+  const ts = kind === 'events' ? obj.a : obj.c;
+  if (typeof obj.i !== 'string' || typeof ts !== 'string' || Number.isNaN(Date.parse(ts))) {
+    throw new HttpError(422, 'invalid-cursor');
+  }
+  return v;
 }
 
 function num(v: string | null): number | undefined {

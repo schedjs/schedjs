@@ -13,8 +13,10 @@ export type RunTrigger = 'schedule' | 'manual';
  * an explicit hand-stop — sync never clears it. Absent/null = no reason
  * recorded (legacy rows, enabled rows) — treated as operator intent, the safe
  * default: a zombie needs a real return-to-file event, not a guess.
+ * `'auto'` and `'gone'` belong to outbound subscriptions only (disabled by the
+ * outbound worker: repeated failures / HTTP 410 — brainstorm:303 §23 C1).
  */
-export type DisabledBy = 'sync' | 'operator';
+export type DisabledBy = 'sync' | 'operator' | OutboundDisabledReason;
 
 /**
  * Per-task retry policy (engine feature — retries are the foundation of the
@@ -520,4 +522,96 @@ export interface SourceTaskDriftRecord {
   digest: string;
   rejectedBy: string | null;
   rejectedAt: Date;
+}
+
+// --- outbound webhooks (intent:90, requirements:265; brainstorm:303 §23 C1) ---
+
+/** Why an outbound subscription was auto-disabled (requirements:265, C1). */
+export type OutboundDisabledReason = 'auto' | 'gone';
+
+/** Delivery lifecycle (C1): pending → inflight → delivered|dead|cancelled|discarded. */
+export type OutboundDeliveryStatus = 'pending' | 'inflight' | 'delivered' | 'dead' | 'cancelled' | 'discarded';
+
+/** Closed reason code: only cancelled rows carry one (C1). */
+export type OutboundCancelReason = 'subscription-disabled' | 'subscription-deleted';
+
+/** Preset subscription kind (C11): `alerts` = generated from tasks.json alerts. */
+export type OutboundPreset = 'alerts';
+
+/** One attempt-log entry (C1): `n` is a sequence across resubmits (attemptLogSeq+1). */
+export interface OutboundAttemptLogEntry {
+  n: number;
+  at: Date;
+  statusCode: number | null;
+  durationMs: number | null;
+  error: string | null;
+  /** Untrusted receiver body; ≤2048 bytes UTF-8 on the 3 newest entries, null elsewhere. */
+  responseBody: string | null;
+}
+
+/** Outbound webhook subscription (`outbound_subscriptions` table, C1). */
+export interface OutboundSubscriptionRecord {
+  id: string;
+  url: string;
+  secret: string;
+  previousSecret: string | null;
+  previousSecretExpiresAt: Date | null;
+  types: string[];
+  taskNames: string[] | null;
+  externalIds: string[] | null;
+  headers: Record<string, string> | null;
+  allowPrivate: boolean;
+  timeoutMs: number | null;
+  paused: boolean;
+  disabled: boolean;
+  disabledBy: DisabledBy | null;
+  disabledAt: Date | null;
+  /** Stamped on create and on every disabled→false transition; null only on legacy rows (read as createdAt). */
+  enabledAt: Date | null;
+  lastDeliveredAt: Date | null;
+  preset: OutboundPreset | null;
+  presetConfig: Record<string, unknown> | null;
+  fileManaged: boolean;
+  /** UNIQUE when non-null; NULL allowed (runtime subscriptions). */
+  dedupKey: string | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+/** One captured outbound event (`outbound_events` table, C1). */
+export interface OutboundEventRecord {
+  id: string;
+  type: string;
+  contractVersion: number;
+  occurredAt: Date;
+  taskName: string | null;
+  scheduleId: string | null;
+  externalId: string | null;
+  runId: string | null;
+  /** Full envelope — exactly the request body (C1). */
+  payload: unknown;
+  fanoutDone: boolean;
+  fanoutAttempts: number;
+  createdAt: Date;
+}
+
+/** One delivery of an event to a subscription (`outbound_deliveries` table, C1). */
+export interface OutboundDeliveryRecord {
+  id: string;
+  eventId: string;
+  subscriptionId: string;
+  status: OutboundDeliveryStatus;
+  reason: OutboundCancelReason | null;
+  attempts: number;
+  attemptLogSeq: number;
+  nextAttemptAt: Date;
+  leaseToken: string | null;
+  leaseUntil: Date | null;
+  lastStatusCode: number | null;
+  lastError: string | null;
+  attemptLog: OutboundAttemptLogEntry[];
+  createdAt: Date;
+  resubmittedAt: Date | null;
+  resubmitCount: number;
+  finishedAt: Date | null;
 }

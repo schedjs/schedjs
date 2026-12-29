@@ -121,10 +121,136 @@ export type {
   ApiKeyListFilter,
   SessionListFilter,
   DeliveryCas,
+  OutboundSubscriptionCas,
+  OutboundSecretRotation,
+  OutboundEventCas,
+  OutboundEventListFilter,
+  OutboundEventListResult,
+  OutboundDeliveryListFilter,
+  OutboundDeliveryListResult,
+  OutboundDeliveryPatch,
+  OutboundDeliveryCas,
+  ClaimOutboundDeliveriesRequest,
+  ClaimedOutboundDelivery,
+  CancelPendingOutboundDeliveriesRequest,
+  OutboundStats,
+  PruneOutboundFilter,
+  PruneOutboundResult,
+  OutboundStorageMethods,
 } from './storage.js';
-export { assertApiKeyInvariant } from './storage.js';
+export { assertApiKeyInvariant, createUnimplementedOutboundStorage } from './storage.js';
 export { assertValidInputSchema, applyInputDefaults, validateInput, InputValidationError } from './input-schema.js';
 export type { InputValidationIssue, InputValidationResult } from './input-schema.js';
+export {
+  OUTBOUND_EVENTS,
+  OUTBOUND_EVENT_TYPES,
+  OUTBOUND_CONTRACT_VERSION,
+  ORPHANED_RUN_ERROR,
+  outboundEventId,
+} from './outbound/events.js';
+export type {
+  OutboundEventType,
+  OutboundTaskRef,
+  OutboundEventDraft,
+  OutboundEventDefinition,
+} from './outbound/events.js';
+export { createOutboundEmitter } from './outbound/emit.js';
+export type { OutboundEmitter, OutboundEmitOptions } from './outbound/emit.js';
+export {
+  OUTBOUND_FANOUT_MAX_ATTEMPTS,
+  OUTBOUND_GLOB_RE,
+  OUTBOUND_HISTORY_SCAN_LIMIT,
+  OUTBOUND_RECONCILE_INTERVAL_MS,
+  OUTBOUND_RECONCILE_WINDOW_MS,
+  OutboundGlobError,
+  createOutboundReconciler,
+  fanoutEvent,
+  isFanoutCandidate,
+  isValidGlob,
+  matchGlob,
+  selectFanoutSubscriptions,
+  validateGlob,
+} from './outbound/fanout.js';
+export {
+  OutboundError,
+  RESERVED_HEADERS,
+  createPinnedLookup,
+  formatIp,
+  isLocalhostName,
+  isPrivateIp,
+  parseIpLiteral,
+  postOutbound,
+  resolvePinnedAddress,
+  validateOutboundSecret,
+  validateOutboundSubscription,
+  validateOutboundUrl,
+} from './outbound/ssrf.js';
+export {
+  OUTBOUND_ATTEMPT_LOG_BODY_ENTRIES,
+  OUTBOUND_ATTEMPT_LOG_MAX,
+  OUTBOUND_DEFAULT_CONCURRENCY,
+  OUTBOUND_DEFAULT_DELIVERY_MAX_LIFETIME_MS,
+  OUTBOUND_DEFAULT_PER_SUBSCRIPTION_CONCURRENCY,
+  OUTBOUND_DEFAULT_TICK_INTERVAL_MS,
+  OUTBOUND_MAX_ATTEMPTS,
+  OUTBOUND_RESPONSE_BODY_MAX_BYTES,
+  OUTBOUND_RETRY_LADDER_MS,
+  buildWebhookSignatureHeader,
+  createOutboundWorker,
+  deriveWebhookKey,
+  discardOutboundDelivery,
+  outboundLeaseMs,
+  parseRetryAfterMs,
+  resubmitOutboundDelivery,
+  signWebhookV1,
+  truncateResponseBody,
+} from './outbound/worker.js';
+export type { OutboundDlqStorage, OutboundWorker, OutboundWorkerOptions, OutboundWorkerStorage } from './outbound/worker.js';
+export {
+  ALERTS_PRESET_TYPES,
+  ALERTS_SIGNATURE_HEADER,
+  alertPresetSubId,
+  alertsPresetMatcher,
+  legacyAlertsSignatureHeader,
+  syncAlertPresetSubscriptions,
+  toAlertPresetSubscriptions,
+} from './outbound/presets.js';
+export type { AlertsPresetConfig, AlertsPresetTaskOverride } from './outbound/presets.js';
+export {
+  deleteOutboundSubscription,
+  disableOutboundSubscription,
+  enableOutboundSubscription,
+  pauseOutboundSubscription,
+  resumeOutboundSubscription,
+  rotateOutboundSubscriptionSecret,
+} from './outbound/lifecycle.js';
+export type {
+  DeleteSubscriptionResult,
+  OutboundLifecycleOptions,
+  OutboundLifecycleStorage,
+  RotateSubscriptionSecretOptions,
+  RotateSubscriptionSecretResult,
+} from './outbound/lifecycle.js';
+export type {
+  DnsAddress,
+  DnsLookupFn,
+  OutboundErrorCode,
+  OutboundPostOptions,
+  OutboundPostResult,
+  OutboundSubscriptionInput,
+  PinnedAddress,
+} from './outbound/ssrf.js';
+export type {
+  OutboundCandidateOptions,
+  OutboundFanoutOptions,
+  OutboundFanoutResult,
+  OutboundFanoutStorage,
+  OutboundPresetMatcher,
+  OutboundReconcileOptions,
+  OutboundReconcileResult,
+  OutboundReconcileStorage,
+  OutboundReconciler,
+} from './outbound/fanout.js';
 export { createEngine, expirePreviousSecrets, mirrorWebhookState, parseDerivedSlotId, truncatePayload, buildDerivedSlot } from './engine.js';
 export type { Engine, EngineConfig, Runner, RunnerRunHooks, RunOutcome, PollResult, EngineEvent, RunFinalContext, TriggerTaskOptions, PauseInfo, ResumeInfo } from './engine.js';
 export { createEventLogger } from './event-logger.js';
@@ -167,7 +293,8 @@ export { createProcessRunner } from './runners/process.js';
 export type { ProcessRunnerConfig, ProcessRunnerOptions } from './runners/process.js';
 export { createSshRunner, fingerprintMatches } from './runners/ssh.js';
 export type { SshRunnerConfig, SshTransport, SshTransportFactory, SshConnectionConfig, SshConnectionAuth } from './runners/ssh.js';
-export { loadTasksJson, syncTasks, toTasks, toSchedules, toWebhooks, webhookIdFor, readTasksJsonRunnersSync, readTasksJsonAlertsSync, readTasksJsonTaskAlertsSync, upsertTaskDefinition, parseScheduleEntry, initialNextRun } from './tasks-json.js';
+export { loadTasksJson, loadTasksJsonDocument, syncTasks, syncOutboundSubscriptions, toOutboundSubscriptions, subscriptionIdFor, toTasks, toSchedules, toWebhooks, webhookIdFor, readTasksJsonRunnersSync, readTasksJsonAlertsSync, readTasksJsonTaskAlertsSync, upsertTaskDefinition, parseScheduleEntry, initialNextRun } from './tasks-json.js';
+export type { SubscriptionDeclaration } from './tasks-json.js';
 export type { TaskDefinition, WebhookDeclaration, ScheduleEntry, ScheduleEntryBase, ScheduleDef, TasksJsonFile, RunnerCeilings, ParsedEntry } from './tasks-json.js';
 export {
   matchesPattern,
@@ -219,4 +346,12 @@ export type {
   AuditRecord,
   AuditEntry,
   AuditFilter,
+  OutboundDisabledReason,
+  OutboundDeliveryStatus,
+  OutboundCancelReason,
+  OutboundPreset,
+  OutboundAttemptLogEntry,
+  OutboundSubscriptionRecord,
+  OutboundEventRecord,
+  OutboundDeliveryRecord,
 } from './types.js';

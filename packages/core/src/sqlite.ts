@@ -6,7 +6,21 @@ import type { ScopeResolver } from './scope.js';
 import { assertApiKeyInvariant } from './storage.js';
 import { createTableNameRewriter } from './table-names.js';
 import type {
+  CancelPendingOutboundDeliveriesRequest,
+  ClaimedOutboundDelivery,
+  ClaimOutboundDeliveriesRequest,
   CompleteResult,
+  OutboundDeliveryCas,
+  OutboundDeliveryListFilter,
+  OutboundDeliveryListResult,
+  OutboundEventCas,
+  OutboundEventListFilter,
+  OutboundEventListResult,
+  OutboundSecretRotation,
+  OutboundStats,
+  OutboundSubscriptionCas,
+  PruneOutboundFilter,
+  PruneOutboundResult,
   RunFilter,
   RunFinish,
   RunUpdate,
@@ -39,6 +53,11 @@ import type {
   UserRecord,
   UserRole,
   WebhookRecord,
+  OutboundAttemptLogEntry,
+  OutboundDeliveryRecord,
+  OutboundEventRecord,
+  OutboundPreset,
+  OutboundSubscriptionRecord,
 } from './types.js';
 
 interface TaskRow {
@@ -538,6 +557,222 @@ function scheduleValues(s: ScheduleRecord, scope: string): Array<string | number
  * conditional UPDATE whose `changes` count must be exactly 1 — safe on
  * single-replica, and the same shape scales to `SKIP LOCKED` when HA lands.
  */
+
+interface OutboundSubscriptionRow {
+  id: string;
+  url: string;
+  secret: string;
+  previous_secret: string | null;
+  previous_secret_expires_at: number | null;
+  types_json: string;
+  task_names_json: string | null;
+  external_ids_json: string | null;
+  headers_json: string | null;
+  allow_private: number;
+  timeout_ms: number | null;
+  paused: number;
+  disabled: number;
+  disabled_by: string | null;
+  disabled_at: number | null;
+  enabled_at: number | null;
+  last_delivered_at: number | null;
+  preset: string | null;
+  preset_config_json: string | null;
+  file_managed: number;
+  dedup_key: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+interface OutboundEventRow {
+  id: string;
+  type: string;
+  contract_version: number;
+  occurred_at: number;
+  task_name: string | null;
+  schedule_id: string | null;
+  external_id: string | null;
+  run_id: string | null;
+  payload_json: string;
+  fanout_done: number;
+  fanout_attempts: number;
+  created_at: number;
+}
+
+interface OutboundDeliveryRow {
+  id: string;
+  event_id: string;
+  subscription_id: string;
+  status: string;
+  reason: string | null;
+  attempts: number;
+  attempt_log_seq: number;
+  next_attempt_at: number;
+  lease_token: string | null;
+  lease_until: number | null;
+  last_status_code: number | null;
+  last_error: string | null;
+  attempt_log_json: string;
+  created_at: number;
+  resubmitted_at: number | null;
+  resubmit_count: number;
+  finished_at: number | null;
+}
+
+type OutboundSqlValue = string | number | null;
+
+/** Clamp a list limit: 1..200, default 50 (non-finite input falls back to the default). */
+function clampOutboundLimit(limit: number | undefined): number {
+  const raw = Math.trunc(limit ?? 50);
+  return Math.min(200, Math.max(1, Number.isFinite(raw) ? raw : 50));
+}
+
+/** Binary id order (matches SQL collation, unlike localeCompare). */
+function compareOutboundIds(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/** Keyset cursor: base64url JSON — events {a: occurredAt ISO, i: id}, deliveries {c: createdAt ISO, i: id}. */
+function encodeOutboundCursor(payload: { a?: string; c?: string; i: string }): string {
+  return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+}
+
+function decodeOutboundCursor(cursor: string): { a?: string; c?: string; i: string } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
+  } catch {
+    throw new Error('invalid-cursor');
+  }
+  if (typeof parsed !== 'object' || parsed === null) throw new Error('invalid-cursor');
+  const { a, c, i } = parsed as { a?: unknown; c?: unknown; i?: unknown };
+  if (typeof i !== 'string') throw new Error('invalid-cursor');
+  if (a !== undefined && typeof a !== 'string') throw new Error('invalid-cursor');
+  if (c !== undefined && typeof c !== 'string') throw new Error('invalid-cursor');
+  return { ...(a === undefined ? {} : { a }), ...(c === undefined ? {} : { c }), i };
+}
+
+/** attemptLog round-trips through JSON with ISO dates for entry.at (C1). */
+function attemptLogToJson(log: OutboundAttemptLogEntry[]): string {
+  return JSON.stringify(log.map((entry) => ({ ...entry, at: entry.at.toISOString() })));
+}
+
+function attemptLogFromJson(raw: string | null): OutboundAttemptLogEntry[] {
+  const list = json(raw);
+  if (!Array.isArray(list)) return [];
+  return list.map((value) => {
+    const entry = value as Omit<OutboundAttemptLogEntry, 'at'> & { at: string };
+    return { ...entry, at: new Date(entry.at) };
+  });
+}
+
+function rowToOutboundSubscription(row: OutboundSubscriptionRow): OutboundSubscriptionRecord {
+  return {
+    id: row.id,
+    url: row.url,
+    secret: row.secret,
+    previousSecret: row.previous_secret,
+    previousSecretExpiresAt: date(row.previous_secret_expires_at),
+    types: (json(row.types_json) as string[] | null) ?? [],
+    taskNames: row.task_names_json === null ? null : ((json(row.task_names_json) as string[] | null) ?? null),
+    externalIds: row.external_ids_json === null ? null : ((json(row.external_ids_json) as string[] | null) ?? null),
+    headers: row.headers_json === null ? null : ((json(row.headers_json) as Record<string, string> | null) ?? null),
+    allowPrivate: row.allow_private === 1,
+    timeoutMs: row.timeout_ms,
+    paused: row.paused === 1,
+    disabled: row.disabled === 1,
+    disabledBy: (row.disabled_by as DisabledBy | null) ?? null,
+    disabledAt: date(row.disabled_at),
+    enabledAt: date(row.enabled_at),
+    lastDeliveredAt: date(row.last_delivered_at),
+    preset: (row.preset as OutboundPreset | null) ?? null,
+    presetConfig: row.preset_config_json === null ? null : ((json(row.preset_config_json) as Record<string, unknown> | null) ?? null),
+    fileManaged: row.file_managed === 1,
+    dedupKey: row.dedup_key,
+    createdAt: new Date(Number(row.created_at)),
+    updatedAt: new Date(Number(row.updated_at)),
+  };
+}
+
+function rowToOutboundEvent(row: OutboundEventRow): OutboundEventRecord {
+  return {
+    id: row.id,
+    type: row.type,
+    contractVersion: row.contract_version,
+    occurredAt: new Date(Number(row.occurred_at)),
+    taskName: row.task_name,
+    scheduleId: row.schedule_id,
+    externalId: row.external_id,
+    runId: row.run_id,
+    payload: json(row.payload_json),
+    fanoutDone: row.fanout_done === 1,
+    fanoutAttempts: row.fanout_attempts,
+    createdAt: new Date(Number(row.created_at)),
+  };
+}
+
+function rowToOutboundDelivery(row: OutboundDeliveryRow): OutboundDeliveryRecord {
+  return {
+    id: row.id,
+    eventId: row.event_id,
+    subscriptionId: row.subscription_id,
+    status: row.status as OutboundDeliveryRecord['status'],
+    reason: row.reason as OutboundDeliveryRecord['reason'],
+    attempts: row.attempts,
+    attemptLogSeq: row.attempt_log_seq,
+    nextAttemptAt: new Date(Number(row.next_attempt_at)),
+    leaseToken: row.lease_token,
+    leaseUntil: date(row.lease_until),
+    lastStatusCode: row.last_status_code,
+    lastError: row.last_error,
+    attemptLog: attemptLogFromJson(row.attempt_log_json),
+    createdAt: new Date(Number(row.created_at)),
+    resubmittedAt: date(row.resubmitted_at),
+    resubmitCount: row.resubmit_count,
+    finishedAt: date(row.finished_at),
+  };
+}
+
+const OUTBOUND_SUB_COLUMNS: Record<string, { col: string; val: (v: unknown) => OutboundSqlValue }> = {
+  url: { col: 'url', val: (v) => v as string },
+  secret: { col: 'secret', val: (v) => v as string },
+  previousSecret: { col: 'previous_secret', val: (v) => (v as string | null) ?? null },
+  previousSecretExpiresAt: { col: 'previous_secret_expires_at', val: (v) => epoch((v as Date | null) ?? null) },
+  types: { col: 'types_json', val: (v) => JSON.stringify(v ?? []) },
+  taskNames: { col: 'task_names_json', val: (v) => jsonString(v) },
+  externalIds: { col: 'external_ids_json', val: (v) => jsonString(v) },
+  headers: { col: 'headers_json', val: (v) => jsonString(v) },
+  allowPrivate: { col: 'allow_private', val: (v) => (v ? 1 : 0) },
+  timeoutMs: { col: 'timeout_ms', val: (v) => (v as number | null) ?? null },
+  paused: { col: 'paused', val: (v) => (v ? 1 : 0) },
+  disabled: { col: 'disabled', val: (v) => (v ? 1 : 0) },
+  disabledBy: { col: 'disabled_by', val: (v) => (v as string | null) ?? null },
+  disabledAt: { col: 'disabled_at', val: (v) => epoch((v as Date | null) ?? null) },
+  enabledAt: { col: 'enabled_at', val: (v) => epoch((v as Date | null) ?? null) },
+  lastDeliveredAt: { col: 'last_delivered_at', val: (v) => epoch((v as Date | null) ?? null) },
+  preset: { col: 'preset', val: (v) => (v as string | null) ?? null },
+  presetConfig: { col: 'preset_config_json', val: (v) => jsonString(v) },
+  fileManaged: { col: 'file_managed', val: (v) => (v ? 1 : 0) },
+  dedupKey: { col: 'dedup_key', val: (v) => (v as string | null) ?? null },
+  updatedAt: { col: 'updated_at', val: (v) => (v as Date).getTime() },
+};
+
+const OUTBOUND_DELIVERY_COLUMNS: Record<string, { col: string; val: (v: unknown) => OutboundSqlValue }> = {
+  status: { col: 'status', val: (v) => v as string },
+  reason: { col: 'reason', val: (v) => (v as string | null) ?? null },
+  attempts: { col: 'attempts', val: (v) => v as number },
+  attemptLog: { col: 'attempt_log_json', val: (v) => attemptLogToJson((v as OutboundAttemptLogEntry[] | undefined) ?? []) },
+  attemptLogSeq: { col: 'attempt_log_seq', val: (v) => v as number },
+  nextAttemptAt: { col: 'next_attempt_at', val: (v) => (v as Date).getTime() },
+  leaseToken: { col: 'lease_token', val: (v) => (v as string | null) ?? null },
+  leaseUntil: { col: 'lease_until', val: (v) => epoch((v as Date | null) ?? null) },
+  lastStatusCode: { col: 'last_status_code', val: (v) => (v as number | null) ?? null },
+  lastError: { col: 'last_error', val: (v) => (v as string | null) ?? null },
+  finishedAt: { col: 'finished_at', val: (v) => epoch((v as Date | null) ?? null) },
+  resubmittedAt: { col: 'resubmitted_at', val: (v) => epoch((v as Date | null) ?? null) },
+  resubmitCount: { col: 'resubmit_count', val: (v) => v as number },
+};
+
 export interface SqliteStorageOptions {
   /** Scope resolver for the scope seam; OSS default resolves the constant 'default'. */
   scopeResolver?: ScopeResolver;
@@ -550,7 +785,7 @@ export interface SqliteStorageOptions {
 }
 
 /** Latest SQLite schema version (task:5827). */
-const SQLITE_SCHEMA_VERSION = 16;
+const SQLITE_SCHEMA_VERSION = 17;
 
 /**
  * Schema step (task:5827, requirements:211 AC7): record schema_version and move
@@ -931,6 +1166,82 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
     CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions (user_id);
   `);
 
+
+    // Outbound webhooks (task:6066; brainstorm:303 §23 C1) — idempotent DDL, no down migration.
+    // SQLite stores timestamps as INTEGER epoch ms (ms precision, like every other table here).
+    exec(`
+    CREATE TABLE IF NOT EXISTS outbound_subscriptions (
+      id                          TEXT PRIMARY KEY,
+      url                         TEXT NOT NULL,
+      secret                      TEXT NOT NULL,
+      previous_secret             TEXT,
+      previous_secret_expires_at  INTEGER,
+      types_json                  TEXT NOT NULL DEFAULT '[]',
+      task_names_json             TEXT,
+      external_ids_json           TEXT,
+      headers_json                TEXT,
+      allow_private               INTEGER NOT NULL DEFAULT 0,
+      timeout_ms                  INTEGER,
+      paused                      INTEGER NOT NULL DEFAULT 0,
+      disabled                    INTEGER NOT NULL DEFAULT 0,
+      disabled_by                 TEXT,
+      disabled_at                 INTEGER,
+      enabled_at                  INTEGER,
+      last_delivered_at           INTEGER,
+      preset                      TEXT,
+      preset_config_json          TEXT,
+      file_managed                INTEGER NOT NULL DEFAULT 1,
+      dedup_key                   TEXT,
+      created_at                  INTEGER NOT NULL,
+      updated_at                  INTEGER NOT NULL,
+      scope                       TEXT NOT NULL DEFAULT 'default'
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_outbound_subs_dedup ON outbound_subscriptions (dedup_key);
+    CREATE TABLE IF NOT EXISTS outbound_events (
+      id                TEXT PRIMARY KEY,
+      type              TEXT NOT NULL,
+      contract_version  INTEGER NOT NULL DEFAULT 1,
+      occurred_at       INTEGER NOT NULL,
+      task_name         TEXT,
+      schedule_id       TEXT,
+      external_id       TEXT,
+      run_id            TEXT,
+      payload_json      TEXT NOT NULL,
+      fanout_done       INTEGER NOT NULL DEFAULT 0,
+      fanout_attempts   INTEGER NOT NULL DEFAULT 0,
+      created_at        INTEGER NOT NULL,
+      scope             TEXT NOT NULL DEFAULT 'default'
+    );
+    CREATE INDEX IF NOT EXISTS idx_outbound_events_type_at ON outbound_events (type, occurred_at);
+    CREATE INDEX IF NOT EXISTS idx_outbound_events_at ON outbound_events (occurred_at);
+    CREATE INDEX IF NOT EXISTS idx_outbound_events_fanout ON outbound_events (fanout_done);
+    CREATE TABLE IF NOT EXISTS outbound_deliveries (
+      id                TEXT PRIMARY KEY,
+      event_id          TEXT NOT NULL,
+      subscription_id   TEXT NOT NULL,
+      status            TEXT NOT NULL,
+      reason            TEXT,
+      attempts          INTEGER NOT NULL DEFAULT 0,
+      attempt_log_seq   INTEGER NOT NULL DEFAULT 0,
+      next_attempt_at   INTEGER NOT NULL,
+      lease_token       TEXT,
+      lease_until       INTEGER,
+      last_status_code  INTEGER,
+      last_error        TEXT,
+      attempt_log_json  TEXT NOT NULL DEFAULT '[]',
+      created_at        INTEGER NOT NULL,
+      resubmitted_at    INTEGER,
+      resubmit_count    INTEGER NOT NULL DEFAULT 0,
+      finished_at       INTEGER,
+      scope             TEXT NOT NULL DEFAULT 'default'
+    );
+    CREATE INDEX IF NOT EXISTS idx_outbound_del_sub_at ON outbound_deliveries (subscription_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_outbound_del_claim ON outbound_deliveries (status, next_attempt_at, created_at, id);
+    CREATE INDEX IF NOT EXISTS idx_outbound_del_lease ON outbound_deliveries (status, lease_until);
+    CREATE INDEX IF NOT EXISTS idx_outbound_del_event ON outbound_deliveries (event_id);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_outbound_del_event_sub ON outbound_deliveries (event_id, subscription_id);
+  `);
+
     // Schema step (task:5827): schema_version + legacy trigger_tokens → api_keys.
     migrateAccessSchema(exec, prepare);
 
@@ -1169,6 +1480,10 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
       where.push('schedule_id = ?');
       params.push(filter.scheduleId);
     }
+    if (filter.retryOf !== undefined) {
+      where.push('retry_of = ?');
+      params.push(filter.retryOf);
+    }
     // Start-time window, both bounds inclusive (epoch ms column) — served by idx_runs_started.
     if (filter.since !== undefined) {
       where.push('started_at >= ?');
@@ -1341,9 +1656,514 @@ export function createSqliteStorage(db: DatabaseSync, options: SqliteStorageOpti
   `);
   const getTriggerTokenByHashStmt = prepare('SELECT * FROM trigger_tokens WHERE token_hash = ?');
 
+  // --- outbound webhooks (task:6066; brainstorm:303 §23 C1/C2) ---
+  // Insert-or-ignore + update (not ON CONFLICT DO UPDATE): changes on the INSERT tells
+  // {created} atomically — a second connection upserting the same id sees 0 and updates.
+  const insertOutboundSubStmt = prepare(`
+    INSERT INTO outbound_subscriptions
+      (id, url, secret, previous_secret, previous_secret_expires_at, types_json, task_names_json, external_ids_json,
+       headers_json, allow_private, timeout_ms, paused, disabled, disabled_by, disabled_at, enabled_at,
+       last_delivered_at, preset, preset_config_json, file_managed, dedup_key, created_at, updated_at, scope)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO NOTHING
+  `);
+  const updateOutboundSubStmt = prepare(`
+    UPDATE outbound_subscriptions SET
+      url = ?, secret = ?, previous_secret = ?, previous_secret_expires_at = ?, types_json = ?,
+      task_names_json = ?, external_ids_json = ?, headers_json = ?, allow_private = ?, timeout_ms = ?,
+      paused = ?, disabled = ?, disabled_by = ?, disabled_at = ?, enabled_at = ?, last_delivered_at = ?,
+      preset = ?, preset_config_json = ?, file_managed = ?, dedup_key = ?, created_at = ?, updated_at = ?,
+      scope = ?
+    WHERE id = ?
+  `);
+  const getOutboundSubStmt = prepare('SELECT * FROM outbound_subscriptions WHERE id = ?');
+  const listOutboundSubsStmt = prepare('SELECT * FROM outbound_subscriptions ORDER BY id ASC');
+  const deleteOutboundSubStmt = prepare('DELETE FROM outbound_subscriptions WHERE id = ?');
+  const appendOutboundEventStmt = prepare(`
+    INSERT INTO outbound_events
+      (id, type, contract_version, occurred_at, task_name, schedule_id, external_id, run_id, payload_json,
+       fanout_done, fanout_attempts, created_at, scope)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO NOTHING
+  `);
+  const getOutboundEventStmt = prepare('SELECT * FROM outbound_events WHERE id = ?');
+  const createOutboundDeliveryStmt = prepare(`
+    INSERT INTO outbound_deliveries
+      (id, event_id, subscription_id, status, reason, attempts, attempt_log_seq, next_attempt_at, lease_token,
+       lease_until, last_status_code, last_error, attempt_log_json, created_at, resubmitted_at, resubmit_count,
+       finished_at, scope)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT DO NOTHING
+  `);
+  const getOutboundDeliveryStmt = prepare('SELECT * FROM outbound_deliveries WHERE id = ?');
+  const cancelPendingOutboundStmt = prepare(`
+    UPDATE outbound_deliveries
+    SET status = 'cancelled', reason = ?, finished_at = ?, lease_token = NULL, lease_until = NULL
+    WHERE subscription_id = ? AND status = 'pending'
+  `);
+  const outboundSubValues = (sub: OutboundSubscriptionRecord, scope: string): OutboundSqlValue[] => [
+    sub.id,
+    sub.url,
+    sub.secret,
+    sub.previousSecret,
+    epoch(sub.previousSecretExpiresAt),
+    JSON.stringify(sub.types ?? []),
+    jsonString(sub.taskNames),
+    jsonString(sub.externalIds),
+    jsonString(sub.headers),
+    sub.allowPrivate ? 1 : 0,
+    sub.timeoutMs,
+    sub.paused ? 1 : 0,
+    sub.disabled ? 1 : 0,
+    sub.disabledBy,
+    epoch(sub.disabledAt),
+    epoch(sub.enabledAt),
+    epoch(sub.lastDeliveredAt),
+    sub.preset,
+    jsonString(sub.presetConfig),
+    sub.fileManaged ? 1 : 0,
+    sub.dedupKey,
+    sub.createdAt.getTime(),
+    sub.updatedAt.getTime(),
+    scope,
+  ];
+  const outboundDeliveryValues = (d: OutboundDeliveryRecord, scope: string): OutboundSqlValue[] => [
+    d.id,
+    d.eventId,
+    d.subscriptionId,
+    d.status,
+    d.reason,
+    d.attempts,
+    d.attemptLogSeq,
+    d.nextAttemptAt.getTime(),
+    d.leaseToken,
+    epoch(d.leaseUntil),
+    d.lastStatusCode,
+    d.lastError,
+    attemptLogToJson(d.attemptLog ?? []),
+    d.createdAt.getTime(),
+    epoch(d.resubmittedAt),
+    d.resubmitCount,
+    epoch(d.finishedAt),
+    scope,
+  ];
+
   const now = () => Date.now();
 
   return {
+    // --- outbound webhooks (task:6066; brainstorm:303 §23 C2) ---
+    async upsertOutboundSubscription(subscription) {
+      const values = outboundSubValues(subscription, currentScope());
+      const inserted = Number(insertOutboundSubStmt.run(...values).changes) === 1;
+      if (!inserted) {
+        updateOutboundSubStmt.run(...values.slice(1), subscription.id);
+      }
+      return { created: inserted };
+    },
+
+    async getOutboundSubscription(id) {
+      const row = getOutboundSubStmt.get(id) as unknown as OutboundSubscriptionRow | undefined;
+      return row ? rowToOutboundSubscription(row) : null;
+    },
+
+    async listOutboundSubscriptions() {
+      return (listOutboundSubsStmt.all() as unknown as OutboundSubscriptionRow[]).map(rowToOutboundSubscription);
+    },
+
+    async deleteOutboundSubscription(id) {
+      return Number(deleteOutboundSubStmt.run(id).changes) > 0;
+    },
+
+    async updateOutboundSubscription(id, cas) {
+      const sets: string[] = [];
+      const params: OutboundSqlValue[] = [];
+      for (const [key, value] of Object.entries(cas.patch ?? {})) {
+        if (value === undefined) continue;
+        const spec = OUTBOUND_SUB_COLUMNS[key];
+        if (!spec) continue; // id/createdAt (and unknown keys) are never patchable
+        sets.push(`${spec.col} = ?`);
+        params.push(spec.val(value));
+      }
+      const where = ['id = ?'];
+      const wparams: OutboundSqlValue[] = [id];
+      const expect = cas.expect ?? {};
+      if (expect.disabled !== undefined) {
+        where.push('disabled = ?');
+        wparams.push(expect.disabled ? 1 : 0);
+      }
+      if (expect.disabledBy !== undefined) {
+        if (expect.disabledBy === null) where.push('disabled_by IS NULL');
+        else {
+          where.push('disabled_by = ?');
+          wparams.push(expect.disabledBy);
+        }
+      }
+      if (expect.secret !== undefined) {
+        where.push('secret = ?');
+        wparams.push(expect.secret);
+      }
+      if (sets.length === 0) {
+        return prepare(`SELECT 1 FROM outbound_subscriptions WHERE ${where.join(' AND ')}`).get(...wparams) !== undefined;
+      }
+      const res = prepare(`UPDATE outbound_subscriptions SET ${sets.join(', ')} WHERE ${where.join(' AND ')}`).run(
+        ...params,
+        ...wparams,
+      );
+      return Number(res.changes) > 0;
+    },
+
+    async rotateOutboundSecret(id, rotation) {
+      const res = prepare(`
+        UPDATE outbound_subscriptions
+        SET secret = ?, previous_secret = ?, previous_secret_expires_at = ?, updated_at = ?
+        WHERE id = ? AND secret = ?
+      `).run(
+        rotation.newSecret,
+        rotation.previousSecret,
+        rotation.previousSecretExpiresAt.getTime(),
+        rotation.updatedAt.getTime(),
+        id,
+        rotation.expectSecret,
+      );
+      return Number(res.changes) > 0;
+    },
+
+    async appendOutboundEvent(event) {
+      const res = appendOutboundEventStmt.run(
+        event.id,
+        event.type,
+        event.contractVersion,
+        event.occurredAt.getTime(),
+        event.taskName,
+        event.scheduleId,
+        event.externalId,
+        event.runId,
+        jsonString(event.payload) ?? 'null',
+        event.fanoutDone ? 1 : 0,
+        event.fanoutAttempts,
+        event.createdAt.getTime(),
+        currentScope(),
+      );
+      return { created: Number(res.changes) > 0 };
+    },
+
+    async updateOutboundEvent(id, cas) {
+      const sets: string[] = [];
+      const params: OutboundSqlValue[] = [];
+      if (cas.patch.fanoutDone !== undefined) {
+        sets.push('fanout_done = ?');
+        params.push(cas.patch.fanoutDone ? 1 : 0);
+      }
+      if (cas.patch.fanoutAttempts !== undefined) {
+        sets.push('fanout_attempts = ?');
+        params.push(cas.patch.fanoutAttempts);
+      }
+      const where = ['id = ?'];
+      const wparams: OutboundSqlValue[] = [id];
+      if (cas.expect.fanoutDone !== undefined) {
+        where.push('fanout_done = ?');
+        wparams.push(cas.expect.fanoutDone ? 1 : 0);
+      }
+      if (cas.expect.fanoutAttempts !== undefined) {
+        where.push('fanout_attempts = ?');
+        wparams.push(cas.expect.fanoutAttempts);
+      }
+      if (sets.length === 0) {
+        return prepare(`SELECT 1 FROM outbound_events WHERE ${where.join(' AND ')}`).get(...wparams) !== undefined;
+      }
+      const res = prepare(`UPDATE outbound_events SET ${sets.join(', ')} WHERE ${where.join(' AND ')}`).run(
+        ...params,
+        ...wparams,
+      );
+      return Number(res.changes) > 0;
+    },
+
+    async getOutboundEvent(id) {
+      const row = getOutboundEventStmt.get(id) as unknown as OutboundEventRow | undefined;
+      return row ? rowToOutboundEvent(row) : null;
+    },
+
+    async listOutboundEvents(filter = {}) {
+      const limit = clampOutboundLimit(filter.limit);
+      const where: string[] = [];
+      const params: OutboundSqlValue[] = [];
+      if (filter.type !== undefined) {
+        where.push('type = ?');
+        params.push(filter.type);
+      }
+      if (filter.taskName !== undefined) {
+        where.push('task_name = ?');
+        params.push(filter.taskName);
+      }
+      if (filter.scheduleId !== undefined) {
+        where.push('schedule_id = ?');
+        params.push(filter.scheduleId);
+      }
+      if (filter.since !== undefined) {
+        where.push('occurred_at >= ?');
+        params.push(filter.since.getTime());
+      }
+      if (filter.until !== undefined) {
+        where.push('occurred_at < ?');
+        params.push(filter.until.getTime());
+      }
+      if (filter.cursor !== undefined) {
+        const { a, i } = decodeOutboundCursor(filter.cursor);
+        if (a === undefined) throw new Error('invalid-cursor');
+        const aMs = Date.parse(a);
+        if (!Number.isFinite(aMs)) throw new Error('invalid-cursor');
+        where.push('(occurred_at < ? OR (occurred_at = ? AND id < ?))');
+        params.push(aMs, aMs, i);
+      }
+      const sql =
+        `SELECT * FROM outbound_events ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ` +
+        `ORDER BY occurred_at DESC, id DESC LIMIT ?`;
+      const rows = prepare(sql).all(...params, limit + 1) as unknown as OutboundEventRow[];
+      const hasMore = rows.length > limit;
+      const page = hasMore ? rows.slice(0, limit) : rows;
+      const lastRow = page[page.length - 1];
+      return {
+        items: page.map(rowToOutboundEvent),
+        nextCursor:
+          hasMore && lastRow
+            ? encodeOutboundCursor({ a: new Date(Number(lastRow.occurred_at)).toISOString(), i: lastRow.id })
+            : null,
+      };
+    },
+
+    async createOutboundDelivery(delivery) {
+      const res = createOutboundDeliveryStmt.run(...outboundDeliveryValues(delivery, currentScope()));
+      return { created: Number(res.changes) > 0 };
+    },
+
+    async getOutboundDelivery(id) {
+      const row = getOutboundDeliveryStmt.get(id) as unknown as OutboundDeliveryRow | undefined;
+      return row ? rowToOutboundDelivery(row) : null;
+    },
+
+    async listOutboundDeliveries(filter = {}) {
+      const limit = clampOutboundLimit(filter.limit);
+      const where: string[] = [];
+      const params: OutboundSqlValue[] = [];
+      if (filter.subscriptionId !== undefined) {
+        where.push('subscription_id = ?');
+        params.push(filter.subscriptionId);
+      }
+      if (filter.status !== undefined) {
+        where.push('status = ?');
+        params.push(filter.status);
+      }
+      if (filter.eventId !== undefined) {
+        where.push('event_id = ?');
+        params.push(filter.eventId);
+      }
+      if (filter.eventType !== undefined) {
+        where.push('event_id IN (SELECT id FROM outbound_events WHERE type = ?)');
+        params.push(filter.eventType);
+      }
+      if (filter.cursor !== undefined) {
+        const { c, i } = decodeOutboundCursor(filter.cursor);
+        if (c === undefined) throw new Error('invalid-cursor');
+        const cMs = Date.parse(c);
+        if (!Number.isFinite(cMs)) throw new Error('invalid-cursor');
+        where.push('(created_at < ? OR (created_at = ? AND id < ?))');
+        params.push(cMs, cMs, i);
+      }
+      const sql =
+        `SELECT * FROM outbound_deliveries ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ` +
+        `ORDER BY created_at DESC, id DESC LIMIT ?`;
+      const rows = prepare(sql).all(...params, limit + 1) as unknown as OutboundDeliveryRow[];
+      const hasMore = rows.length > limit;
+      const page = hasMore ? rows.slice(0, limit) : rows;
+      const lastRow = page[page.length - 1];
+      return {
+        items: page.map(rowToOutboundDelivery),
+        nextCursor:
+          hasMore && lastRow
+            ? encodeOutboundCursor({ c: new Date(Number(lastRow.created_at)).toISOString(), i: lastRow.id })
+            : null,
+      };
+    },
+
+    async updateOutboundDelivery(id, cas) {
+      const sets: string[] = [];
+      const params: OutboundSqlValue[] = [];
+      for (const [key, value] of Object.entries(cas.patch ?? {})) {
+        if (value === undefined) continue;
+        const spec = OUTBOUND_DELIVERY_COLUMNS[key];
+        if (!spec) continue;
+        sets.push(`${spec.col} = ?`);
+        params.push(spec.val(value));
+      }
+      const where = ['id = ?'];
+      const wparams: OutboundSqlValue[] = [id];
+      if (cas.expect.status !== undefined) {
+        where.push('status = ?');
+        wparams.push(cas.expect.status);
+      }
+      if (cas.expect.leaseToken !== undefined) {
+        if (cas.expect.leaseToken === null) where.push('lease_token IS NULL');
+        else {
+          where.push('lease_token = ?');
+          wparams.push(cas.expect.leaseToken);
+        }
+      }
+      if (sets.length === 0) {
+        return prepare(`SELECT 1 FROM outbound_deliveries WHERE ${where.join(' AND ')}`).get(...wparams) !== undefined;
+      }
+      const res = prepare(`UPDATE outbound_deliveries SET ${sets.join(', ')} WHERE ${where.join(' AND ')}`).run(
+        ...params,
+        ...wparams,
+      );
+      return Number(res.changes) > 0;
+    },
+
+    async claimOutboundDeliveries(request) {
+      const { now: nowDate, limit, perSubscriptionLimit, leaseToken, leaseMs } = request;
+      if (limit <= 0) return [];
+      const nowMs = nowDate.getTime();
+      const subs = new Map<string, { paused: boolean; disabled: boolean; timeoutMs: number | null }>();
+      for (const row of prepare('SELECT * FROM outbound_subscriptions').all() as unknown as OutboundSubscriptionRow[]) {
+        subs.set(row.id, { paused: row.paused === 1, disabled: row.disabled === 1, timeoutMs: row.timeout_ms });
+      }
+      const candidateRows = prepare(`
+        SELECT d.* FROM outbound_deliveries d
+        LEFT JOIN outbound_subscriptions s ON s.id = d.subscription_id
+        WHERE (s.id IS NULL OR s.paused = 0)
+          AND (
+            (d.status = 'pending' AND d.next_attempt_at <= ?)
+            OR (d.status = 'inflight' AND d.lease_until IS NOT NULL AND d.lease_until < ?)
+          )
+      `).all(nowMs, nowMs) as unknown as OutboundDeliveryRow[];
+      const candidates = candidateRows.map(rowToOutboundDelivery);
+      const isExempt = (d: OutboundDeliveryRecord): boolean => {
+        const sub = subs.get(d.subscriptionId);
+        return sub === undefined || sub.disabled;
+      };
+      candidates.sort(
+        (a, b) =>
+          Number(isExempt(b)) - Number(isExempt(a)) ||
+          a.nextAttemptAt.getTime() - b.nextAttemptAt.getTime() ||
+          a.createdAt.getTime() - b.createdAt.getTime() ||
+          compareOutboundIds(a.id, b.id),
+      );
+      // perSubscriptionLimit counts inflight rows of the subscription in the snapshot before taking
+      const inflightBySub = new Map<string, number>();
+      const counts = prepare(
+        `SELECT subscription_id, COUNT(*) AS c FROM outbound_deliveries WHERE status = 'inflight' GROUP BY subscription_id`,
+      ).all() as unknown as Array<{ subscription_id: string; c: number }>;
+      for (const row of counts) inflightBySub.set(row.subscription_id, Number(row.c));
+
+      const newTaken = new Map<string, number>();
+      const selected: OutboundDeliveryRecord[] = [];
+      for (const d of candidates) {
+        if (selected.length >= limit) break;
+        if (isExempt(d)) {
+          selected.push(d); // exempt from the per-subscription cap
+          continue;
+        }
+        if (d.status === 'inflight') {
+          // reclaim keeps its own inflight slot: it is already counted in inflightBySub, so it
+          // neither consumes a new slot nor gets blocked by the cap (no stuck leases)
+          selected.push(d);
+          continue;
+        }
+        const taken = newTaken.get(d.subscriptionId) ?? 0;
+        const cap = Math.max(0, perSubscriptionLimit - (inflightBySub.get(d.subscriptionId) ?? 0));
+        if (taken >= cap) continue;
+        newTaken.set(d.subscriptionId, taken + 1);
+        selected.push(d);
+      }
+
+      const leaseUntilMs = nowMs + leaseMs;
+      const claimed: ClaimedOutboundDelivery[] = [];
+      for (const cur of selected) {
+        let applied = false;
+        if (cur.status === 'inflight') {
+          const seq = cur.attemptLogSeq + 1;
+          const log: OutboundAttemptLogEntry[] = [
+            ...cur.attemptLog,
+            { n: seq, at: nowDate, statusCode: null, durationMs: null, error: 'lease-expired', responseBody: null },
+          ];
+          const res = prepare(`
+            UPDATE outbound_deliveries
+            SET status = 'inflight', attempts = attempts + 1, attempt_log_seq = ?, attempt_log_json = ?,
+                lease_token = ?, lease_until = ?
+            WHERE id = ? AND status = 'inflight' AND lease_until IS NOT NULL AND lease_until < ?
+              AND attempt_log_seq = ?
+          `).run(seq, attemptLogToJson(log), leaseToken, leaseUntilMs, cur.id, nowMs, cur.attemptLogSeq);
+          applied = Number(res.changes) === 1;
+        } else {
+          const res = prepare(`
+            UPDATE outbound_deliveries
+            SET status = 'inflight', attempts = attempts + 1, lease_token = ?, lease_until = ?
+            WHERE id = ? AND status = 'pending' AND next_attempt_at <= ?
+          `).run(leaseToken, leaseUntilMs, cur.id, nowMs);
+          applied = Number(res.changes) === 1;
+        }
+        if (!applied) continue; // CAS lost to another claimer
+        const row = getOutboundDeliveryStmt.get(cur.id) as unknown as OutboundDeliveryRow | undefined;
+        if (!row) continue;
+        const sub = subs.get(cur.subscriptionId);
+        claimed.push({ ...rowToOutboundDelivery(row), resolvedTimeoutMs: sub?.timeoutMs ?? 15000 });
+      }
+      return claimed;
+    },
+
+    async cancelPendingOutboundDeliveries(request) {
+      const res = cancelPendingOutboundStmt.run(request.reason, request.now.getTime(), request.subscriptionId);
+      return Number(res.changes);
+    },
+
+    async outboundStats() {
+      let pending = 0;
+      let inflight = 0;
+      let dead = 0;
+      const counts = prepare(
+        `SELECT status, COUNT(*) AS c FROM outbound_deliveries WHERE status IN ('pending', 'inflight', 'dead') GROUP BY status`,
+      ).all() as unknown as Array<{ status: string; c: number }>;
+      for (const row of counts) {
+        if (row.status === 'pending') pending = Number(row.c);
+        else if (row.status === 'inflight') inflight = Number(row.c);
+        else if (row.status === 'dead') dead = Number(row.c);
+      }
+      const oldestPending = prepare(
+        `SELECT MIN(created_at) AS m FROM outbound_deliveries WHERE status = 'pending'`,
+      ).get() as { m: number | null } | undefined;
+      const oldestDead = prepare(
+        `SELECT MIN(finished_at) AS m FROM outbound_deliveries WHERE status = 'dead' AND finished_at IS NOT NULL`,
+      ).get() as { m: number | null } | undefined;
+      const subsRow = prepare(`SELECT COUNT(*) AS c FROM outbound_subscriptions`).get() as { c: number } | undefined;
+      const deadBySubscription: Record<string, number> = {};
+      const deadRows = prepare(
+        `SELECT subscription_id, COUNT(*) AS c FROM outbound_deliveries WHERE status = 'dead' GROUP BY subscription_id`,
+      ).all() as unknown as Array<{ subscription_id: string; c: number }>;
+      for (const row of deadRows) deadBySubscription[row.subscription_id] = Number(row.c);
+      return {
+        pending,
+        inflight,
+        dead,
+        oldestPendingAt: oldestPending?.m === null || oldestPending?.m === undefined ? null : new Date(Number(oldestPending.m)),
+        oldestDeadAt: oldestDead?.m === null || oldestDead?.m === undefined ? null : new Date(Number(oldestDead.m)),
+        subscriptions: Number(subsRow?.c ?? 0),
+        deadBySubscription,
+      };
+    },
+
+    async pruneOutbound(filter) {
+      const deliveries = prepare(`
+        DELETE FROM outbound_deliveries
+        WHERE status IN ('delivered', 'cancelled', 'discarded')
+          AND finished_at IS NOT NULL AND finished_at < ?
+      `).run(filter.deliveriesBefore.getTime());
+      const events = prepare(`
+        DELETE FROM outbound_events
+        WHERE created_at < ? AND fanout_done = 1
+          AND NOT EXISTS (SELECT 1 FROM outbound_deliveries d WHERE d.event_id = outbound_events.id)
+      `).run(filter.eventsBefore.getTime());
+      return { deliveries: Number(deliveries.changes), events: Number(events.changes) };
+    },
+
     async upsertTask(task) {
       upsertTask.run(
         task.name,

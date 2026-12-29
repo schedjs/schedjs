@@ -16,6 +16,169 @@ const storage = await createMongoStorage(client.db('sched'));
 
 Use when history must be shared (multi-replica, HA behind a queue).
 
+## Outbound webhooks (task:6069)
+
+Three collections hold the outbound-webhook layer (documents use the record
+field names verbatim, dates are native BSON dates, same as every other
+collection here):
+
+<table>
+<thead>
+  <tr>
+    <th>
+      Collection (default)
+    </th>
+    
+    <th>
+      Indexes
+    </th>
+  </tr>
+</thead>
+
+<tbody>
+  <tr>
+    <td>
+      <code>
+        sched_outbound_subscriptions
+      </code>
+    </td>
+    
+    <td>
+      <code>
+        idx_outbound_subs_id
+      </code>
+      
+       (unique <code>
+        id
+      </code>
+      
+      ), <code>
+        idx_outbound_subs_dedup
+      </code>
+      
+       (unique <code>
+        dedupKey
+      </code>
+      
+      , partial: string only — many <code>
+        null
+      </code>
+      
+       dedup keys are allowed)
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        sched_outbound_events
+      </code>
+    </td>
+    
+    <td>
+      <code>
+        idx_outbound_events_id
+      </code>
+      
+       (unique <code>
+        id
+      </code>
+      
+      ), <code>
+        idx_outbound_events_type_at
+      </code>
+      
+       (<code>
+        type, occurredAt:-1
+      </code>
+      
+      ), <code>
+        idx_outbound_events_at
+      </code>
+      
+       (<code>
+        occurredAt:-1
+      </code>
+      
+      ), <code>
+        idx_outbound_events_fanout
+      </code>
+      
+       (<code>
+        fanoutDone
+      </code>
+      
+      )
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        sched_outbound_deliveries
+      </code>
+    </td>
+    
+    <td>
+      <code>
+        idx_outbound_del_id
+      </code>
+      
+       (unique <code>
+        id
+      </code>
+      
+      ), <code>
+        idx_outbound_del_sub_at
+      </code>
+      
+       (<code>
+        subscriptionId, createdAt:-1
+      </code>
+      
+      ), <code>
+        idx_outbound_del_claim
+      </code>
+      
+       (<code>
+        status, nextAttemptAt, createdAt, id
+      </code>
+      
+      ), <code>
+        idx_outbound_del_lease
+      </code>
+      
+       (<code>
+        status, leaseUntil
+      </code>
+      
+      ), <code>
+        idx_outbound_del_event
+      </code>
+      
+       (<code>
+        eventId
+      </code>
+      
+      ), <code>
+        idx_outbound_del_event_sub
+      </code>
+      
+       (unique <code>
+        eventId, subscriptionId
+      </code>
+      
+      )
+    </td>
+  </tr>
+</tbody>
+</table>
+
+All of them are created on every open (idempotent `createIndexes`), exactly
+like the other collections — mongo still has no schema version. Collection
+names are overridable via `collections.outboundSubscriptions` /
+`outboundEvents` / `outboundDeliveries`.
+
 ## Known gotchas
 
 - `insertOne` mutates the passed document (`_id` is injected) — clone before reuse.

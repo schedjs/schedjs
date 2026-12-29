@@ -5,6 +5,8 @@ import { QueueHealth } from '../../packages/registry/items/queue-health/react/qu
 import { RunsBlock } from '../../packages/registry/items/runs-block/react/runs-block.js';
 import { ScheduleForm } from '../../packages/registry/items/schedule-form/react/schedule-form.js';
 import { WebhookDeliveries } from '../../packages/registry/items/webhook-deliveries/react/webhook-deliveries.js';
+import { OutboundSubscriptions } from '../../packages/registry/items/outbound-subscriptions/react/outbound-subscriptions.js';
+import { OutboundDeliveries } from '../../packages/registry/items/outbound-deliveries/react/outbound-deliveries.js';
 import { TokensList } from '../../packages/registry/items/tokens-list/react/tokens-list.js';
 import { UpcomingRuns } from '../../packages/registry/items/upcoming-runs/react/upcoming-runs.js';
 import { DataTable } from '../../packages/registry/items/data-table/react/data-table.js';
@@ -37,7 +39,16 @@ import { DatePicker } from '../../packages/registry/items/date-picker/react/date
 import { TimeInput } from '../../packages/registry/items/time-input/react/time-input.js';
 import { Alert } from '../../packages/registry/items/alert/react/alert.js';
 import { CreateDialog, DialogActions } from '../../packages/registry/items/create-dialog/react/create-dialog.js';
-import { TABLE_COLUMNS, TABLE_ROWS, logLines, type DemoItem } from './demos-data.js';
+import {
+  OUTBOUND_DELIVERY_DETAIL,
+  OUTBOUND_DELIVERY_ROWS,
+  OUTBOUND_SUBSCRIPTION_ROWS,
+  OUTBOUND_SUBSCRIPTION_STATS,
+  TABLE_COLUMNS,
+  TABLE_ROWS,
+  logLines,
+  type DemoItem,
+} from './demos-data.js';
 
 export function reactDemo(item: DemoItem): ReactElement {
   switch (item) {
@@ -88,6 +99,21 @@ export function reactDemo(item: DemoItem): ReactElement {
           { id: 'd2', status: 'delivered', attempts: 1, at: '2026-01-01T00:01:00.000Z' },
         ],
         page: 1,
+        hasMore: true,
+      } as never);
+    case 'outbound-subscriptions':
+      return createElement(OutboundSubscriptions as never, {
+        subscriptions: OUTBOUND_SUBSCRIPTION_ROWS,
+        stats: OUTBOUND_SUBSCRIPTION_STATS,
+      } as never);
+    case 'outbound-deliveries':
+      return createElement(OutboundDeliveries as never, {
+        deliveries: OUTBOUND_DELIVERY_ROWS,
+        subscriptions: [
+          { id: 'sub_alerts', url: 'https://alerts.example/hook' },
+          { id: 'sub_slow', url: 'https://slow.example/hook' },
+        ],
+        detail: OUTBOUND_DELIVERY_DETAIL,
         hasMore: true,
       } as never);
     case 'tokens-list':

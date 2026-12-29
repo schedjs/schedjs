@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "count": 168,
+  "count": 182,
   "files": [
     {
       "file": "docs/public/ui/alert-dark-1440.png",
@@ -288,7 +288,7 @@
       "binding": "vue",
       "theme": "dark",
       "width": 1440,
-      "sha256": "ac550f15aab5c16ee248a02abd0cc49058735244a9dacf972689f1e09ee573ae"
+      "sha256": "277f31130bfccb6997ea4234a2e807d2e5b0805a7651fcdd9af2021523bdfe76"
     },
     {
       "file": "docs/public/ui/cron-field-dark-375.png",
@@ -296,7 +296,7 @@
       "binding": "vue",
       "theme": "dark",
       "width": 375,
-      "sha256": "cc8c2b2fb41208574338a30fe621e1de5b46b7218227005ff212de86f01b877b"
+      "sha256": "d2f65c4d9888eef535b519758cb14171bf0f82c821f093a73091b91ba4491a59"
     },
     {
       "file": "docs/public/ui/cron-field-dark-768.png",
@@ -304,7 +304,7 @@
       "binding": "vue",
       "theme": "dark",
       "width": 768,
-      "sha256": "3acec61788dedc3d11fd0cfaac710434b6f3cc4ae842ba48e2aee7f65621b2cc"
+      "sha256": "154ee48401f63ce4be6e2e8d459ba63a8887febf05146c41f76163a1a06d6217"
     },
     {
       "file": "docs/public/ui/cron-field-light-1440.png",
@@ -312,7 +312,7 @@
       "binding": "vue",
       "theme": "light",
       "width": 1440,
-      "sha256": "92d8d81a60a6dd7b870610247a52f5d95a91ba5e2933891e55d17ede3301d5e5"
+      "sha256": "0a89b137e33be00d21fcdc74e2a6aba860d0e0fc82d30688c083a4d6012b68aa"
     },
     {
       "file": "docs/public/ui/cron-field-light-375.png",
@@ -320,7 +320,7 @@
       "binding": "vue",
       "theme": "light",
       "width": 375,
-      "sha256": "f0a01806fa901e9fc7f4f690d60106ab5d4eeeb85336cd53f9c97a9e6b1b84b4"
+      "sha256": "8729f5d846ee7006219d2616588acba41d942165178dfd7a308bb7cae0058eb5"
     },
     {
       "file": "docs/public/ui/cron-field-light-768.png",
@@ -328,7 +328,7 @@
       "binding": "vue",
       "theme": "light",
       "width": 768,
-      "sha256": "14179c8332a1c466aa77495109afa60ec92c9baac32563f232f7d82674c89a79"
+      "sha256": "7af8162afad6d633b71a1707a623f70f04758ed9cbb74db6b2d5091b79a3141b"
     },
     {
       "file": "docs/public/ui/cron-field-react.png",
@@ -336,7 +336,7 @@
       "binding": "react",
       "theme": "light",
       "width": 1280,
-      "sha256": "d8ed86cd2fd03b57962c0218c215701359acff58c9f03f5d4797c76edfcc53ad"
+      "sha256": "c1164223dc925394e3db77a4a2d4714748680c655db621f6a31fc04001cedf41"
     },
     {
       "file": "docs/public/ui/data-table-dark-1440.png",
@@ -344,7 +344,7 @@
       "binding": "vue",
       "theme": "dark",
       "width": 1440,
-      "sha256": "2279ab79ed7b3e813a3150cedaeac7078eb40dce0c70cd515adcf585ff447e34"
+      "sha256": "f4dd60f19e54f718071c6b0df43ee224540f85232c215bfee78c5da219ee6d01"
     },
     {
       "file": "docs/public/ui/data-table-dark-375.png",
@@ -352,7 +352,7 @@
       "binding": "vue",
       "theme": "dark",
       "width": 375,
-      "sha256": "c3228220e04d6cff7cc72cdb37cd728b0e193d86d3ef8b0575f58bb7ddccca54"
+      "sha256": "5771ad9129253e6cf47e08629b92287e051231c883a8c0398dd1bd809eee5d64"
     },
     {
       "file": "docs/public/ui/data-table-dark-768.png",
@@ -360,7 +360,7 @@
       "binding": "vue",
       "theme": "dark",
       "width": 768,
-      "sha256": "7c81456e8f36d9f9e73bedc0700580cd516b8d45466aca8fd2403fc128e83a11"
+      "sha256": "e49ed446992c1ad6975e4e2bf2e86038f34e3cd33659e0ff0e7a06499398bde7"
     },
     {
       "file": "docs/public/ui/data-table-light-1440.png",
@@ -368,7 +368,7 @@
       "binding": "vue",
       "theme": "light",
       "width": 1440,
-      "sha256": "d1a5836b627e26fb059e4054c115746b74e637ad743c436e9c658b9cf842830c"
+      "sha256": "a505ed2d5f1688c3750f8ade7a307a69a4ae2ef0efe355c3eb92c65b89aac2c2"
     },
     {
       "file": "docs/public/ui/data-table-light-375.png",
@@ -376,7 +376,7 @@
       "binding": "vue",
       "theme": "light",
       "width": 375,
-      "sha256": "0122e88f3a422c5c5c178e9e4e7aafd3b88714fc32508269fd4a36300fbf8814"
+      "sha256": "6a05108e81c6ab51aa20dff9b01e697077fb050b5c3a09d04d70d34fc15b18ef"
     },
     {
       "file": "docs/public/ui/data-table-light-768.png",
@@ -384,7 +384,7 @@
       "binding": "vue",
       "theme": "light",
       "width": 768,
-      "sha256": "b49f348ef8ba835a0d513c93b798e2a6d59eaffb9f510966f445428a3403b6b6"
+      "sha256": "6a4c9cc2ff1fc052ee3249957707c15dcea37a62749dcc3af086e35b24094335"
     },
     {
       "file": "docs/public/ui/data-table-react.png",
@@ -392,7 +392,7 @@
       "binding": "react",
       "theme": "light",
       "width": 1280,
-      "sha256": "16ae8f2619fdd40d927fcdb652642293ee0af9cb93e1dc804e68f4746496f9c1"
+      "sha256": "0fceb68a32388241677fee9ad3bbe8534ddc3e4a1f3bc73402347ccdface2b53"
     },
     {
       "file": "docs/public/ui/date-picker-dark-1440.png",
@@ -561,6 +561,118 @@
       "theme": "light",
       "width": 1280,
       "sha256": "41b1a6244661a8217fbd573cf31b27e29f7833dc55c2b692bea560ed1c62009b"
+    },
+    {
+      "file": "docs/public/ui/outbound-deliveries-dark-1440.png",
+      "item": "outbound-deliveries",
+      "binding": "vue",
+      "theme": "dark",
+      "width": 1440,
+      "sha256": "95498966a0c1ceaeadfb66219917e6c2e8a44838cf30eda47fad9b13f227e7ce"
+    },
+    {
+      "file": "docs/public/ui/outbound-deliveries-dark-375.png",
+      "item": "outbound-deliveries",
+      "binding": "vue",
+      "theme": "dark",
+      "width": 375,
+      "sha256": "a202fcf54245ed08c1963d7b272c69230154d50d98708b4ddec9cb25e4fe0c91"
+    },
+    {
+      "file": "docs/public/ui/outbound-deliveries-dark-768.png",
+      "item": "outbound-deliveries",
+      "binding": "vue",
+      "theme": "dark",
+      "width": 768,
+      "sha256": "37e5ea97ffa99802c2833ec946eed2c20e3cde704bdacab2edeac53f4ab2c50d"
+    },
+    {
+      "file": "docs/public/ui/outbound-deliveries-light-1440.png",
+      "item": "outbound-deliveries",
+      "binding": "vue",
+      "theme": "light",
+      "width": 1440,
+      "sha256": "187c0b13cb4f2de1bddba1fd09b24daae8eff2a0bde804d33099929b27274877"
+    },
+    {
+      "file": "docs/public/ui/outbound-deliveries-light-375.png",
+      "item": "outbound-deliveries",
+      "binding": "vue",
+      "theme": "light",
+      "width": 375,
+      "sha256": "2cd7cb474fbc4a84060756eda311458d34e98b03132aa91eb207038f6450e4b5"
+    },
+    {
+      "file": "docs/public/ui/outbound-deliveries-light-768.png",
+      "item": "outbound-deliveries",
+      "binding": "vue",
+      "theme": "light",
+      "width": 768,
+      "sha256": "2f2f6c19221503a442da86c3e527ffa6b1153a5a7c6995c35e05073ae6d030b2"
+    },
+    {
+      "file": "docs/public/ui/outbound-deliveries-react.png",
+      "item": "outbound-deliveries",
+      "binding": "react",
+      "theme": "light",
+      "width": 1280,
+      "sha256": "c88cb2c3b246b0f3fb9705e0e24f14f15793f9505c0d9d5d3fa4fe82c722d068"
+    },
+    {
+      "file": "docs/public/ui/outbound-subscriptions-dark-1440.png",
+      "item": "outbound-subscriptions",
+      "binding": "vue",
+      "theme": "dark",
+      "width": 1440,
+      "sha256": "e0f371f2baae605e922e9f9ca05cad4450fbe82fa3a53a1c0f4e35599828fbfb"
+    },
+    {
+      "file": "docs/public/ui/outbound-subscriptions-dark-375.png",
+      "item": "outbound-subscriptions",
+      "binding": "vue",
+      "theme": "dark",
+      "width": 375,
+      "sha256": "ea5457fc4e62a34eebfac5c7a33e72dc9646bd4fe5f131e3e350ec0b775b0c02"
+    },
+    {
+      "file": "docs/public/ui/outbound-subscriptions-dark-768.png",
+      "item": "outbound-subscriptions",
+      "binding": "vue",
+      "theme": "dark",
+      "width": 768,
+      "sha256": "a826ab40209187dcf71a53eeab05a3cf35c675fb2c9a65e67101e13953d28546"
+    },
+    {
+      "file": "docs/public/ui/outbound-subscriptions-light-1440.png",
+      "item": "outbound-subscriptions",
+      "binding": "vue",
+      "theme": "light",
+      "width": 1440,
+      "sha256": "6e02e3ad5d490aac24dc677b4a7c9b1eac4c8d65ffe4cf06483b95809e56377a"
+    },
+    {
+      "file": "docs/public/ui/outbound-subscriptions-light-375.png",
+      "item": "outbound-subscriptions",
+      "binding": "vue",
+      "theme": "light",
+      "width": 375,
+      "sha256": "498d22bc688da03f44ab83ef7841f9f452a11b5ebd46790e04493ffff1547366"
+    },
+    {
+      "file": "docs/public/ui/outbound-subscriptions-light-768.png",
+      "item": "outbound-subscriptions",
+      "binding": "vue",
+      "theme": "light",
+      "width": 768,
+      "sha256": "f58eb8c39db994c1fc666318a234eac3a519bdbf88009f4f33d5be8ef92bbf75"
+    },
+    {
+      "file": "docs/public/ui/outbound-subscriptions-react.png",
+      "item": "outbound-subscriptions",
+      "binding": "react",
+      "theme": "light",
+      "width": 1280,
+      "sha256": "abee443f5e0091cbca0445acfeb74f21b00adff482d8bd0b540725e7e2e2b4e9"
     },
     {
       "file": "docs/public/ui/queue-health-dark-1440.png",
@@ -880,7 +992,7 @@
       "binding": "vue",
       "theme": "light",
       "width": 375,
-      "sha256": "dddf68a0c7829b52799457b268c9f33a2a06d9e0b0a9a324454b91cf0c452526"
+      "sha256": "1191c8701f73bd80f172a2bcb7769a795a122d73c2a06bb1f514355f31522860"
     },
     {
       "file": "docs/public/ui/segmented-control-light-768.png",
@@ -896,7 +1008,7 @@
       "binding": "react",
       "theme": "light",
       "width": 1280,
-      "sha256": "15a35fc309194fbebaa1cb894c0a3d1873518ac1f2cfa0030494240ffa2da339"
+      "sha256": "8dd6459542601928c12a3469b62030db31d3b4b24dc1ff9db022c5b832226a63"
     },
     {
       "file": "docs/public/ui/select-dark-1440.png",
@@ -1048,7 +1160,7 @@
       "binding": "vue",
       "theme": "light",
       "width": 375,
-      "sha256": "37d8c2f6e712d789878730e8fae1726b621228cf4c7836c1afd7667142c80392"
+      "sha256": "a4b3f4224db21d8c202e42f249e3937801398c4133d6ddc4bcbce211ca30bf28"
     },
     {
       "file": "docs/public/ui/sidebar-light-768.png",

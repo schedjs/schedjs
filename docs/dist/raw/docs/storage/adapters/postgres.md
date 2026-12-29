@@ -24,6 +24,24 @@ placeholder `$1..$n`, upsert `ON CONFLICT … DO UPDATE SET … EXCLUDED`. The
 contract suite runs against Postgres 16 the same way it runs against SQLite,
 MySQL/MariaDB and Mongo.
 
+## Schema v17 — outbound webhooks
+
+Migration v17 adds the outbound-webhook tables from the storage contract:
+`outbound_subscriptions`, `outbound_events`, `outbound_deliveries`, plus their
+nine indexes (`idx_outbound_subs_dedup` unique on `dedup_key`,
+`idx_outbound_events_type_at`, `idx_outbound_events_at`,
+`idx_outbound_events_fanout`, `idx_outbound_del_sub_at`,
+`idx_outbound_del_claim`, `idx_outbound_del_lease`, `idx_outbound_del_event`,
+`idx_outbound_del_event_sub` unique on `(event_id, subscription_id)`).
+Timestamps on those tables are epoch milliseconds (`BIGINT`), the same
+convention as every other table here — millisecond precision, not
+`timestamptz(3)`. `paused`/`disabled`/`allow_private`/`file_managed`/`fanout_done`
+are native `BOOLEAN`; `attempt_log` and the `*_json` columns are `TEXT`.
+The migration is idempotent (`IF NOT EXISTS` everywhere), re-open is a no-op,
+and the three tables carry the same `scope` seam column as the rest of the
+schema. Case-sensitive comparisons (`secret`, `lease_token`, `type`) use
+`COLLATE "C"` so the behaviour matches MySQL's `BINARY` compares.
+
 ## Known gotchas
 
 - `pg` returns `BIGINT` columns as **strings** — the adapter converts explicitly

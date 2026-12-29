@@ -4,6 +4,16 @@ Version history for sched, newest first. Versioning is **per-package** (monorepo
 so each wave lists the version matrix it shipped. The full, commit-level history
 lives in the repository [`CHANGELOG.md`](https://github.com/schedjs/schedjs/blob/main/CHANGELOG.md).
 
+## 2026-12-29 — outgoing webhooks (core 0.65.0 / storage-mongo 0.10.0 / storage-mysql 0.10.0 / storage-postgres 0.10.0 / admin-api 0.10.0 / mcp 0.9.0 / ui-headless 1.0.1 / ui 1.3.0 / daemon 0.17.0 / cli 0.4.4)
+
+sched now pushes signed events to your endpoints.
+
+- **12 event types** — run, schedule, queue, sync and subscription events with one flat JSON envelope; pick types and task/external-id globs per subscription.
+- **Signed and durable** — Standard Webhooks v1 signatures (old secret valid 24 h after rotation), 10 attempts over 96 h, per-attempt timeouts, delivery and attempt logs.
+- **Dead-letter queue** — inspect failed deliveries, resubmit or discard; 410 and repeated dead deliveries disable a subscription; terminal records are pruned after 30 days.
+- **Try it** — `POST /api/outbound/subscriptions`, declare `subscriptions[]` in `tasks.json`, or use the Webhooks → Outgoing screens and the 14 new MCP tools.
+- **Alerts moved to the same layer** — durable delivery with retries up to 96 h, plus `type`, `timestamp` and `scheduleId` fields in the payload.
+
 ## 2026-12-28 — 0.64.0 source ceilings enforced at run, per-source manifest limits (core 0.64.0 / storage-mongo 0.9.2 / storage-mysql 0.9.2 / storage-postgres 0.9.3 / admin-api 0.9.2 / mcp 0.8.2 / ui-headless 1.0.1 / ui 1.2.1 / daemon 0.16.5 / cli 0.4.3)
 
 Source ceilings now hold at dispatch time.

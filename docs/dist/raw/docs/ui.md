@@ -262,7 +262,9 @@ counts instead of showing stale numbers.
 Running now, failures and source drift are `DataTable`s like every other
 list; the drift table links each source to `/sources/:id`.
 The screen refreshes every `?refresh=<ms>` interval while it is open.
-- **Webhooks** (`Access`) — `DataTable` of incoming webhooks (`GET /webhooks`:
+- **Webhooks** (`Access`) — two tabs, **Incoming | Outgoing** (`/webhooks` =
+incoming, `/outbound/subscriptions`, `/outbound/deliveries`, `/outbound/events`
+for outgoing). Incoming is a `DataTable` of incoming webhooks (`GET /webhooks`:
 `taskName` → `/webhooks/:id`, `provider`, paused/disabled/file-managed
 badges, `hasSecret`, priority, `dedupKey`, `previousSecretExpiresAt`,
 created). The detail page holds the mutations: pause/resume and
@@ -279,6 +281,21 @@ and journal with mutation controls disabled. File-managed webhooks (declared
 in `tasks.json`) are read-only here. The create dialog `/webhooks/new` posts
 `POST /webhooks` (taskName, provider, write-only secret, optional
 priority/dedupKey).
+- **Outgoing webhooks** (`Webhooks → Outgoing`): **Subscriptions**
+(`/outbound/subscriptions`) lists subscriptions with URL, types, state badges,
+the dead counter from `/outbound/stats` (`deadBySubscription`, unknown ids
+read `(deleted)`), last delivered time and secret state; the detail screen
+edits and runs pause/resume, disable/enable, rotate (secret modal shown once)
+and a two-step delete — `fileManaged` rows have no mutation controls. The
+create form lists the types from `/outbound/event-types`, task-name and
+external-id globs, `allowPrivate`, `timeoutMs` and write-only extra headers
+(names shown, values replaceable). **Deliveries**
+(`/outbound/deliveries`) filters by subscription, status and event type,
+polls every 5 s, and the detail screen renders the event payload and
+`attemptLog` as text (never HTML) with Resubmit/Discard for `dead` rows. The
+**Events** journal lists captured events. **Overview** shows the DLQ counters
+(`dead`, `oldestDeadAt`, `oldestPendingAt`) from `/outbound/stats`. Outgoing
+screens refetch after every mutation.
 - **Tokens** (`Access`) — trigger tokens through the `/tokens` alias
 (`scope=trigger`, admin-only): `DataTable` of task, label, created, expires
 and state with a two-step revoke (`POST /tokens/{id}/revoke`). The create
@@ -725,6 +742,34 @@ Wave 2 blocks (data screens, React + Vue):
     
     <td>
       Delivery log: rows, status filter, paging, loading/empty/error states
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <a href="/docs/ui/outbound-subscriptions">
+        <code>
+          outbound-subscriptions
+        </code>
+      </a>
+    </td>
+    
+    <td>
+      Outgoing webhook subscriptions: URL/types/state, dead counter, secret status, lifecycle actions, file-managed rows
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <a href="/docs/ui/outbound-deliveries">
+        <code>
+          outbound-deliveries
+        </code>
+      </a>
+    </td>
+    
+    <td>
+      Outgoing delivery log: subscription/status/event-type filters, detail with payload + attempt log, resubmit/discard
     </td>
   </tr>
   

@@ -28,6 +28,14 @@ import type {
   TriggerToken,
   UserRecord,
   WebhookRecord,
+  ClaimedOutboundDelivery,
+  OutboundDeliveryListResult,
+  OutboundDeliveryRecord,
+  OutboundEventListResult,
+  OutboundEventRecord,
+  OutboundStats,
+  OutboundSubscriptionRecord,
+  PruneOutboundResult,
 } from '@schedjs/core';
 
 export interface MongoStorageOptions {
@@ -48,6 +56,9 @@ export interface MongoStorageOptions {
     policy?: string;
     sourceAudit?: string;
     sourceTaskDrift?: string;
+    outboundSubscriptions?: string;
+    outboundEvents?: string;
+    outboundDeliveries?: string;
   };
   /** Scope resolver for the scope seam; OSS default resolves the constant 'default'. */
   scopeResolver?: ScopeResolver;
@@ -63,6 +74,37 @@ const SCOPE_DEFAULT = 'default';
 function isDuplicateKey(err: unknown): boolean {
   const e = err as { code?: number } | null;
   return e?.code === 11000;
+}
+
+/** Clamp a list limit: 1..200, default 50 (non-finite input falls back to the default). */
+function clampOutboundLimit(limit: number | undefined): number {
+  const raw = Math.trunc(limit ?? 50);
+  return Math.min(200, Math.max(1, Number.isFinite(raw) ? raw : 50));
+}
+
+/** Binary id order (matches the C-locale SQL adapters, unlike localeCompare). */
+function compareOutboundIds(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/** Keyset cursor: base64url JSON — events {a: occurredAt ISO, i: id}, deliveries {c: createdAt ISO, i: id}. */
+function encodeOutboundCursor(payload: { a?: string; c?: string; i: string }): string {
+  return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+}
+
+function decodeOutboundCursor(cursor: string): { a?: string; c?: string; i: string } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
+  } catch {
+    throw new Error('invalid-cursor');
+  }
+  if (typeof parsed !== 'object' || parsed === null) throw new Error('invalid-cursor');
+  const { a, c, i } = parsed as { a?: unknown; c?: unknown; i?: unknown };
+  if (typeof i !== 'string') throw new Error('invalid-cursor');
+  if (a !== undefined && typeof a !== 'string') throw new Error('invalid-cursor');
+  if (c !== undefined && typeof c !== 'string') throw new Error('invalid-cursor');
+  return { ...(a === undefined ? {} : { a }), ...(c === undefined ? {} : { c }), i };
 }
 
 /** Legacy TriggerToken view of an api_keys doc with scope=trigger (requirements:211). */
@@ -185,6 +227,15 @@ export async function createMongoStorage(db: Db, options: MongoStorageOptions = 
   const policy = db.collection(options.collections?.policy ?? 'sched_policy');
   const sourceAudit = db.collection(options.collections?.sourceAudit ?? 'sched_source_audit');
   const sourceTaskDrift = db.collection(options.collections?.sourceTaskDrift ?? 'sched_source_task_drift');
+  const outboundSubscriptions = db.collection<OutboundSubscriptionRecord>(
+    options.collections?.outboundSubscriptions ?? 'sched_outbound_subscriptions',
+  );
+  const outboundEvents = db.collection<OutboundEventRecord>(
+    options.collections?.outboundEvents ?? 'sched_outbound_events',
+  );
+  const outboundDeliveries = db.collection<OutboundDeliveryRecord>(
+    options.collections?.outboundDeliveries ?? 'sched_outbound_deliveries',
+  );
   const legacyCollections = [tasks, runs, schedules, webhooks, deliveries, triggerTokens];
 
   // Retention/query indexes — matches the SQLite adapter's (idx_due, idx_runs_task,
@@ -255,6 +306,31 @@ export async function createMongoStorage(db: Db, options: MongoStorageOptions = 
     sourceTaskDrift.createIndexes([
       { key: { sourceId: 1, taskName: 1, digest: 1 }, unique: true },
       { key: { scope: 1 } },
+    ]),
+    // Outbound webhooks (requirements:265 AC4, task:6069) — collections + the C1
+    // index set, created on every open (idempotent; names mirror the C1 names).
+    outboundSubscriptions.createIndexes([
+      { name: 'idx_outbound_subs_id', key: { id: 1 }, unique: true },
+      {
+        name: 'idx_outbound_subs_dedup',
+        key: { dedupKey: 1 },
+        unique: true,
+        partialFilterExpression: { dedupKey: { $type: 'string' } },
+      },
+    ]),
+    outboundEvents.createIndexes([
+      { name: 'idx_outbound_events_id', key: { id: 1 }, unique: true },
+      { name: 'idx_outbound_events_type_at', key: { type: 1, occurredAt: -1 } },
+      { name: 'idx_outbound_events_at', key: { occurredAt: -1 } },
+      { name: 'idx_outbound_events_fanout', key: { fanoutDone: 1 } },
+    ]),
+    outboundDeliveries.createIndexes([
+      { name: 'idx_outbound_del_id', key: { id: 1 }, unique: true },
+      { name: 'idx_outbound_del_sub_at', key: { subscriptionId: 1, createdAt: -1 } },
+      { name: 'idx_outbound_del_claim', key: { status: 1, nextAttemptAt: 1, createdAt: 1, id: 1 } },
+      { name: 'idx_outbound_del_lease', key: { status: 1, leaseUntil: 1 } },
+      { name: 'idx_outbound_del_event', key: { eventId: 1 } },
+      { name: 'idx_outbound_del_event_sub', key: { eventId: 1, subscriptionId: 1 }, unique: true },
     ]),
     // Scope backfill (task:5784): legacy docs written before the seam carry no
     // `scope` field — mongo has no column DEFAULT, so the one-shot updateMany is
@@ -377,6 +453,324 @@ export async function createMongoStorage(db: Db, options: MongoStorageOptions = 
 
   return withConnectionRetry(
     {
+      // --- outbound webhooks (task:6069; brainstorm:303 §23 C2) ---
+      async upsertOutboundSubscription(sub) {
+        const res = await outboundSubscriptions.updateOne({ id: sub.id }, upsertScoped(sub), { upsert: true });
+        return { created: res.upsertedCount > 0 };
+      },
+
+      async getOutboundSubscription(id) {
+        return (await outboundSubscriptions.findOne({ id }, NO_ID));
+      },
+
+      async listOutboundSubscriptions() {
+        return (await outboundSubscriptions.find({}, NO_ID).sort({ id: 1 }).toArray());
+      },
+
+      async deleteOutboundSubscription(id) {
+        return (await outboundSubscriptions.deleteOne({ id })).deletedCount > 0;
+      },
+
+      async updateOutboundSubscription(id, cas) {
+        const filter: Record<string, unknown> = { id };
+        const expect = cas.expect ?? {};
+        if (expect.disabled !== undefined) filter.disabled = expect.disabled;
+        if (expect.disabledBy !== undefined) filter.disabledBy = expect.disabledBy;
+        if (expect.secret !== undefined) filter.secret = expect.secret;
+        const patch = clean(cas.patch as unknown as Record<string, unknown>);
+        if (Object.keys(patch).length === 0) return (await outboundSubscriptions.countDocuments(filter)) > 0;
+        const res = await outboundSubscriptions.updateOne(filter, { $set: patch });
+        return res.matchedCount === 1;
+      },
+
+      async rotateOutboundSecret(id, rotation) {
+        const res = await outboundSubscriptions.updateOne(
+          { id, secret: rotation.expectSecret },
+          {
+            $set: {
+              secret: rotation.newSecret,
+              previousSecret: rotation.previousSecret,
+              previousSecretExpiresAt: rotation.previousSecretExpiresAt,
+              updatedAt: rotation.updatedAt,
+            },
+          },
+        );
+        return res.matchedCount === 1;
+      },
+
+      async appendOutboundEvent(event) {
+        try {
+          await outboundEvents.insertOne(scoped({ ...event }));
+          return { created: true };
+        } catch (err) {
+          if (isDuplicateKey(err)) return { created: false };
+          throw err;
+        }
+      },
+
+      async updateOutboundEvent(id, cas) {
+        const filter: Record<string, unknown> = { id };
+        if (cas.expect.fanoutDone !== undefined) filter.fanoutDone = cas.expect.fanoutDone;
+        if (cas.expect.fanoutAttempts !== undefined) filter.fanoutAttempts = cas.expect.fanoutAttempts;
+        const patch = clean(cas.patch as unknown as Record<string, unknown>);
+        if (Object.keys(patch).length === 0) return (await outboundEvents.countDocuments(filter)) > 0;
+        const res = await outboundEvents.updateOne(filter, { $set: patch });
+        return res.matchedCount === 1;
+      },
+
+      async getOutboundEvent(id) {
+        return (await outboundEvents.findOne({ id }, NO_ID));
+      },
+
+      async listOutboundEvents(filter = {}) {
+        const limit = clampOutboundLimit(filter.limit);
+        const q: Record<string, unknown> = {};
+        if (filter.type !== undefined) q.type = filter.type;
+        if (filter.taskName !== undefined) q.taskName = filter.taskName;
+        if (filter.scheduleId !== undefined) q.scheduleId = filter.scheduleId;
+        if (filter.since !== undefined || filter.until !== undefined) {
+          q.occurredAt = {
+            ...(filter.since !== undefined ? { $gte: filter.since } : {}),
+            ...(filter.until !== undefined ? { $lt: filter.until } : {}),
+          };
+        }
+        if (filter.cursor !== undefined) {
+          const { a, i } = decodeOutboundCursor(filter.cursor);
+          if (a === undefined) throw new Error('invalid-cursor');
+          const aDate = new Date(a);
+          if (Number.isNaN(aDate.getTime())) throw new Error('invalid-cursor');
+          q.$or = [{ occurredAt: { $lt: aDate } }, { occurredAt: aDate, id: { $lt: i } }];
+        }
+        const rows = (await outboundEvents
+          .find(q, NO_ID)
+          .sort({ occurredAt: -1, id: -1 })
+          .limit(limit + 1)
+          .toArray());
+        const hasMore = rows.length > limit;
+        const page = hasMore ? rows.slice(0, limit) : rows;
+        const last = page[page.length - 1];
+        const result: OutboundEventListResult = {
+          items: page,
+          nextCursor:
+            hasMore && last
+              ? encodeOutboundCursor({ a: last.occurredAt.toISOString(), i: last.id })
+              : null,
+        };
+        return result;
+      },
+
+      async createOutboundDelivery(delivery) {
+        try {
+          await outboundDeliveries.insertOne(scoped({ ...delivery }));
+          return { created: true };
+        } catch (err) {
+          if (isDuplicateKey(err)) return { created: false };
+          throw err;
+        }
+      },
+
+      async getOutboundDelivery(id) {
+        return (await outboundDeliveries.findOne({ id }, NO_ID));
+      },
+
+      async listOutboundDeliveries(filter = {}) {
+        const limit = clampOutboundLimit(filter.limit);
+        const q: Record<string, unknown> = {};
+        if (filter.subscriptionId !== undefined) q.subscriptionId = filter.subscriptionId;
+        if (filter.status !== undefined) q.status = filter.status;
+        if (filter.eventId !== undefined) q.eventId = filter.eventId;
+        if (filter.eventType !== undefined) {
+          const ids = (await outboundEvents.distinct('id', { type: filter.eventType })) as string[];
+          // both filters given → intersect instead of letting eventType clobber eventId
+          q.eventId =
+            filter.eventId !== undefined
+              ? { $in: ids.includes(filter.eventId) ? [filter.eventId] : [] }
+              : { $in: ids };
+        }
+        if (filter.cursor !== undefined) {
+          const { c, i } = decodeOutboundCursor(filter.cursor);
+          if (c === undefined) throw new Error('invalid-cursor');
+          const cDate = new Date(c);
+          if (Number.isNaN(cDate.getTime())) throw new Error('invalid-cursor');
+          q.$or = [{ createdAt: { $lt: cDate } }, { createdAt: cDate, id: { $lt: i } }];
+        }
+        const rows = (await outboundDeliveries
+          .find(q, NO_ID)
+          .sort({ createdAt: -1, id: -1 })
+          .limit(limit + 1)
+          .toArray());
+        const hasMore = rows.length > limit;
+        const page = hasMore ? rows.slice(0, limit) : rows;
+        const last = page[page.length - 1];
+        const result: OutboundDeliveryListResult = {
+          items: page,
+          nextCursor:
+            hasMore && last
+              ? encodeOutboundCursor({ c: last.createdAt.toISOString(), i: last.id })
+              : null,
+        };
+        return result;
+      },
+
+      async updateOutboundDelivery(id, cas) {
+        const filter: Record<string, unknown> = { id };
+        if (cas.expect.status !== undefined) filter.status = cas.expect.status;
+        if (cas.expect.leaseToken !== undefined) filter.leaseToken = cas.expect.leaseToken;
+        const patch = clean(cas.patch as unknown as Record<string, unknown>);
+        if (Object.keys(patch).length === 0) return (await outboundDeliveries.countDocuments(filter)) > 0;
+        const res = await outboundDeliveries.updateOne(filter, { $set: patch });
+        return res.matchedCount === 1;
+      },
+
+      async claimOutboundDeliveries(request) {
+        const { now: nowDate, limit, perSubscriptionLimit, leaseToken, leaseMs } = request;
+        if (limit <= 0) return [];
+        const subs = new Map<string, { paused: boolean; disabled: boolean; timeoutMs: number | null }>();
+        for (const row of await outboundSubscriptions
+          .find({}, { projection: { _id: 0, id: 1, paused: 1, disabled: 1, timeoutMs: 1 } })
+          .toArray()) {
+          subs.set(row.id as string, {
+            paused: row.paused === true,
+            disabled: row.disabled === true,
+            timeoutMs: (row.timeoutMs as number | null) ?? null,
+          });
+        }
+        const pausedIds = [...subs.entries()].filter(([, s]) => s.paused).map(([id]) => id);
+        const candidateQuery: Record<string, unknown> = {
+          $or: [
+            { status: 'pending', nextAttemptAt: { $lte: nowDate } },
+            { status: 'inflight', leaseUntil: { $lt: nowDate } },
+          ],
+        };
+        if (pausedIds.length > 0) candidateQuery.subscriptionId = { $nin: pausedIds };
+        const candidates = (await outboundDeliveries.find(candidateQuery, NO_ID).toArray()) as Array<Record<string, any>>;
+        const isExempt = (d: Record<string, any>): boolean => {
+          const sub = subs.get(d.subscriptionId as string);
+          return sub === undefined || sub.disabled;
+        };
+        candidates.sort(
+          (a, b) =>
+            Number(isExempt(b)) - Number(isExempt(a)) ||
+            ((a.nextAttemptAt as Date | null)?.getTime?.() ?? 0) - ((b.nextAttemptAt as Date | null)?.getTime?.() ?? 0) ||
+            (a.createdAt as Date).getTime() - (b.createdAt as Date).getTime() ||
+            compareOutboundIds(a.id as string, b.id as string),
+        );
+        // perSubscriptionLimit counts inflight rows of the subscription in the snapshot before taking
+        const inflightBySub = new Map<string, number>();
+        for (const row of await outboundDeliveries
+          .aggregate([{ $match: { status: 'inflight' } }, { $group: { _id: '$subscriptionId', c: { $sum: 1 } } }])
+          .toArray()) {
+          inflightBySub.set(row._id as string, Number(row.c));
+        }
+        const newTaken = new Map<string, number>();
+        const selected: Array<Record<string, any>> = [];
+        for (const d of candidates) {
+          if (selected.length >= limit) break;
+          if (isExempt(d) || d.status === 'inflight') {
+            // exempt rows skip the cap; a reclaim keeps its own inflight slot
+            selected.push(d);
+            continue;
+          }
+          const taken = newTaken.get(d.subscriptionId) ?? 0;
+          const cap = Math.max(0, perSubscriptionLimit - (inflightBySub.get(d.subscriptionId) ?? 0));
+          if (taken >= cap) continue;
+          newTaken.set(d.subscriptionId, taken + 1);
+          selected.push(d);
+        }
+        const leaseUntil = new Date(nowDate.getTime() + leaseMs);
+        const claimed: Array<Record<string, unknown>> = [];
+        for (const cur of selected) {
+          let applied = false;
+          if (cur.status === 'inflight') {
+            const seq = Number(cur.attemptLogSeq ?? 0) + 1;
+            const entry = { n: seq, at: nowDate, statusCode: null, durationMs: null, error: 'lease-expired', responseBody: null };
+            // $push (not $set of a snapshot copy): a concurrent attemptLog write that did
+            // not bump attemptLogSeq is preserved rather than clobbered.
+            const res = await outboundDeliveries.updateOne(
+              { id: cur.id, status: 'inflight', leaseUntil: { $lt: nowDate }, attemptLogSeq: cur.attemptLogSeq ?? null },
+              {
+                $set: { attemptLogSeq: seq, leaseToken, leaseUntil },
+                $push: { attemptLog: entry },
+                $inc: { attempts: 1 },
+              },
+            );
+            applied = res.modifiedCount === 1;
+          } else {
+            const res = await outboundDeliveries.updateOne(
+              { id: cur.id, status: 'pending', nextAttemptAt: { $lte: nowDate } },
+              { $set: { status: 'inflight', leaseToken, leaseUntil }, $inc: { attempts: 1 } },
+            );
+            applied = res.modifiedCount === 1;
+          }
+          if (!applied) continue; // CAS lost to another claimer
+          const row = await outboundDeliveries.findOne({ id: cur.id }, NO_ID);
+          if (!row) continue;
+          const sub = subs.get(cur.subscriptionId);
+          claimed.push({ ...(row as object), resolvedTimeoutMs: sub?.timeoutMs ?? 15000 });
+        }
+        return claimed as unknown as ClaimedOutboundDelivery[];
+      },
+
+      async cancelPendingOutboundDeliveries(request) {
+        const res = await outboundDeliveries.updateMany(
+          { subscriptionId: request.subscriptionId, status: 'pending' },
+          {
+            $set: {
+              status: 'cancelled',
+              reason: request.reason,
+              finishedAt: request.now,
+              leaseToken: null,
+              leaseUntil: null,
+            },
+          },
+        );
+        return res.modifiedCount;
+      },
+
+      async outboundStats() {
+        const [pending, inflight, dead, subscriptions, oldestPendingDoc, oldestDeadDoc, deadBy] = await Promise.all([
+          outboundDeliveries.countDocuments({ status: 'pending' }),
+          outboundDeliveries.countDocuments({ status: 'inflight' }),
+          outboundDeliveries.countDocuments({ status: 'dead' }),
+          outboundSubscriptions.countDocuments({}),
+          outboundDeliveries.findOne({ status: 'pending' }, { sort: { createdAt: 1 }, projection: { createdAt: 1 } }),
+          outboundDeliveries.findOne(
+            { status: 'dead', finishedAt: { $ne: null } },
+            { sort: { finishedAt: 1 }, projection: { finishedAt: 1 } },
+          ),
+          outboundDeliveries
+            .aggregate([{ $match: { status: 'dead' } }, { $group: { _id: '$subscriptionId', c: { $sum: 1 } } }])
+            .toArray(),
+        ]);
+        const deadBySubscription: Record<string, number> = {};
+        for (const row of deadBy) deadBySubscription[row._id as string] = Number(row.c);
+        const stats: OutboundStats = {
+          pending,
+          inflight,
+          dead,
+          oldestPendingAt: (oldestPendingDoc?.createdAt as Date | undefined) ?? null,
+          oldestDeadAt: (oldestDeadDoc?.finishedAt as Date | undefined) ?? null,
+          subscriptions,
+          deadBySubscription,
+        };
+        return stats;
+      },
+
+      async pruneOutbound(filter) {
+        const delRes = await outboundDeliveries.deleteMany({
+          status: { $in: ['delivered', 'cancelled', 'discarded'] },
+          finishedAt: { $ne: null, $lt: filter.deliveriesBefore },
+        });
+        // Delivery rows go first (C2 order), so "no deliveries left" is read after the delete.
+        const liveEventIds = await outboundDeliveries.distinct('eventId');
+        const evRes = await outboundEvents.deleteMany({
+          createdAt: { $lt: filter.eventsBefore },
+          fanoutDone: true,
+          id: { $nin: liveEventIds },
+        });
+        const result: PruneOutboundResult = { deliveries: delRes.deletedCount, events: evRes.deletedCount };
+        return result;
+      },
       // --- tasks ---
       async upsertTask(task) {
       await tasks.updateOne({ name: task.name }, upsertScoped(task), { upsert: true });
@@ -596,6 +990,7 @@ export async function createMongoStorage(db: Db, options: MongoStorageOptions = 
       if (filter.status !== undefined) q.status = filter.status;
       if (filter.runner !== undefined) q.runner = filter.runner;
       if (filter.scheduleId !== undefined) q.scheduleId = filter.scheduleId;
+      if (filter.retryOf !== undefined) q.retryOf = filter.retryOf;
       // Start-time window, both bounds inclusive — served by the {startedAt:-1} index.
       // Raw Dates (not epoch ms like the SQL adapters): RunRecord.startedAt is a
       // Date and documents are stored verbatim, so startedAt is a BSON Date and
@@ -620,6 +1015,7 @@ export async function createMongoStorage(db: Db, options: MongoStorageOptions = 
       if (filter.status !== undefined) q.status = filter.status;
       if (filter.runner !== undefined) q.runner = filter.runner;
       if (filter.scheduleId !== undefined) q.scheduleId = filter.scheduleId;
+      if (filter.retryOf !== undefined) q.retryOf = filter.retryOf;
       if (filter.since !== undefined || filter.until !== undefined) {
         q.startedAt = {
           ...(filter.since !== undefined ? { $gte: filter.since } : {}),

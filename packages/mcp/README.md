@@ -11,8 +11,8 @@ scheduler over stdio or Streamable HTTP.
 
 ## Features
 
-- 44 MCP tools over the admin API (tasks, runs, schedules, queue, webhooks, sources, secrets, policy,
-  trigger tokens, deliveries).
+- 58 MCP tools over the admin API (tasks, runs, schedules, queue, incoming+outbound webhooks, sources,
+  secrets, policy, trigger tokens, deliveries).
 - stdio + Streamable HTTP transports.
 - `--readonly` guard for read-only deployments.
 

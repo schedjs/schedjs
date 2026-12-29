@@ -4,7 +4,7 @@ import { Button } from '../../../../packages/registry/items/button/react/button.
 import { RunStatus } from '../../../../packages/registry/items/run-status/react/run-status.js';
 import { DataTable, type DataTableColumn } from '../../../../packages/registry/items/data-table/react/data-table.js';
 import { formatStamp } from '../format.js';
-import type { QueueState, RunRow, SourceRow } from '../adapter.js';
+import type { OutboundStats, OutboundSubscriptionRow, QueueState, RunRow, SourceRow } from '../adapter.js';
 import { Alert } from '../components/alert.js';
 import { EntityLink, PagedTable } from '../components/screen.js';
 
@@ -80,6 +80,10 @@ export interface OverviewViewProps {
   driftSources: SourceRow[];
   policyDrift: boolean;
   sourcesError: string;
+  /** Outbound delivery backlog snapshot (GET /outbound/stats); null when not loaded yet. */
+  outboundStats?: OutboundStats | null;
+  outboundSubscriptions?: OutboundSubscriptionRow[];
+  outboundError?: string;
 }
 
 /**
@@ -109,6 +113,9 @@ export function OverviewView(props: OverviewViewProps) {
     driftSources,
     policyDrift,
     sourcesError,
+    outboundStats = null,
+    outboundSubscriptions = [],
+    outboundError = '',
   } = props;
 
   const healthVariant = healthOk === null ? 'secondary' : healthOk ? 'success' : 'destructive';
@@ -254,6 +261,44 @@ export function OverviewView(props: OverviewViewProps) {
           {!sourcesError && driftSources.length === 0 ? (
             <p className="text-sm text-muted-foreground">No source drift.</p>
           ) : null}
+        </section>
+
+        <section className="flex flex-col gap-2" aria-label="Outbound delivery backlog" data-testid="overview-outbound">
+          <div className="flex items-center gap-2">
+            <h2 className="text-sm font-medium text-foreground">Outbound deliveries</h2>
+            <Badge variant={outboundStats && outboundStats.dead > 0 ? 'destructive' : 'secondary'} data-testid="overview-outbound-dead">
+              dead {outboundStats ? outboundStats.dead : 0}
+            </Badge>
+          </div>
+          {outboundError ? (
+            <Alert data-testid="overview-outbound-error">{outboundError}</Alert>
+          ) : null}
+          <div className="flex flex-col gap-1 text-sm text-muted-foreground">
+            {outboundStats ? (
+              <>
+                <p>
+                  oldest pending {formatStamp(outboundStats.oldestPendingAt)} · oldest dead{' '}
+                  {formatStamp(outboundStats.oldestDeadAt)} · subscriptions {outboundStats.subscriptions}
+                </p>
+                {Object.keys(outboundStats.deadBySubscription).length > 0 ? (
+                  <ul className="flex flex-col gap-0.5">
+                    {Object.entries(outboundStats.deadBySubscription).map(([id, count]) => {
+                      const sub = outboundSubscriptions.find((s) => s.id === id);
+                      return (
+                        <li key={id}>
+                          {sub ? sub.url : `${id} (deleted)`}: {count} dead
+                        </li>
+                      );
+                    })}
+                  </ul>
+                ) : (
+                  <p>No dead deliveries.</p>
+                )}
+              </>
+            ) : outboundError ? null : (
+              <p>Loading outbound stats…</p>
+            )}
+          </div>
         </section>
       </CardContent>
     </Card>

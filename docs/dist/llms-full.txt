@@ -4,6 +4,16 @@ Version history for sched, newest first. Versioning is **per-package** (monorepo
 so each wave lists the version matrix it shipped. The full, commit-level history
 lives in the repository [`CHANGELOG.md`](https://github.com/schedjs/schedjs/blob/main/CHANGELOG.md){rel="&#x22;nofollow&#x22;"}.
 
+## 2026-12-29 — outgoing webhooks (core 0.65.0 / storage-mongo 0.10.0 / storage-mysql 0.10.0 / storage-postgres 0.10.0 / admin-api 0.10.0 / mcp 0.9.0 / ui-headless 1.0.1 / ui 1.3.0 / daemon 0.17.0 / cli 0.4.4)
+
+sched now pushes signed events to your endpoints.
+
+- **12 event types** — run, schedule, queue, sync and subscription events with one flat JSON envelope; pick types and task/external-id globs per subscription.
+- **Signed and durable** — Standard Webhooks v1 signatures (old secret valid 24 h after rotation), 10 attempts over 96 h, per-attempt timeouts, delivery and attempt logs.
+- **Dead-letter queue** — inspect failed deliveries, resubmit or discard; 410 and repeated dead deliveries disable a subscription; terminal records are pruned after 30 days.
+- **Try it** — `POST /api/outbound/subscriptions`, declare `subscriptions[]` in `tasks.json`, or use the Webhooks → Outgoing screens and the 14 new MCP tools.
+- **Alerts moved to the same layer** — durable delivery with retries up to 96 h, plus `type`, `timestamp` and `scheduleId` fields in the payload.
+
 ## 2026-12-28 — 0.64.0 source ceilings enforced at run, per-source manifest limits (core 0.64.0 / storage-mongo 0.9.2 / storage-mysql 0.9.2 / storage-postgres 0.9.3 / admin-api 0.9.2 / mcp 0.8.2 / ui-headless 1.0.1 / ui 1.2.1 / daemon 0.16.5 / cli 0.4.3)
 
 Source ceilings now hold at dispatch time.
@@ -883,6 +893,667 @@ See [Self-hosting](https://schedjs.github.io/schedjs/self-hosting) for the layou
 - [CLI & daemon](https://schedjs.github.io/schedjs/cli) — flags, env vars, admin UI
 
 
+# Outgoing webhooks
+
+Outgoing webhooks let sched push events (run finished, run failed, schedule
+missed, queue paused, …) to your own HTTPS endpoints. Unlike [incoming
+webhooks](https://schedjs.github.io/schedjs/webhooks), sched is the sender here: no files to watch, no polling.
+
+```text
+engine / daemon ──emit(type, fields)──▶ outbound_events (flat envelope)
+                                              │
+                                              ▼ fanout (subs matching type/glob or preset)
+                                        outbound_deliveries (pending, one per subscription)
+                                              │  1s tick + nudge, claim + lease
+                                              ▼
+                                   signed POST ──▶ your endpoint
+                                              │
+                 2xx delivered · 410 dead+disable(gone) · else retry (10 attempts / 96 h)
+                                              ▼
+                                         dead (DLQ) ──▶ resubmit / discard
+```
+
+## Quick start
+
+Create a runtime subscription through the admin API (`viewer` to read,
+`operator` to mutate — see [Admin API](https://schedjs.github.io/schedjs/admin-api#outbound-webhooks)):
+
+```bash
+curl -X POST http://127.0.0.1:8080/api/outbound/subscriptions \
+  -H "Authorization: Bearer $SCHED_ADMIN_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "url": "https://hooks.example.com/sched",
+    "types": ["run.failed", "run.succeeded"],
+    "taskNames": ["nightly-*"]
+  }'
+```
+
+The response carries the subscription and — exactly once — its signing
+`secret`. If you lose the secret, rotate it (`POST /outbound/subscriptions/:id/rotate`) and read the new one from that response;
+it is never returned again. Or declare the subscription in `tasks.json` as a
+`subscriptions[]` entry (see
+[Declarative subscriptions](https://schedjs.github.io/schedjs/#declarative-subscriptions-tasksjson)) so the file
+stays the single source of truth.
+
+Events are produced by the daemon's engine and delivery worker when the outbound
+layer is enabled (default `true`): `outbound: { enabled: false }` on
+`createDaemon` turns emit, fanout, reconciliation and the worker off.
+
+## Event envelope
+
+Every payload is one flat JSON document. `version` is the contract version
+(`1`), `event` duplicates `type` for old receivers (deprecated at 1.0),
+`timestamp` is the ISO-8601 occurrence time, and `externalId` appears only when
+it is not `null`:
+
+```json
+{
+  "version": 1,
+  "event": "run.failed",
+  "type": "run.failed",
+  "timestamp": "2026-01-01T02:00:00.000Z",
+  "externalId": "tenant-42",
+  "task": { "name": "nightly-backup", "runner": "http" },
+  "run": {
+    "id": "run_abc",
+    "status": "failed",
+    "attempt": 2,
+    "error": "http 503",
+    "startedAt": "2026-01-01T01:59:00.000Z",
+    "finishedAt": "2026-01-01T02:00:00.000Z",
+    "scheduleId": "sched_1"
+  },
+  "consecutiveFailures": 3
+}
+```
+
+`event.id` (`evt_<24 hex>`) is the stored event id: it travels as the
+`webhook-id` header (not inside the payload). Reconcilable events derive it from
+a canonical key (`evt_<sha256(key)[:24]>`) so a re-emit is idempotent; transient
+events get a random id. Use it as your deduplication key. Nullable fields are
+explicit `null`s; fields that do not apply to a type are absent (the 12 shapes
+below are exact per type).
+
+## Event types (12)
+
+All types share `contractVersion: 1`; the effective reference list is
+`GET /outbound/event-types`.
+
+### `run.started`
+
+A run was dispatched (`status=running`).
+
+```json
+{
+  "version": 1, "event": "run.started", "type": "run.started", "timestamp": "2026-01-01T01:59:00.000Z",
+  "task": { "name": "nightly-backup", "runner": "http" },
+  "run": {
+    "id": "run_abc", "status": "running", "attempt": 1, "trigger": "schedule",
+    "scheduleId": "sched_1", "startedAt": "2026-01-01T01:59:00.000Z", "triggeredBy": "operator:vitya"
+  }
+}
+```
+
+### `run.succeeded`
+
+A run finished successfully. `previousFailures` appears only when the run
+recovered from a non-zero failure streak.
+
+```json
+{
+  "version": 1, "event": "run.succeeded", "type": "run.succeeded", "timestamp": "2026-01-01T02:00:05.000Z",
+  "task": { "name": "nightly-backup", "runner": "http" },
+  "run": {
+    "id": "run_abc", "status": "succeeded", "attempt": 1, "error": null,
+    "startedAt": "2026-01-01T02:00:00.000Z", "finishedAt": "2026-01-01T02:00:05.000Z", "scheduleId": "sched_1"
+  },
+  "previousFailures": 2
+}
+```
+
+### `run.failed`
+
+A run failed terminally (retries exhausted or non-retryable).
+
+```json
+{
+  "version": 1, "event": "run.failed", "type": "run.failed", "timestamp": "2026-01-01T02:00:00.000Z",
+  "task": { "name": "nightly-backup", "runner": "http" },
+  "run": {
+    "id": "run_abc", "status": "failed", "attempt": 2, "error": "http 503",
+    "startedAt": "2026-01-01T01:59:00.000Z", "finishedAt": "2026-01-01T02:00:00.000Z", "scheduleId": "sched_1"
+  },
+  "consecutiveFailures": 3
+}
+```
+
+### `run.cancelled`
+
+A run was cancelled.
+
+```json
+{
+  "version": 1, "event": "run.cancelled", "type": "run.cancelled", "timestamp": "2026-01-01T02:00:00.000Z",
+  "task": { "name": "nightly-backup", "runner": "http" },
+  "run": {
+    "id": "run_abc", "status": "cancelled", "attempt": 1, "error": null,
+    "startedAt": "2026-01-01T01:59:00.000Z", "finishedAt": "2026-01-01T02:00:00.000Z", "scheduleId": "sched_1"
+  }
+}
+```
+
+### `run.orphaned`
+
+A run was orphaned — no live worker holds it after the orphan sweep. `run.error`
+is always `orphaned run — no live worker holds it`.
+
+```json
+{
+  "version": 1, "event": "run.orphaned", "type": "run.orphaned", "timestamp": "2026-01-01T02:00:00.000Z",
+  "task": { "name": "nightly-backup", "runner": "http" },
+  "run": {
+    "id": "run_abc", "status": "failed", "attempt": 1,
+    "error": "orphaned run — no live worker holds it",
+    "startedAt": "2026-01-01T01:59:00.000Z", "finishedAt": "2026-01-01T02:00:00.000Z", "scheduleId": "sched_1"
+  }
+}
+```
+
+### `run.retry.scheduled`
+
+A failed attempt scheduled a retry (transient event, not reconciled).
+
+```json
+{
+  "version": 1, "event": "run.retry.scheduled", "type": "run.retry.scheduled", "timestamp": "2026-01-01T02:00:00.000Z",
+  "task": { "name": "nightly-backup", "runner": "http" },
+  "run": { "id": "run_abc", "attempt": 1, "error": "http 503" },
+  "nextRunAt": "2026-01-01T02:00:30.000Z",
+  "backoffMs": 30000
+}
+```
+
+### `schedule.missed`
+
+A schedule slot was missed and skipped (transient). `delayMs` is how late the
+slot was noticed at emit time (`now - scheduledAt`), so `delayMs: 90000` means
+the event fired 90 s after the scheduled slot.
+
+```json
+{
+  "version": 1, "event": "schedule.missed", "type": "schedule.missed", "timestamp": "2026-01-01T02:01:30.000Z",
+  "task": { "name": "nightly-backup", "runner": "http" },
+  "schedule": { "id": "sched_1", "scheduledAt": "2026-01-01T02:00:00.000Z", "delayMs": 90000 }
+}
+```
+
+### `schedule.overlap-skipped`
+
+A schedule slot was skipped by the overlap policy (transient).
+
+```json
+{
+  "version": 1, "event": "schedule.overlap-skipped", "type": "schedule.overlap-skipped", "timestamp": "2026-01-01T02:00:00.000Z",
+  "task": { "name": "nightly-backup", "runner": "http" },
+  "schedule": { "id": "sched_1", "slotAt": "2026-01-01T02:00:00.000Z" },
+  "run": { "id": "run_abc" }
+}
+```
+
+### `sync.failed`
+
+Tasks sync failed; `consecutiveFailures === 1` is the first failure of a streak
+(transient). This event has no task, so its `taskName`/`scheduleId`/`runId`
+index columns are `null` and the payload carries no `task` object.
+
+```json
+{
+  "version": 1, "event": "sync.failed", "type": "sync.failed", "timestamp": "2026-01-01T02:00:00.000Z",
+  "error": "tasks.json: 1 invalid task", "consecutiveFailures": 1
+}
+```
+
+### `queue.paused`
+
+The queue was paused (transient).
+
+```json
+{
+  "version": 1, "event": "queue.paused", "type": "queue.paused", "timestamp": "2026-01-01T02:00:00.000Z",
+  "pausedAt": "2026-01-01T02:00:00.000Z", "startPaused": false
+}
+```
+
+### `queue.resumed`
+
+The queue was resumed (transient). `pausedMs` is the time since the matching
+`queue.paused`; `skippedSchedules`/`deferredRuns` count slots skipped and runs
+deferred during the pause.
+
+```json
+{
+  "version": 1, "event": "queue.resumed", "type": "queue.resumed", "timestamp": "2026-01-01T02:05:00.000Z",
+  "pausedMs": 300000, "skippedSchedules": 2, "deferredRuns": 1
+}
+```
+
+### `subscription.disabled`
+
+A subscription was disabled automatically (`gone` on HTTP 410, `auto` after a
+dead delivery). This event has no task: its `taskName`/`scheduleId`/`runId`
+index columns are `null` and the payload carries no `task` object.
+
+```json
+{
+  "version": 1, "event": "subscription.disabled", "type": "subscription.disabled", "timestamp": "2026-01-01T02:00:00.000Z",
+  "subscription": { "id": "sub_1" }, "reason": "gone"
+}
+```
+
+## Signature verification
+
+Requests are signed with the **Standard Webhooks** scheme (v1). Headers:
+
+| Header              | Value                                                                                                             |
+| ------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `webhook-id`        | event id (`evt_…`) — deduplication key                                                                            |
+| `webhook-timestamp` | unix seconds at the attempt                                                                                       |
+| `webhook-signature` | `v1,<base64(HMAC-SHA256(key, "<id>.<timestamp>.<body>"))>` — space separated when a previous secret is also valid |
+| `user-agent`        | `sched/<version>`                                                                                                 |
+| `content-type`      | `application/json`                                                                                                |
+
+The signing key is derived from the subscription secret: `whsec_<base64>` keys
+are base64-decoded to 32 bytes (`validateOutboundSecret` rejects anything else);
+any other secret string is used as raw UTF-8 bytes.
+
+Reference test vector (same as the Standard Webhooks spec):
+
+```text
+secret     whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw
+webhook-id msg_p5jXN8AQM9LWM0D4loKWxJek
+timestamp  1614265330
+body       {"test": 2432232314}
+signature  v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE=
+```
+
+Verification example (Node.js, no dependencies):
+
+```js
+import { createHmac, timingSafeEqual } from 'node:crypto';
+
+export function verifySchedWebhook(secret, rawBody, headers, toleranceSec = 300) {
+  const id = headers['webhook-id'];
+  const ts = Number(headers['webhook-timestamp']);
+  if (!id || !Number.isFinite(ts)) return false;
+  if (Math.abs(Date.now() / 1000 - ts) > toleranceSec) return false;
+  let key;
+  if (secret.startsWith('whsec_')) {
+    key = Buffer.from(secret.slice('whsec_'.length), 'base64');
+    // same check as validateOutboundSecret on the sched side
+    if (key.length !== 32) return false;
+  } else {
+    key = Buffer.from(secret, 'utf8');
+  }
+  const expected = createHmac('sha256', key)
+    .update(`${id}.${ts}.${rawBody}`)
+    .digest('base64');
+  const candidates = String(headers['webhook-signature'] ?? '')
+    .split(' ')
+    .filter((part) => part.startsWith('v1,'))
+    .map((part) => Buffer.from(part.slice(3), 'base64'));
+  return candidates.some(
+    (cand) => cand.length === Buffer.from(expected, 'base64').length &&
+      timingSafeEqual(cand, Buffer.from(expected, 'base64')),
+  );
+}
+```
+
+Verify over the **raw** request body (before JSON parsing), reject stale
+timestamps, and treat `webhook-id` as the dedup key. The snippet is receiver-side
+and mirrors `validateOutboundSecret`'s 32-byte `whsec_` check, and
+short-circuits on the first matching candidate.
+
+### Secret rotation
+
+`POST /outbound/subscriptions/:id/rotate` (or the `rotate` action in MCP / UI)
+replaces the secret and keeps the old one as `previousSecret` for **24 hours**.
+During that window every request carries two signatures in `webhook-signature`:
+`v1,<new> v1,<old>`. After expiry the old secret is dropped lazily at send time.
+Rotating twice overwrites the previous secret. A concurrent rotation race is
+resolved with one CAS retry, then `409 rotate-conflict`. Secrets are write-only:
+responses expose only `hasSecret` and `previousSecretExpiresAt`.
+
+## Delivery statuses
+
+`outbound_deliveries` move through:
+
+| Status      | Meaning                                                                                                                   |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `pending`   | scheduled, waiting for `nextAttemptAt`                                                                                    |
+| `inflight`  | claimed by a worker under a lease (`leaseToken`, `leaseUntil`); a crashed worker's lease expires and the row is reclaimed |
+| `delivered` | receiver answered 2xx — terminal (sets `lastDeliveredAt` on the subscription)                                             |
+| `dead`      | retries exhausted, 96 h lifetime exceeded, or receiver answered 410 — DLQ, terminal for the worker                        |
+| `cancelled` | `reason`: `subscription-disabled` or `subscription-deleted` — closed without HTTP                                         |
+| `discarded` | an operator discarded a dead delivery — terminal, no retry                                                                |
+
+`lastError` on a failed attempt is one of: `http-<status>` (any non-2xx except
+410\), `ssrf-blocked`, `connect-refused`, `timeout`, `network-error`.
+
+`attemptLog` keeps the last **40** entries; each entry is
+`{n, at, statusCode, durationMs, error, responseBody}`. `n` is a sequence across
+resubmits. `responseBody` is the receiver response trimmed to **2048** UTF-8
+bytes and kept only for the **3 newest** entries (older entries keep `null`).
+The worker reads at most **8 KB** of a response body; the whole request times
+out after the subscription timeout (default **15000 ms**, allowed
+`1000..60000`).
+
+## Retries, timeouts and the delivery ladder
+
+A failed attempt schedules the next one with the canon ladder (after attempt
+1, 2, …):
+
+```text
+5 s · 5 min · 30 min · 2 h · 5 h · 10 h · 14 h · 20 h · 24 h
+```
+
+- Jitter ±10 % on every step.
+- `Retry-After` (seconds or HTTP date) raises the delay, clipped to the 24 h cap
+  and never below the jittered ladder value; ignored on 2xx, 410 and lease
+  reclaim, and ignored when invalid, zero or in the past.
+- **10 attempts** maximum (`OUTBOUND_MAX_ATTEMPTS`).
+- **96 h** delivery lifetime from `resubmittedAt ?? createdAt`; the cap is
+  applied to `nextAttemptAt`, so a delivery past its deadline becomes `dead` —
+  a receiver that keeps answering with a long `Retry-After` can therefore burn
+  the remaining lifetime and end the delivery as `dead`.
+- 2xx → `delivered`. &#x2A;*410 → `dead`** + the subscription is disabled with
+  `disabledBy: 'gone'`, pending deliveries are cancelled (`subscription-disabled`)
+  and a `subscription.disabled` event is emitted.
+- Every other answer (3xx, 4xx including 401/403/404, 5xx) and every transport
+  error (`ssrf-blocked`, `connect-refused`, `timeout`, `network-error`) is
+  retried.
+- Claim lease per attempt: `max(30 s, timeout + 15 s)`.
+
+### Automatic disable
+
+When a delivery becomes `dead` (not on 410 — that is immediate), the
+subscription is auto-disabled only if all hold: subscription age ≥ 24 h,
+`enabledAt` ≥ 24 h ago, and no successful delivery in the last **7 days**
+(`lastDeliveredAt` older than 7 days; a subscription that never delivered must
+be at least 7 days old). The worker then sets
+`disabled: true`, `disabledBy: 'auto'`, cancels pending deliveries and emits
+`subscription.disabled` (`reason: 'auto'`). A manual `enable` resets `enabledAt`
+and starts the cooldown over.
+
+## DLQ: resubmit, discard and the dead procedure
+
+A `dead` delivery stays in storage and in the admin UI / events journal.
+
+- **Resubmit** (`POST /outbound/deliveries/:id/resubmit`) — only for `dead`
+  (`409 delivery-not-resubmittable`; discard only for `dead` — `409 not-dead`);
+  returns the delivery to `pending` with `attempts: 0`, `resubmittedAt: now`,
+  `resubmitCount + 1`; the `attemptLog` and its sequence are preserved; the 96 h
+  lifetime **and** the 10-attempt budget restart from `resubmittedAt` (the
+  budget is per resubmit, not per delivery lifetime). The subscription must
+  exist and be active (`409 subscription-inactive`, missing → `404 subscription-not-found`).
+- **Discard** (`POST /outbound/deliveries/:id/discard`) — only for `dead`;
+  terminal `discarded`, never retried.
+
+Dead-delivery procedure:
+
+1. Inspect the delivery detail (`GET /outbound/deliveries/:id`): `attemptLog`
+   (status codes and response bodies), `lastError`, `event.payload`.
+2. Fix the cause (endpoint up, URL, headers, secret) — a disabled subscription
+   stays disabled until you `enable` it.
+3. `resubmit` (retry the same event) or `discard` (give up). A subscription
+   auto-disabled on `auto`/`gone` must be re-enabled separately; a dead `receiver`
+   answer `410` means the endpoint is gone — create a new subscription instead.
+
+## SSRF guard and `allowPrivate`
+
+Outbound destinations are validated at create/patch and again at send time:
+
+- URL must be `http`/`https`, 1..2048 chars, no `userinfo` (`user:pass@`); a bad
+  URL → `422 invalid-url`. Headers must be `{name: value}` strings; the
+  reserved set (`content-type`, `content-length`, `host`, `transfer-encoding`,
+  `connection`, `user-agent`, `webhook-id`, `webhook-timestamp`,
+  `webhook-signature`, `x-sched-signature-256`) is rejected → `422 invalid-header`.
+  A `whsec_` secret must decode to 32 bytes → `422 invalid-secret`. Timeout must
+  be an integer in `1000..60000` → `422 invalid-timeout`.
+- By default a subscription may not target `localhost` / `*.localhost` or a
+  private IP literal (`invalid-url`), and at send time the resolved address is
+  checked against the full block list → `ssrf-blocked`:
+  `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10`, `127.0.0.0/8`, `169.254.0.0/16`,
+  `172.16.0.0/12`, `192.0.0.0/24`, `192.0.2.0/24`, `192.88.99.0/24`,
+  `192.168.0.0/16`, `198.18.0.0/15`, `198.51.100.0/24`, `203.0.113.0/24`,
+  `224.0.0.0/4`, `240.0.0.0/4`, `255.255.255.255/32`; for IPv6: `::/96`,
+  `::ffff:0:0/96` (embedded IPv4 classified recursively), `64:ff9b::/96`
+  (NAT64, recursive), `2002::/16` (6to4), `2001::/32` (Teredo), `2001:db8::/32`,
+  `100::/64`, `fc00::/7`, `fe80::/10`, `fec0::/10`, `ff00::/8`. Loose IPv4
+  literals (`127.1`, `2130706433`, `0x7f000001`, octal) are normalized first.
+- DNS is resolved **inside the connect path** (one lookup per attempt, no cache)
+  and the socket connects to the verified IP while TLS keeps the original
+  hostname for SNI/certificate validation. Redirects are not followed.
+- `allowPrivate: true` is an explicit trust grant: it permits localhost names
+  and private destinations (used for local receivers and by the alerts preset).
+
+## Limits and retention
+
+| Limit                | Value                                                                                                                                                                                                                                                                        |
+| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Worker concurrency   | 8 overall (`concurrency`), 2 per subscription (`perSubscriptionConcurrency`)                                                                                                                                                                                                 |
+| Worker tick          | 1 s (`tickIntervalMs`), plus an in-process nudge after emit/fanout                                                                                                                                                                                                           |
+| Max attempts         | 10 (`OUTBOUND_MAX_ATTEMPTS`)                                                                                                                                                                                                                                                 |
+| Delivery lifetime    | 96 h from `resubmittedAt ?? createdAt` (`deliveryMaxLifetimeMs`)                                                                                                                                                                                                             |
+| Attempt log          | 40 entries, response body 2048 bytes on the 3 newest                                                                                                                                                                                                                         |
+| Response read cap    | 8 KB                                                                                                                                                                                                                                                                         |
+| Subscription timeout | default 15000 ms, range 1000..60000                                                                                                                                                                                                                                          |
+| Fanout attempts      | up to 10 before the event is closed (`fanoutDone`, `OUTBOUND_FANOUT_MAX_ATTEMPTS`)                                                                                                                                                                                           |
+| Reconciler           | every 60 s, over a 24 h window (`reconcileIntervalMs`/`reconcileWindowMs`)                                                                                                                                                                                                   |
+| Retention            | 30 days: terminal deliveries (`delivered`/`cancelled`/`discarded`) with `finishedAt` older than the cutoff, then events older than the cutoff that completed fanout and have no remaining deliveries. `dead`/`pending`/`inflight` rows and events with live deliveries stay. |
+
+The same retention step runs with the engine's hourly retention pass
+(`pruneOutbound({ eventsBefore, deliveriesBefore })`). Daemon option:
+
+```ts
+createDaemon({
+  tasks,
+  outbound: {
+    enabled: true,                 // false turns emit/fanout/reconcile/worker off
+    concurrency: 8,
+    perSubscriptionConcurrency: 2,
+    reconcileIntervalMs: 60_000,
+    reconcileWindowMs: 24 * 60 * 60 * 1000,
+    deliveryMaxLifetimeMs: 96 * 60 * 60 * 1000,
+  },
+});
+```
+
+## Declarative subscriptions (`tasks.json`)
+
+A top-level `subscriptions[]` block declares file-managed subscriptions:
+
+```json
+{
+  "tasks": [{ "name": "nightly-backup", "runner": "http", "config": { "url": "http://worker:3000/backup" } }],
+  "subscriptions": [
+    {
+      "dedupKey": "ops-events",
+      "url": "https://hooks.example.com/sched",
+      "secret": "${SCHED_OUTBOUND_SECRET}",
+      "types": ["run.failed", "run.succeeded"],
+      "taskNames": ["nightly-*"],
+      "headers": { "X-Team": "${TEAM_TOKEN}" },
+      "allowPrivate": false,
+      "timeoutMs": 5000,
+      "paused": false
+    }
+  ]
+}
+```
+
+| Field                                 | Notes                                                                                                                                                                                |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `dedupKey`                            | required, trimmed, unique in the file; `alerts` and `alerts:*` are reserved → `reserved-dedup-key`; the id is derived `sub_<sha256(dedupKey)[:24]>`                                  |
+| `url`, `secret`, `types`              | required; the same C6 validation as the API (`invalid-url`/`invalid-secret`/`invalid-type`/`invalid-glob`/`invalid-header`/`invalid-timeout` and the other codes)                    |
+| `secret`                              | `${ENV}` placeholders are resolved **only** in `secret` and header values on the file-load path; a missing variable fails fast with `outbound subscription <id>: missing env <NAME>` |
+| `taskNames`, `externalIds`            | glob arrays (null/omitted = all); see [Glob filters](https://schedjs.github.io/schedjs/#glob-filters)                                                                                |
+| `headers`                             | extra request headers; reserved headers are rejected (`invalid-header`)                                                                                                              |
+| `allowPrivate`, `timeoutMs`, `paused` | optional; booleans / integer                                                                                                                                                         |
+
+Sync semantics:
+
+- The whole `subscriptions[]` list is validated eagerly; any error fails the
+  file load (fail-fast).
+- Upsert by id preserving `createdAt`, `previousSecret`, `lastDeliveredAt`;
+  rows are `fileManaged: true` (API mutations answer `409 file-managed`).
+- An entry removed from the file is disabled with `disabledBy: 'sync'` and its
+  pending deliveries are cancelled (`subscription-disabled`). A returned entry
+  clears the sync disable and sets `enabledAt = now`.
+- Operator-disabled rows stay disabled; an `auto`/`gone` disabled row is
+  re-enabled when `url` or `secret` changes.
+- A `secret` change rotates the secret: `previousSecret` = old for 24 h; the
+  rotation CAS is retried once, then logged and skipped.
+- Runtime subscriptions (created via API) are never touched by sync.
+
+## Glob filters
+
+`taskNames` / `externalIds` entries are globs matched against the event's
+`taskName` / `externalId`:
+
+- `*` matches any substring; everything else is a literal; the whole value must
+  match; matching is case-sensitive. `*` is the only wildcard — repeated `*`
+  are redundant (`a**b` matches the same as `a*b`).
+- Allowed characters: `*` and `[A-Za-z0-9_.:-]`. Anything else is
+  `422 invalid-glob` (type it wrong once and the API tells you).
+- A non-empty list never matches an event whose value is `null`; an empty or
+  absent list matches everything.
+
+## Alerts → preset subscriptions
+
+`alerts` (see [Tasks](https://schedjs.github.io/schedjs/tasks#per-task-alert-routing) and
+[Self-hosting → Status alerts](https://schedjs.github.io/schedjs/self-hosting#status-alerts)) now runs on the same
+outbound layer: the daemon no longer calls `createAlerts` (the export remains
+for embedded, storage-less use).
+
+- The root `alerts` block becomes a file-managed preset subscription `alerts`
+  (`taskNames: null`, `preset: 'alerts'`, `presetConfig` with `on`, `onMissed`,
+  `onStreak`, `onSyncFailed`, `tasks`, `excludeTasks`, `legacySignature`).
+- A task with its own `alerts.webhook` gets a separate preset subscription
+  `alerts:<sha256(taskName)[:16]>` (`taskNames: [taskName]`) and is excluded from
+  the root preset, so an event lands in exactly one preset subscription.
+- Preset types: `run.failed`, `run.succeeded`, `run.cancelled`,
+  `schedule.missed`, `sync.failed`. The predicate mirrors `createAlerts`:
+  `on` gates `succeeded`/`cancelled`, `onStreak` gates `run.failed` (default 1;
+  `< 1` is clamped to 1), `onMissed` gates `schedule.missed`, `onSyncFailed`
+  gates `sync.failed` on `consecutiveFailures === 1`, per-task overrides merge
+  field-wise (arrays replace).
+- `alerts.webhook.timeoutMs` is clamped to `1000..60000` with a log warning;
+  reserved headers are silently dropped; `${ENV}` is **not** substituted (as
+  before).
+- When `alerts.webhook.secret` is set, the preset also sends the legacy header
+  `X-Sched-Signature-256: sha256=<hex HMAC-SHA256(secret, body)>` (raw secret
+  bytes, GitHub-model). Without a configured secret a `whsec_` secret is
+  generated and the legacy header is absent. This header shares its name with
+  the incoming `generic` provider header but not its scheme: incoming verifies
+  `sha256=<hex HMAC-SHA256(webhook secret, raw request body)>` on requests to
+  sched; the outgoing legacy header is sent by sched with the subscription
+  secret as raw UTF-8 bytes (a `whsec_` secret is **not** base64-decoded here).
+- Preset subscriptions set `allowPrivate: true` (legacy alerts accepted any URL).
+
+Behaviour changes for existing `alerts` users:
+
+- Durable delivery: 10 attempts over up to 96 h instead of 3 attempts / 35 s.
+- 4xx answers other than 410 are now retried; every non-2xx except 410 retries.
+- The delivery timeout defaults to 15000 ms (configurable via
+  `alerts.webhook.timeoutMs`, clamped to 1..60 s).
+- The payload keeps the flat alerts shape and adds `type`, `timestamp` and
+  `scheduleId` fields (additive).
+- There is a delivery journal, DLQ (`dead`), resubmit/discard, and an events
+  journal per subscription.
+
+## Transient events (best-effort)
+
+Six types are **transient**: `run.retry.scheduled`, `schedule.missed`,
+`schedule.overlap-skipped`, `sync.failed`, `queue.paused`, `queue.resumed`.
+They get a random id, are never re-emitted by the reconciler, and are emitted
+best-effort: `emit()` never throws (an outbound problem is an observability
+problem, never an engine failure). Append is retried 3 times (100 ms, 500 ms
+backoff) in FIFO order; a failed append is logged and dropped.
+
+The reconciler (every 60 s over a 24 h window) re-emits reconcilable events
+(`run.*`, `subscription.disabled`) for runs and auto-disabled subscriptions it
+missed, and repairs unfinished fanouts (up to 10 attempts per event). Canonical
+keys: `run.started:<runId>:<attempt>`, `run.succeeded:<runId>:<attempt>`,
+`run.failed:<runId>:<attempt>`, `run.cancelled:<runId>:<attempt>`,
+`run.orphaned:<runId>`, `subscription.disabled:<subscriptionId>:<iso(disabledAt)>`
+(taken from the stored `disabledAt` column, so a re-emit yields the same id).
+
+## Runtime lifecycle
+
+| Action               | Effect                                                                                                                                      |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| create               | `id = sub_<uuid>` (runtime) or `sub_<sha256(dedupKey)[:24]>` (file); `secret` returned once                                                 |
+| `pause`              | new deliveries stop, pending rows freeze (`paused: true`)                                                                                   |
+| `resume`             | overdue pending rows are staggered `now + min(index, 60) * 1 s` ordered by `(createdAt, id)`; future rows untouched                         |
+| `disable` (operator) | disabled + pending cancelled (`subscription-disabled`); no event emitted                                                                    |
+| `enable`             | idempotent; sets `enabledAt = now` (restarts the auto-disable cooldown)                                                                     |
+| `delete`             | pending deliveries cancelled (`subscription-deleted`), row removed, delivery history kept; returns `{ deleted: true, cancelledDeliveries }` |
+| `rotate`             | new secret, `previousSecret` = old for 24 h; `409 rotate-conflict` on a lost race                                                           |
+
+Admin API, MCP tools (`list_outbound_subscriptions`,
+`get_outbound_subscription`, `create_outbound_subscription`,
+`update_outbound_subscription`, `delete_outbound_subscription`,
+`outbound_subscription_action`, `list_outbound_event_types`,
+`list_outbound_events`, `get_outbound_event`, `list_outbound_deliveries`,
+`get_outbound_delivery`, `outbound_stats`, `resubmit_outbound_delivery`,
+`discard_outbound_delivery`) and the admin UI screens (Webhooks → Incoming |
+Outgoing) all sit on this surface — see [Admin API](https://schedjs.github.io/schedjs/admin-api#outbound-webhooks)
+and [MCP server](https://schedjs.github.io/schedjs/mcp).
+
+## Library surface (`@schedjs/core`)
+
+Embedders get the same layer:
+
+- events: `OUTBOUND_EVENTS`, `OUTBOUND_EVENT_TYPES`, `OUTBOUND_CONTRACT_VERSION`,
+  `outboundEventId`, `ORPHANED_RUN_ERROR`
+- emit: `createOutboundEmitter`
+- fanout: `fanoutEvent`, `createOutboundReconciler`, `isFanoutCandidate`,
+  `selectFanoutSubscriptions`, `matchGlob`, `isValidGlob`, `validateGlob`,
+  `OutboundGlobError`, `OUTBOUND_GLOB_RE`, `OUTBOUND_FANOUT_MAX_ATTEMPTS`,
+  `OUTBOUND_RECONCILE_INTERVAL_MS`, `OUTBOUND_RECONCILE_WINDOW_MS`,
+  `OUTBOUND_HISTORY_SCAN_LIMIT`
+- SSRF/validation: `OutboundError`, `RESERVED_HEADERS`, `createPinnedLookup`,
+  `formatIp`, `isLocalhostName`, `isPrivateIp`, `parseIpLiteral`, `postOutbound`,
+  `resolvePinnedAddress`, `validateOutboundSecret`,
+  `validateOutboundSubscription`, `validateOutboundUrl`
+- worker: `createOutboundWorker`, `deriveWebhookKey`, `signWebhookV1`,
+  `buildWebhookSignatureHeader`, `truncateResponseBody`, `outboundLeaseMs`,
+  `parseRetryAfterMs`, `resubmitOutboundDelivery`, `discardOutboundDelivery`,
+  `OUTBOUND_DEFAULT_CONCURRENCY`, `OUTBOUND_DEFAULT_PER_SUBSCRIPTION_CONCURRENCY`,
+  `OUTBOUND_DEFAULT_TICK_INTERVAL_MS`,
+  `OUTBOUND_DEFAULT_DELIVERY_MAX_LIFETIME_MS`, `OUTBOUND_RETRY_LADDER_MS`,
+  `OUTBOUND_MAX_ATTEMPTS`, `OUTBOUND_ATTEMPT_LOG_MAX`,
+  `OUTBOUND_ATTEMPT_LOG_BODY_ENTRIES`, `OUTBOUND_RESPONSE_BODY_MAX_BYTES`
+- lifecycle: `pauseOutboundSubscription`, `resumeOutboundSubscription`,
+  `disableOutboundSubscription`, `enableOutboundSubscription`,
+  `deleteOutboundSubscription`, `rotateOutboundSubscriptionSecret`
+- alerts presets: `toAlertPresetSubscriptions`, `syncAlertPresetSubscriptions`,
+  `alertsPresetMatcher`, `alertPresetSubId`, `legacyAlertsSignatureHeader`,
+  `ALERTS_PRESET_TYPES`, `ALERTS_SIGNATURE_HEADER`
+- tasks.json: `toOutboundSubscriptions`, `syncOutboundSubscriptions`,
+  `subscriptionIdFor`, `loadTasksJsonDocument`
+
+## Security checklist
+
+- Verify signatures over the raw body; reject timestamps outside your tolerance
+  (sched sends the attempt time); dedup on `webhook-id`.
+- Keep secrets in `${ENV}` in `tasks.json`; rotate through the API — the old
+  secret stays valid no more than 24 h.
+- Do not set `allowPrivate: true` for public destinations.
+- See [Security](https://schedjs.github.io/schedjs/security#outgoing-webhooks) for the full posture.
+
+
 # Tasks
 
 Tasks are defined in a `tasks.json` file — the **desired-state contract**. The daemon
@@ -919,10 +1590,12 @@ tasks are disabled.
 }
 ```
 
-The file has three top-level blocks: `tasks` (the definitions), optional `runners`
+The file has the top-level blocks `tasks` (the definitions), optional `runners`
 (sandbox ceilings — the **first-run seed** of the runtime ceiling policy, see
-[Runtime ceiling policy](https://schedjs.github.io/schedjs/#runtime-ceiling-policy)) and optional `alerts`
-(platform-level status webhooks — see [Self-hosting → Status alerts](https://schedjs.github.io/schedjs/self-hosting#status-alerts)).
+[Runtime ceiling policy](https://schedjs.github.io/schedjs/#runtime-ceiling-policy)), optional `alerts`
+(platform-level status webhooks — see [Self-hosting → Status alerts](https://schedjs.github.io/schedjs/self-hosting#status-alerts))
+and optional `subscriptions` (file-managed outgoing webhook subscriptions — see
+[Outgoing subscriptions](https://schedjs.github.io/schedjs/#outgoing-subscriptions-subscriptions)).
 A programmatic `createDaemon({ alerts })` option overrides the file's `alerts` block.
 
 ### Per-task alert routing
@@ -966,6 +1639,13 @@ The root `alerts` block is the **channel + defaults** for the whole daemon. A ta
 - Malformed `alerts` (bad status, non-boolean `onMissed`/`onSyncFailed`, `onStreak`
   that is not an integer ≥ 1, webhook without a string `url`) fails at load, not on
   runs — in the root block and in a per-task block alike.
+- **Delivery** — alerts are durable outgoing webhook preset subscriptions
+  (`preset: 'alerts'`): the root `alerts` block becomes the `alerts` preset, a task
+  with its own `alerts.webhook` becomes `alerts:<sha256(taskName)[:16]>`. They are
+  file-managed (`409 file-managed` for API mutations), retry 10 times over up to
+  96 h, keep a delivery journal/DLQ with resubmit/discard, and send the legacy
+  `X-Sched-Signature-256` header when `alerts.webhook.secret` is configured. See
+  [Outgoing webhooks → Alerts preset](https://schedjs.github.io/schedjs/outbound-webhooks#alerts-preset-subscriptions).
 
 ## Priority, retry and the run deadline
 
@@ -1318,6 +1998,52 @@ sync clears its own flag while an operator disable stays; runtime webhooks are n
 touched. Order on sync: removed webhooks are marked first, then `${ENV}` is resolved
 for the present ones only — a removed webhook whose env var is gone never breaks sync.
 
+## Outgoing subscriptions (`subscriptions[]`)
+
+A top-level `subscriptions[]` block declares **file-managed outgoing webhook
+subscriptions** — sched signs and POSTs matching events to `url`:
+
+```json
+{
+  "tasks": [{ "name": "nightly-backup", "runner": "http", "config": { "url": "http://worker:3000/backup" } }],
+  "subscriptions": [
+    {
+      "dedupKey": "ops-events",
+      "url": "https://hooks.example.com/sched",
+      "secret": "${SCHED_OUTBOUND_SECRET}",
+      "types": ["run.failed", "run.succeeded"],
+      "taskNames": ["nightly-*"],
+      "externalIds": null,
+      "headers": { "X-Team": "${TEAM_TOKEN}" },
+      "allowPrivate": false,
+      "timeoutMs": 5000,
+      "paused": false
+    }
+  ]
+}
+```
+
+| Field                                 | Notes                                                                                                                                         |
+| ------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `dedupKey`                            | required, trimmed, unique in the file; `alerts` and `alerts:*` are reserved (`reserved-dedup-key`); id derived: `sub_<sha256(dedupKey)[:24]>` |
+| `url`, `secret`, `types`              | required; `types` is a non-empty list of the 12 event types; validation codes as in the admin API                                             |
+| `taskNames`, `externalIds`            | optional glob arrays (`*`, case-sensitive, `[A-Za-z0-9_.:-]`); null/omitted = all                                                             |
+| `headers`                             | optional `{ name: value }`; reserved headers rejected (`invalid-header`)                                                                      |
+| `allowPrivate`, `timeoutMs`, `paused` | optional; `timeoutMs` integer in `1000..60000`                                                                                                |
+
+The whole list is validated eagerly — any error fails the file load (`outbound subscription <id>: …`). `${ENV}` placeholders are substituted **only** in
+`secret` and header values on the file-load path; a missing variable fails fast
+with `outbound subscription <id>: missing env <NAME>`.
+
+Sync semantics: entries upsert by id (preserving `createdAt`, `previousSecret`,
+`lastDeliveredAt`) and are `fileManaged: true` (API mutations → `409 file-managed`). A removed entry is disabled with `disabledBy: 'sync'` and its
+pending deliveries are cancelled; a returned entry clears the sync disable and
+sets `enabledAt = now`. Operator-disabled rows stay disabled; an `auto`/`gone`
+disabled row is re-enabled when `url` or `secret` changes. A `secret` change
+rotates the secret (old valid 24 h; one CAS retry, then logged and skipped).
+Runtime subscriptions are never touched. Full delivery semantics:
+[Outgoing webhooks](https://schedjs.github.io/schedjs/outbound-webhooks).
+
 ## Pause — two levels (AND semantics)
 
 Pause exists on **both** the task and the schedule. A schedule-fired run fires iff
@@ -1441,7 +2167,15 @@ unknown fields and returns typed reasons (`schema` | `field` | `runner` |
   `invalid`).
 
 
-# Incoming webhooks
+# Webhooks — incoming and outgoing
+
+sched has two webhook directions that share the delivery-journal vocabulary
+but nothing else:
+
+| Direction    | Who calls whom                                                                                                   | Page                                                                     |
+| ------------ | ---------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| **Incoming** | an external provider (GitHub, Stripe, Telegram, your service) POSTs to sched's ingress listener and fires a task | this page                                                                |
+| **Outgoing** | sched emits run/schedule/queue events and signed POSTs them to your HTTPS endpoint, with retries and a DLQ       | [Outgoing webhooks](https://schedjs.github.io/schedjs/outbound-webhooks) |
 
 Incoming webhooks let an external event (a GitHub push, a Stripe payment, a
 Telegram update, or your own service) fire a sched task. Each accepted delivery
@@ -1594,6 +2328,14 @@ surfaces built on it).
 - The ingress listener is separate from the admin API — do not expose the admin
   port publicly to compensate.
 - See [Security](https://schedjs.github.io/schedjs/security) for the full posture.
+
+## Outgoing webhooks
+
+Pushing sched events to your endpoints (12 event types, Standard Webhooks
+signatures, retries, DLQ, `subscriptions[]` in `tasks.json`) is covered on the
+[Outgoing webhooks](https://schedjs.github.io/schedjs/outbound-webhooks) page. The two layers are independent:
+incoming needs `--ingress-port`, outgoing needs no listener — only the
+destination URL.
 
 
 # Runs
@@ -3148,6 +3890,24 @@ placeholder `$1..$n`, upsert `ON CONFLICT … DO UPDATE SET … EXCLUDED`. The
 contract suite runs against Postgres 16 the same way it runs against SQLite,
 MySQL/MariaDB and Mongo.
 
+## Schema v17 — outbound webhooks
+
+Migration v17 adds the outbound-webhook tables from the storage contract:
+`outbound_subscriptions`, `outbound_events`, `outbound_deliveries`, plus their
+nine indexes (`idx_outbound_subs_dedup` unique on `dedup_key`,
+`idx_outbound_events_type_at`, `idx_outbound_events_at`,
+`idx_outbound_events_fanout`, `idx_outbound_del_sub_at`,
+`idx_outbound_del_claim`, `idx_outbound_del_lease`, `idx_outbound_del_event`,
+`idx_outbound_del_event_sub` unique on `(event_id, subscription_id)`).
+Timestamps on those tables are epoch milliseconds (`BIGINT`), the same
+convention as every other table here — millisecond precision, not
+`timestamptz(3)`. `paused`/`disabled`/`allow_private`/`file_managed`/`fanout_done`
+are native `BOOLEAN`; `attempt_log` and the `*_json` columns are `TEXT`.
+The migration is idempotent (`IF NOT EXISTS` everywhere), re-open is a no-op,
+and the three tables carry the same `scope` seam column as the rest of the
+schema. Case-sensitive comparisons (`secret`, `lease_token`, `type`) use
+`COLLATE "C"` so the behaviour matches MySQL's `BINARY` compares.
+
 ## Known gotchas
 
 - `pg` returns `BIGINT` columns as **strings** — the adapter converts explicitly
@@ -3175,6 +3935,23 @@ const storage = await createMongoStorage(client.db('sched'));
 ```
 
 Use when history must be shared (multi-replica, HA behind a queue).
+
+## Outbound webhooks (task:6069)
+
+Three collections hold the outbound-webhook layer (documents use the record
+field names verbatim, dates are native BSON dates, same as every other
+collection here):
+
+| Collection (default)           | Indexes                                                                                                                                                                                                                                                                                                                    |
+| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `sched_outbound_subscriptions` | `idx_outbound_subs_id` (unique `id`), `idx_outbound_subs_dedup` (unique `dedupKey`, partial: string only — many `null` dedup keys are allowed)                                                                                                                                                                             |
+| `sched_outbound_events`        | `idx_outbound_events_id` (unique `id`), `idx_outbound_events_type_at` (`type, occurredAt:-1`), `idx_outbound_events_at` (`occurredAt:-1`), `idx_outbound_events_fanout` (`fanoutDone`)                                                                                                                                     |
+| `sched_outbound_deliveries`    | `idx_outbound_del_id` (unique `id`), `idx_outbound_del_sub_at` (`subscriptionId, createdAt:-1`), `idx_outbound_del_claim` (`status, nextAttemptAt, createdAt, id`), `idx_outbound_del_lease` (`status, leaseUntil`), `idx_outbound_del_event` (`eventId`), `idx_outbound_del_event_sub` (unique `eventId, subscriptionId`) |
+
+All of them are created on every open (idempotent `createIndexes`), exactly
+like the other collections — mongo still has no schema version. Collection
+names are overridable via `collections.outboundSubscriptions` /
+`outboundEvents` / `outboundDeliveries`.
 
 ## Known gotchas
 
@@ -3333,7 +4110,27 @@ method. The same code lives in `packages/core/test/helpers/memory-storage.ts`:
 
 ```ts
 import { assertApiKeyInvariant } from '../../src/storage.js';
-import type { CompleteResult, RunFinish, RunUpdate, ScheduleListFilter, Storage } from '../../src/storage.js';
+import type {
+  CancelPendingOutboundDeliveriesRequest,
+  ClaimOutboundDeliveriesRequest,
+  CompleteResult,
+  OutboundDeliveryCas,
+  OutboundDeliveryListFilter,
+  OutboundDeliveryListResult,
+  OutboundEventCas,
+  OutboundEventListFilter,
+  OutboundEventListResult,
+  OutboundSecretRotation,
+  OutboundSubscriptionCas,
+  OutboundStats,
+  ClaimedOutboundDelivery,
+  PruneOutboundFilter,
+  PruneOutboundResult,
+  RunFinish,
+  RunUpdate,
+  ScheduleListFilter,
+  Storage,
+} from '../../src/storage.js';
 import type {
   ApiKeyLookup,
   ApiKeyRecord,
@@ -3354,12 +4151,57 @@ import type {
   TriggerToken,
   UserRecord,
   WebhookRecord,
+  OutboundSubscriptionRecord,
+  OutboundEventRecord,
+  OutboundDeliveryRecord,
 } from '../../src/types.js';
 
 const TERMINAL_DELIVERY = new Set(['dispatched', 'filtered', 'rejected', 'skipped', 'failed']);
 
 function deliveryKey(webhookId: string, deliveryId: string): string {
   return `${webhookId}\u0000${deliveryId}`;
+}
+
+
+/** Binary id order (matches SQL collation, unlike localeCompare). */
+function compareIds(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/** Keyset cursor: base64url JSON — events {a: occurredAt ISO, i: id}, deliveries {c: createdAt ISO, i: id}. */
+function encodeOutboundCursor(payload: { a?: string; c?: string; i: string }): string {
+  return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+}
+
+function decodeOutboundCursor(cursor: string): { a?: string; c?: string; i: string } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
+  } catch {
+    throw new Error('invalid-cursor');
+  }
+  if (typeof parsed !== 'object' || parsed === null) throw new Error('invalid-cursor');
+  const { a, c, i } = parsed as { a?: unknown; c?: unknown; i?: unknown };
+  if (typeof i !== 'string') throw new Error('invalid-cursor');
+  if (a !== undefined && typeof a !== 'string') throw new Error('invalid-cursor');
+  if (c !== undefined && typeof c !== 'string') throw new Error('invalid-cursor');
+  return { ...(a === undefined ? {} : { a }), ...(c === undefined ? {} : { c }), i };
+}
+
+/** Clamp a list limit: 1..200, default 50 (non-finite input falls back to the default). */
+function clampOutboundLimit(limit: number | undefined): number {
+  const raw = Math.trunc(limit ?? 50);
+  return Math.min(200, Math.max(1, Number.isFinite(raw) ? raw : 50));
+}
+
+/** Copy defined patch keys over a base record (undefined = leave alone). */
+function applyOutboundPatch<T extends object>(base: T, patch: Partial<T>): T {
+  const next = { ...base };
+  for (const key of Object.keys(patch) as Array<keyof T>) {
+    const value = patch[key];
+    if (value !== undefined) next[key] = value as T[keyof T];
+  }
+  return next;
 }
 
 /** Legacy TriggerToken view of an api_keys row with scope=trigger (requirements:211). */
@@ -3407,6 +4249,9 @@ export class MemoryStorage implements Storage {
   sources = new Map<string, SourceRecord>();
   sourceDrifts = new Map<string, SourceTaskDriftRecord>();
   sourceTokens = new Map<string, SourceTokenRecord>();
+  outboundSubscriptions = new Map<string, OutboundSubscriptionRecord>();
+  outboundEvents = new Map<string, OutboundEventRecord>();
+  outboundDeliveries = new Map<string, OutboundDeliveryRecord>();
   private auditSeq = 0;
 
   async upsertTask(task: TaskRecord): Promise<void> {
@@ -3635,14 +4480,14 @@ export class MemoryStorage implements Storage {
   }
 
   async listRuns(
-    filter: { taskName?: string; status?: string; scheduleId?: string; since?: Date; until?: Date; runner?: string; limit?: number; offset?: number } = {},
+    filter: { taskName?: string; status?: string; scheduleId?: string; since?: Date; until?: Date; runner?: string; retryOf?: string; limit?: number; offset?: number } = {},
   ): Promise<RunRecord[]> {
     const list = this.filterRuns(filter);
     return list.slice(filter.offset ?? 0, (filter.offset ?? 0) + (filter.limit ?? 100));
   }
 
   async countRuns(
-    filter: { taskName?: string; status?: string; scheduleId?: string; since?: Date; until?: Date; runner?: string; limit?: number; offset?: number } = {},
+    filter: { taskName?: string; status?: string; scheduleId?: string; since?: Date; until?: Date; runner?: string; retryOf?: string; limit?: number; offset?: number } = {},
   ): Promise<number> {
     return this.filterRuns(filter).length;
   }
@@ -3654,12 +4499,14 @@ export class MemoryStorage implements Storage {
     since?: Date;
     until?: Date;
     runner?: string;
+    retryOf?: string;
   }): RunRecord[] {
     let list = [...this.runs.values()];
     if (filter.taskName !== undefined) list = list.filter((r) => r.taskName === filter.taskName);
     if (filter.status !== undefined) list = list.filter((r) => r.status === filter.status);
     if (filter.scheduleId !== undefined) list = list.filter((r) => r.scheduleId === filter.scheduleId);
     if (filter.runner !== undefined) list = list.filter((r) => r.runner === filter.runner);
+    if (filter.retryOf !== undefined) list = list.filter((r) => r.retryOf === filter.retryOf);
     // Start-time window, both bounds inclusive — anchored on startedAt, like the sort.
     const since = filter.since?.getTime();
     const until = filter.until?.getTime();
@@ -4108,6 +4955,338 @@ export class MemoryStorage implements Storage {
   async deleteSourceTaskDrift(sourceId: string, taskName: string, digest: string): Promise<void> {
     this.sourceDrifts.delete(this.driftKey(sourceId, taskName, digest));
   }
+
+  // --- outbound webhooks (intent:90, requirements:265; brainstorm:303 §23 C2) ---
+  async upsertOutboundSubscription(subscription: OutboundSubscriptionRecord): Promise<{ created: boolean }> {
+    const created = !this.outboundSubscriptions.has(subscription.id);
+    this.outboundSubscriptions.set(subscription.id, structuredClone(subscription));
+    return { created };
+  }
+
+  async getOutboundSubscription(id: string): Promise<OutboundSubscriptionRecord | null> {
+    const row = this.outboundSubscriptions.get(id);
+    return row ? structuredClone(row) : null;
+  }
+
+  async listOutboundSubscriptions(): Promise<OutboundSubscriptionRecord[]> {
+    return [...this.outboundSubscriptions.values()]
+      .sort((a, b) => compareIds(a.id, b.id))
+      .map((row) => structuredClone(row));
+  }
+
+  async deleteOutboundSubscription(id: string): Promise<boolean> {
+    return this.outboundSubscriptions.delete(id);
+  }
+
+  async updateOutboundSubscription(id: string, cas: OutboundSubscriptionCas): Promise<boolean> {
+    const cur = this.outboundSubscriptions.get(id);
+    if (!cur) return false;
+    const expect = cas.expect ?? {};
+    if (expect.disabled !== undefined && cur.disabled !== expect.disabled) return false;
+    if (expect.disabledBy !== undefined && cur.disabledBy !== expect.disabledBy) return false;
+    if (expect.secret !== undefined && cur.secret !== expect.secret) return false;
+    // id/createdAt are immutable even if a caller sneaks them into the patch
+    const next = { ...applyOutboundPatch(cur, cas.patch), id: cur.id, createdAt: cur.createdAt };
+    this.outboundSubscriptions.set(id, structuredClone(next));
+    return true;
+  }
+
+  async rotateOutboundSecret(id: string, rotation: OutboundSecretRotation): Promise<boolean> {
+    const cur = this.outboundSubscriptions.get(id);
+    if (!cur || cur.secret !== rotation.expectSecret) return false;
+    this.outboundSubscriptions.set(
+      id,
+      structuredClone({
+        ...cur,
+        secret: rotation.newSecret,
+        previousSecret: rotation.previousSecret,
+        previousSecretExpiresAt: rotation.previousSecretExpiresAt,
+        updatedAt: rotation.updatedAt,
+      }),
+    );
+    return true;
+  }
+
+  async appendOutboundEvent(event: OutboundEventRecord): Promise<{ created: boolean }> {
+    if (this.outboundEvents.has(event.id)) return { created: false };
+    this.outboundEvents.set(event.id, structuredClone(event));
+    return { created: true };
+  }
+
+  async updateOutboundEvent(id: string, cas: OutboundEventCas): Promise<boolean> {
+    const cur = this.outboundEvents.get(id);
+    if (!cur) return false;
+    if (cas.expect.fanoutDone !== undefined && cur.fanoutDone !== cas.expect.fanoutDone) return false;
+    if (cas.expect.fanoutAttempts !== undefined && cur.fanoutAttempts !== cas.expect.fanoutAttempts) return false;
+    const next = { ...cur };
+    if (cas.patch.fanoutDone !== undefined) next.fanoutDone = cas.patch.fanoutDone;
+    if (cas.patch.fanoutAttempts !== undefined) next.fanoutAttempts = cas.patch.fanoutAttempts;
+    this.outboundEvents.set(id, structuredClone(next));
+    return true;
+  }
+
+  async getOutboundEvent(id: string): Promise<OutboundEventRecord | null> {
+    const row = this.outboundEvents.get(id);
+    return row ? structuredClone(row) : null;
+  }
+
+  async listOutboundEvents(filter: OutboundEventListFilter = {}): Promise<OutboundEventListResult> {
+    const limit = clampOutboundLimit(filter.limit);
+    const since = filter.since?.getTime();
+    const until = filter.until?.getTime();
+    let rows = [...this.outboundEvents.values()].filter(
+      (e) =>
+        (filter.type === undefined || e.type === filter.type) &&
+        (filter.taskName === undefined || e.taskName === filter.taskName) &&
+        (filter.scheduleId === undefined || e.scheduleId === filter.scheduleId) &&
+        (since === undefined || e.occurredAt.getTime() >= since) &&
+        (until === undefined || e.occurredAt.getTime() < until),
+    );
+    rows.sort(
+      (a, b) => b.occurredAt.getTime() - a.occurredAt.getTime() || compareIds(b.id, a.id),
+    );
+    if (filter.cursor !== undefined) {
+      const { a, i } = decodeOutboundCursor(filter.cursor);
+      if (a === undefined) throw new Error('invalid-cursor');
+      const aMs = Date.parse(a);
+      if (!Number.isFinite(aMs)) throw new Error('invalid-cursor');
+      // keyset strictly after the cursor in (occurredAt DESC, id DESC) order
+      rows = rows.filter(
+        (e) => e.occurredAt.getTime() < aMs || (e.occurredAt.getTime() === aMs && compareIds(e.id, i) < 0),
+      );
+    }
+    const page = rows.slice(0, limit);
+    const hasMore = rows.length > limit;
+    const last = page[page.length - 1];
+    return {
+      items: page.map((row) => structuredClone(row)),
+      nextCursor: hasMore && last ? encodeOutboundCursor({ a: last.occurredAt.toISOString(), i: last.id }) : null,
+    };
+  }
+
+  async createOutboundDelivery(delivery: OutboundDeliveryRecord): Promise<{ created: boolean }> {
+    if (this.outboundDeliveries.has(delivery.id)) return { created: false };
+    for (const row of this.outboundDeliveries.values()) {
+      if (row.eventId === delivery.eventId && row.subscriptionId === delivery.subscriptionId) {
+        return { created: false };
+      }
+    }
+    this.outboundDeliveries.set(delivery.id, structuredClone(delivery));
+    return { created: true };
+  }
+
+  async getOutboundDelivery(id: string): Promise<OutboundDeliveryRecord | null> {
+    const row = this.outboundDeliveries.get(id);
+    return row ? structuredClone(row) : null;
+  }
+
+  async listOutboundDeliveries(filter: OutboundDeliveryListFilter = {}): Promise<OutboundDeliveryListResult> {
+    const limit = clampOutboundLimit(filter.limit);
+    let rows = [...this.outboundDeliveries.values()].filter((d) => {
+      if (filter.subscriptionId !== undefined && d.subscriptionId !== filter.subscriptionId) return false;
+      if (filter.status !== undefined && d.status !== filter.status) return false;
+      if (filter.eventId !== undefined && d.eventId !== filter.eventId) return false;
+      if (filter.eventType !== undefined) {
+        const event = this.outboundEvents.get(d.eventId);
+        if (!event || event.type !== filter.eventType) return false;
+      }
+      return true;
+    });
+    rows.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime() || compareIds(b.id, a.id));
+    if (filter.cursor !== undefined) {
+      const { c, i } = decodeOutboundCursor(filter.cursor);
+      if (c === undefined) throw new Error('invalid-cursor');
+      const cMs = Date.parse(c);
+      if (!Number.isFinite(cMs)) throw new Error('invalid-cursor');
+      rows = rows.filter(
+        (d) => d.createdAt.getTime() < cMs || (d.createdAt.getTime() === cMs && compareIds(d.id, i) < 0),
+      );
+    }
+    const page = rows.slice(0, limit);
+    const hasMore = rows.length > limit;
+    const last = page[page.length - 1];
+    return {
+      items: page.map((row) => structuredClone(row)),
+      nextCursor: hasMore && last ? encodeOutboundCursor({ c: last.createdAt.toISOString(), i: last.id }) : null,
+    };
+  }
+
+  async updateOutboundDelivery(id: string, cas: OutboundDeliveryCas): Promise<boolean> {
+    const cur = this.outboundDeliveries.get(id);
+    if (!cur) return false;
+    if (cas.expect.status !== undefined && cur.status !== cas.expect.status) return false;
+    if (cas.expect.leaseToken !== undefined && cur.leaseToken !== cas.expect.leaseToken) return false;
+    const next = {
+      ...applyOutboundPatch(cur, cas.patch),
+      id: cur.id,
+      eventId: cur.eventId,
+      subscriptionId: cur.subscriptionId,
+      createdAt: cur.createdAt,
+    };
+    this.outboundDeliveries.set(id, structuredClone(next));
+    return true;
+  }
+
+  async claimOutboundDeliveries(request: ClaimOutboundDeliveriesRequest): Promise<ClaimedOutboundDelivery[]> {
+    const { now, limit, perSubscriptionLimit, leaseToken, leaseMs } = request;
+    if (limit <= 0) return [];
+    const nowMs = now.getTime();
+    const isDue = (d: OutboundDeliveryRecord): boolean =>
+      (d.status === 'pending' && d.nextAttemptAt.getTime() <= nowMs) ||
+      (d.status === 'inflight' && d.leaseUntil !== null && d.leaseUntil.getTime() < nowMs);
+
+    const candidates = [...this.outboundDeliveries.values()].filter((d) => {
+      const sub = this.outboundSubscriptions.get(d.subscriptionId);
+      if (sub?.paused === true) return false;
+      return isDue(d);
+    });
+    const isExempt = (d: OutboundDeliveryRecord): boolean => {
+      const sub = this.outboundSubscriptions.get(d.subscriptionId);
+      return sub === undefined || sub.disabled;
+    };
+    candidates.sort(
+      (a, b) =>
+        Number(isExempt(b)) - Number(isExempt(a)) ||
+        a.nextAttemptAt.getTime() - b.nextAttemptAt.getTime() ||
+        a.createdAt.getTime() - b.createdAt.getTime() ||
+        compareIds(a.id, b.id),
+    );
+
+    // perSubscriptionLimit counts inflight rows of the subscription in the snapshot before taking
+    const inflightBySub = new Map<string, number>();
+    for (const d of this.outboundDeliveries.values()) {
+      if (d.status === 'inflight') {
+        inflightBySub.set(d.subscriptionId, (inflightBySub.get(d.subscriptionId) ?? 0) + 1);
+      }
+    }
+    const newTaken = new Map<string, number>();
+    const selected: OutboundDeliveryRecord[] = [];
+    for (const d of candidates) {
+      if (selected.length >= limit) break;
+      if (isExempt(d)) {
+        selected.push(d); // exempt from the per-subscription cap
+        continue;
+      }
+      if (d.status === 'inflight') {
+        // reclaim keeps its own inflight slot: it is already counted in inflightBySub, so it
+        // neither consumes a new slot nor gets blocked by the cap (no stuck leases)
+        selected.push(d);
+        continue;
+      }
+      const taken = newTaken.get(d.subscriptionId) ?? 0;
+      const cap = Math.max(0, perSubscriptionLimit - (inflightBySub.get(d.subscriptionId) ?? 0));
+      if (taken >= cap) continue;
+      newTaken.set(d.subscriptionId, taken + 1);
+      selected.push(d);
+    }
+
+    const claimed: ClaimedOutboundDelivery[] = [];
+    for (const candidate of selected) {
+      const cur = this.outboundDeliveries.get(candidate.id);
+      if (!cur || !isDue(cur)) continue; // CAS: the snapshot row stopped matching
+      const reclaim = cur.status === 'inflight';
+      const next: OutboundDeliveryRecord = {
+        ...cur,
+        status: 'inflight',
+        attempts: cur.attempts + 1,
+        leaseToken,
+        leaseUntil: new Date(nowMs + leaseMs),
+      };
+      if (reclaim) {
+        const seq = cur.attemptLogSeq + 1;
+        next.attemptLogSeq = seq;
+        next.attemptLog = [
+          ...cur.attemptLog,
+          { n: seq, at: now, statusCode: null, durationMs: null, error: 'lease-expired', responseBody: null },
+        ];
+      }
+      this.outboundDeliveries.set(cur.id, structuredClone(next));
+      const sub = this.outboundSubscriptions.get(cur.subscriptionId);
+      const resolvedTimeoutMs = sub?.timeoutMs ?? 15000;
+      claimed.push({ ...structuredClone(next), resolvedTimeoutMs });
+    }
+    return claimed;
+  }
+
+  async cancelPendingOutboundDeliveries(request: CancelPendingOutboundDeliveriesRequest): Promise<number> {
+    let count = 0;
+    for (const [id, cur] of this.outboundDeliveries) {
+      if (cur.subscriptionId !== request.subscriptionId || cur.status !== 'pending') continue;
+      this.outboundDeliveries.set(
+        id,
+        structuredClone({
+          ...cur,
+          status: 'cancelled',
+          reason: request.reason,
+          finishedAt: request.now,
+          leaseToken: null,
+          leaseUntil: null,
+        }),
+      );
+      count += 1;
+    }
+    return count;
+  }
+
+  async outboundStats(): Promise<OutboundStats> {
+    let pending = 0;
+    let inflight = 0;
+    let dead = 0;
+    let oldestPendingAt: Date | null = null;
+    let oldestDeadAt: Date | null = null;
+    const deadBySubscription: Record<string, number> = {};
+    for (const d of this.outboundDeliveries.values()) {
+      if (d.status === 'pending') {
+        pending += 1;
+        if (oldestPendingAt === null || d.createdAt.getTime() < oldestPendingAt.getTime()) oldestPendingAt = d.createdAt;
+      } else if (d.status === 'inflight') {
+        inflight += 1;
+      } else if (d.status === 'dead') {
+        dead += 1;
+        deadBySubscription[d.subscriptionId] = (deadBySubscription[d.subscriptionId] ?? 0) + 1;
+        // oldestDeadAt is the oldest terminal transition (finished_at); a dead row without one is ignored
+        if (d.finishedAt !== null && (oldestDeadAt === null || d.finishedAt.getTime() < oldestDeadAt.getTime())) {
+          oldestDeadAt = d.finishedAt;
+        }
+      }
+    }
+    return {
+      pending,
+      inflight,
+      dead,
+      oldestPendingAt,
+      oldestDeadAt,
+      subscriptions: this.outboundSubscriptions.size,
+      deadBySubscription,
+    };
+  }
+
+  async pruneOutbound(filter: PruneOutboundFilter): Promise<PruneOutboundResult> {
+    let deliveries = 0;
+    let events = 0;
+    const terminal = new Set(['delivered', 'cancelled', 'discarded']);
+    for (const [id, d] of this.outboundDeliveries) {
+      if (!terminal.has(d.status)) continue;
+      if (d.finishedAt === null || d.finishedAt.getTime() >= filter.deliveriesBefore.getTime()) continue;
+      this.outboundDeliveries.delete(id);
+      deliveries += 1;
+    }
+    for (const [id, e] of this.outboundEvents) {
+      if (e.createdAt.getTime() >= filter.eventsBefore.getTime()) continue;
+      if (!e.fanoutDone) continue;
+      let hasDelivery = false;
+      for (const d of this.outboundDeliveries.values()) {
+        if (d.eventId === id) {
+          hasDelivery = true;
+          break;
+        }
+      }
+      if (hasDelivery) continue;
+      this.outboundEvents.delete(id);
+      events += 1;
+    }
+    return { deliveries, events };
+  }
 }
 ```
 
@@ -4546,11 +5725,11 @@ own task (403 on any other path/task, 404 when the task is missing, 401 for
 expired/revoked/unknown); paused/disabled own task -> 403. Unknown route with
 valid credentials -> 404; without credentials -> 401.
 
-| Minimum role | Routes                                                                                                                                                                                       |
-| ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| viewer       | `GET /queue`, `/runs*`, `/schedules*`, `/tasks*`, `/sources*`, `/deliveries`, `/webhooks*`, `/policy`                                                                                        |
-| operator     | mutations of queue/runs/schedules/tasks/sources (`POST`/`PATCH`/`PUT`/`DELETE`, actions pause/resume/retry/cancel/refresh/drift/pin)                                                         |
-| admin        | `/secrets*`, `PUT /policy`, `DELETE /sources/{id}/purge`, source push tokens `/sources/{id}/tokens`, `/webhooks` CRUD + actions, `/tokens*`, `/keys*`, `/users*`, `/sessions/{id}`, `/audit` |
+| Minimum role | Routes                                                                                                                                                                                                                                                                |
+| ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| viewer       | `GET /queue`, `/runs*`, `/schedules*`, `/tasks*`, `/sources*`, `/deliveries`, `/webhooks*`, `/outbound/*`, `/policy`                                                                                                                                                  |
+| operator     | mutations of queue/runs/schedules/tasks/sources (`POST`/`PATCH`/`PUT`/`DELETE`, actions pause/resume/retry/cancel/refresh/drift/pin), outbound subscription mutations and delivery resubmit/discard (`/outbound/subscriptions*`, \`/outbound/deliveries/\:id/resubmit |
+| admin        | `/secrets*`, `PUT /policy`, `DELETE /sources/{id}/purge`, source push tokens `/sources/{id}/tokens`, `/webhooks` CRUD + actions, `/tokens*`, `/keys*`, `/users*`, `/sessions/{id}`, `/audit`                                                                          |
 
 **CSRF (cookie-auth only):** every mutating method (`POST`/`PUT`/`PATCH`/`DELETE`)
 must carry `Origin` equal to the request's `scheme://host` — missing, `null` or a
@@ -4978,6 +6157,55 @@ Derived slots live in the schedule table as `wh:<webhookId>:<deliveryId>`, are
 `fileManaged: false` (sync never disables them) and are retired only on terminal
 completion / skip branches / webhook delete (at-least-once on crash).
 
+## Outbound webhooks
+
+Outgoing webhooks: subscriptions, captured events and the delivery journal
+(concept, signatures, retries and DLQ — [Outgoing webhooks](https://schedjs.github.io/schedjs/outbound-webhooks)).
+All routes sit under admin-auth: `GET` viewer+, mutations operator+ (a trigger
+key gets `403` everywhere here). Secret values are **write-only** — plaintext
+appears only in the create and rotate responses; every view exposes `hasSecret`
+and `previousSecretExpiresAt`, and `headers` carries header names only.
+
+| Route                                      | Description                                                                                                                                                                                                                                                                                                                                                           |
+| ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /outbound/event-types`                | `{ types: [{ type, contractVersion, description }] }` — the 12 event types                                                                                                                                                                                                                                                                                            |
+| `GET /outbound/stats`                      | `{ pending, inflight, dead, oldestPendingAt, oldestDeadAt, subscriptions, deadBySubscription }`                                                                                                                                                                                                                                                                       |
+| `GET /outbound/subscriptions`              | `{ subscriptions: SubscriptionView[] }`                                                                                                                                                                                                                                                                                                                               |
+| `POST /outbound/subscriptions`             | create a runtime subscription; body `{ url, types, taskNames?, externalIds?, headers?, allowPrivate?, timeoutMs?, paused?, secret? }` (unknown fields → `400 bad-request`); `201 { subscription, secret }` — the secret is shown once; validation codes `422 invalid-url` / `invalid-type` / `invalid-glob` / `invalid-timeout` / `invalid-header` / `invalid-secret` |
+| `GET /outbound/subscriptions/:id`          | one subscription `{ subscription }`; missing → `404 not-found`                                                                                                                                                                                                                                                                                                        |
+| `PATCH /outbound/subscriptions/:id`        | partial merge of the create fields **except** `secret` (unknown or immutable fields, including `secret`, → `400 bad-request`; `allowPrivate`/`paused` must be boolean → `400`); file-managed → `409 file-managed`; `{ subscription }`                                                                                                                                 |
+| `DELETE /outbound/subscriptions/:id`       | cancel pending deliveries (`subscription-deleted`), remove the row, keep history; `{ deleted: true, cancelledDeliveries }`; file-managed → `409 file-managed`; missing → `404 not-found`                                                                                                                                                                              |
+| `POST /outbound/subscriptions/:id/pause`   | freeze pending deliveries → `{ subscription }`; missing → `404 not-found`; file-managed → `409 file-managed`                                                                                                                                                                                                                                                          |
+| `POST /outbound/subscriptions/:id/resume`  | unfreeze and stagger overdue pending rows → `{ subscription }`; same errors as pause                                                                                                                                                                                                                                                                                  |
+| `POST /outbound/subscriptions/:id/disable` | operator disable + cancel pending (no event) → `{ subscription }`; same errors as pause                                                                                                                                                                                                                                                                               |
+| `POST /outbound/subscriptions/:id/enable`  | idempotent enable (`enabledAt = now`) → `{ subscription }`; same errors as pause                                                                                                                                                                                                                                                                                      |
+| `POST /outbound/subscriptions/:id/rotate`  | rotate the signing secret → `{ id, secret, previousSecretExpiresAt }` (old secret valid 24 h); file-managed → `409 file-managed`; lost race → `409 rotate-conflict`; missing → `404 not-found`                                                                                                                                                                        |
+| `GET /outbound/events`                     | filters `type`, `taskName`, `scheduleId`, `since`, `until`, `limit` (1..200, default 50), `cursor` — bad limit or non-ISO `since`/`until` → `400 bad-request`, cursor from another endpoint → `422 invalid-cursor`; unknown query parameters are ignored → `{ events: EventView[], nextCursor }`                                                                      |
+| `GET /outbound/events/:id`                 | one event `{ event }`; missing/pruned → `404 event-not-found`; bad id → `422 invalid-id`                                                                                                                                                                                                                                                                              |
+| `GET /outbound/deliveries`                 | filters `subscriptionId`, `status` (`pending|inflight|delivered|dead|cancelled|discarded`), `eventId`, `eventType`, `limit` (1..200), `cursor`; bad status/limit → `400 bad-request`, foreign cursor → `422 invalid-cursor` → `{ deliveries: DeliverySummary[], nextCursor }`                                                                                         |
+| `GET /outbound/deliveries/:id`             | `{ delivery }` — summary + `attemptLog` + `event: { id, type, occurredAt, payload }` or `null` when the event was pruned; missing → `404 delivery-not-found`                                                                                                                                                                                                          |
+| `POST /outbound/deliveries/:id/resubmit`   | resubmit a delivery → `{ delivery }`; missing → `404 delivery-not-found`; not `dead` (or `discarded`) → `409 delivery-not-resubmittable`; subscription deleted → `404 subscription-not-found`; subscription disabled → `409 subscription-inactive`                                                                                                                    |
+| `POST /outbound/deliveries/:id/discard`    | discard a `dead` delivery (terminal `discarded`) → `{ delivery }`; missing → `404 delivery-not-found`; not `dead` → `409 not-dead`                                                                                                                                                                                                                                    |
+
+Views: **SubscriptionView** omits `secret`, `previousSecret` and `presetConfig`
+and carries `headers: string[]` (fields per canon C13: `enabledAt` and
+`lastDeliveredAt` included); **EventView** adds `payload`, `fanoutDone`,
+`fanoutAttempts`; **DeliverySummary** omits
+`attemptLog` and the lease fields (`leaseToken`, `leaseUntil`) and carries
+`resubmitCount`; **DeliveryDetail** adds `attemptLog` and the event
+snapshot. `:id` must match `[A-Za-z0-9_.:-]{1,200}` (decoded) — otherwise
+`422 invalid-id`. Keyset cursors are endpoint-specific: an events cursor on the
+deliveries route (or a malformed cursor) → `422 invalid-cursor`. The `user-agent: sched/<version>` and `webhook-signature` headers described in [Outgoing
+webhooks](https://schedjs.github.io/schedjs/outbound-webhooks#signature-verification) are sent by the delivery
+worker to your receivers — the admin API responses do not carry them.
+
+Outbound error codes: `400 bad-request` (unknown field, bad limit/filter/date),
+`404 not-found` / `subscription-not-found` / `delivery-not-found` /
+`event-not-found`, `409 file-managed` / `delivery-not-resubmittable` /
+`subscription-inactive` / `not-dead` / `rotate-conflict`, `422 invalid-url` /
+`invalid-type` / `invalid-glob` / `invalid-timeout` / `invalid-header` /
+`invalid-secret` / `invalid-id` / `invalid-cursor` / `file-managed-create`.
+
 ## Trigger tokens
 
 `/tokens` is an alias of `/keys` fixed to `scope=trigger` (requirements:211):
@@ -5082,6 +6310,7 @@ until `previousSecretExpiresAt`.
 - `403 { "error": "csrf" }` — cookie-auth mutation without a same-origin `Origin`
 - `404` — unknown route, wrong method, or missing entity
 - `409 { "error": "last-admin" }` — disabling/demoting the last active admin
+- `409` outbound codes — `file-managed`, `delivery-not-resubmittable`, `subscription-inactive`, `not-dead`, `rotate-conflict` (see [Outbound webhooks](https://schedjs.github.io/schedjs/#outbound-webhooks))
 - `429 { "error": "too-many-requests", "retryAfter": N }` + `Retry-After` — login rate-limit
 - `500` — internal error with the message in `{ "error": "..." }`
 
@@ -5281,7 +6510,9 @@ at `/overview`, `/webhooks`, `/tokens` (standalone pages, not registry items).
   Running now, failures and source drift are `DataTable`s like every other
   list; the drift table links each source to `/sources/:id`.
   The screen refreshes every `?refresh=<ms>` interval while it is open.
-- **Webhooks** (`Access`) — `DataTable` of incoming webhooks (`GET /webhooks`:
+- **Webhooks** (`Access`) — two tabs, **Incoming | Outgoing** (`/webhooks` =
+  incoming, `/outbound/subscriptions`, `/outbound/deliveries`, `/outbound/events`
+  for outgoing). Incoming is a `DataTable` of incoming webhooks (`GET /webhooks`:
   `taskName` → `/webhooks/:id`, `provider`, paused/disabled/file-managed
   badges, `hasSecret`, priority, `dedupKey`, `previousSecretExpiresAt`,
   created). The detail page holds the mutations: pause/resume and
@@ -5298,6 +6529,21 @@ at `/overview`, `/webhooks`, `/tokens` (standalone pages, not registry items).
   in `tasks.json`) are read-only here. The create dialog `/webhooks/new` posts
   `POST /webhooks` (taskName, provider, write-only secret, optional
   priority/dedupKey).
+- **Outgoing webhooks** (`Webhooks → Outgoing`): **Subscriptions**
+  (`/outbound/subscriptions`) lists subscriptions with URL, types, state badges,
+  the dead counter from `/outbound/stats` (`deadBySubscription`, unknown ids
+  read `(deleted)`), last delivered time and secret state; the detail screen
+  edits and runs pause/resume, disable/enable, rotate (secret modal shown once)
+  and a two-step delete — `fileManaged` rows have no mutation controls. The
+  create form lists the types from `/outbound/event-types`, task-name and
+  external-id globs, `allowPrivate`, `timeoutMs` and write-only extra headers
+  (names shown, values replaceable). **Deliveries**
+  (`/outbound/deliveries`) filters by subscription, status and event type,
+  polls every 5 s, and the detail screen renders the event payload and
+  `attemptLog` as text (never HTML) with Resubmit/Discard for `dead` rows. The
+  **Events** journal lists captured events. **Overview** shows the DLQ counters
+  (`dead`, `oldestDeadAt`, `oldestPendingAt`) from `/outbound/stats`. Outgoing
+  screens refetch after every mutation.
 - **Tokens** (`Access`) — trigger tokens through the `/tokens` alias
   (`scope=trigger`, admin-only): `DataTable` of task, label, created, expires
   and state with a two-step revoke (`POST /tokens/{id}/revoke`). The create
@@ -5430,13 +6676,15 @@ Wave 2 items — shell primitives ported from the keyframery canon (MIT, React +
 
 Wave 2 blocks (data screens, React + Vue):
 
-| Item                                                                                 | What it does                                                                                                  |
-| ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------- |
-| [`queue-health`](https://schedjs.github.io/schedjs/docs/ui/queue-health)             | Queue panel: active/queued/concurrency, paused badge, progress, pause/resume callbacks                        |
-| [`runs-block`](https://schedjs.github.io/schedjs/docs/ui/runs-block)                 | Runs screen: status/task/runner/time filters, paging, bulk cancel/retry (≤100), two-step delete, auto-refresh |
-| [`schedule-form`](https://schedjs.github.io/schedjs/docs/ui/schedule-form)           | Cron form: validation, description, upcoming runs preview, submit                                             |
-| [`webhook-deliveries`](https://schedjs.github.io/schedjs/docs/ui/webhook-deliveries) | Delivery log: rows, status filter, paging, loading/empty/error states                                         |
-| [`tokens-list`](https://schedjs.github.io/schedjs/docs/ui/tokens-list)               | Trigger tokens: list, two-step revoke confirm, states                                                         |
+| Item                                                                                         | What it does                                                                                                       |
+| -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| [`queue-health`](https://schedjs.github.io/schedjs/docs/ui/queue-health)                     | Queue panel: active/queued/concurrency, paused badge, progress, pause/resume callbacks                             |
+| [`runs-block`](https://schedjs.github.io/schedjs/docs/ui/runs-block)                         | Runs screen: status/task/runner/time filters, paging, bulk cancel/retry (≤100), two-step delete, auto-refresh      |
+| [`schedule-form`](https://schedjs.github.io/schedjs/docs/ui/schedule-form)                   | Cron form: validation, description, upcoming runs preview, submit                                                  |
+| [`webhook-deliveries`](https://schedjs.github.io/schedjs/docs/ui/webhook-deliveries)         | Delivery log: rows, status filter, paging, loading/empty/error states                                              |
+| [`outbound-subscriptions`](https://schedjs.github.io/schedjs/docs/ui/outbound-subscriptions) | Outgoing webhook subscriptions: URL/types/state, dead counter, secret status, lifecycle actions, file-managed rows |
+| [`outbound-deliveries`](https://schedjs.github.io/schedjs/docs/ui/outbound-deliveries)       | Outgoing delivery log: subscription/status/event-type filters, detail with payload + attempt log, resubmit/discard |
+| [`tokens-list`](https://schedjs.github.io/schedjs/docs/ui/tokens-list)                       | Trigger tokens: list, two-step revoke confirm, states                                                              |
 
 The admin app (`apps/admin`) is composed only from these registry items — it
 never imports `@ui-sdk/*` or `@keyframery/*` directly (gate test).
@@ -5556,59 +6804,73 @@ on a shared connection. Unknown session ids are rejected with `404`.
 
 ## Tools
 
-| Tool                 | Args                                                                                                    | Description                                                                                                                                                                   |
-| -------------------- | ------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `list_tasks`         | —                                                                                                       | All tasks: name, runner, schedule, paused, next run                                                                                                                           |
-| `get_task`           | `name`                                                                                                  | One task, full config                                                                                                                                                         |
-| `list_schedules`     | —                                                                                                       | Schedules: taskName, schedule (cron/interval/once), tz, nextRunAt, lastRunAt, paused, disabled, disabledBy, effectiveStatus (`disabled` when the row or its task is disabled) |
-| `get_schedule`       | `scheduleId`                                                                                            | One schedule: rule, tz, data, effectiveStatus                                                                                                                                 |
-| `create_schedule`    | `taskName schedule tz?`                                                                                 | Create (or upsert by `dedupKey`) a schedule (mutation); `data` validated against the task `inputSchema`                                                                       |
-| `update_schedule`    | `scheduleId schedule? tz?`                                                                              | Edit a schedule in place (mutation, partial merge)                                                                                                                            |
-| `pause_schedule`     | `scheduleId`                                                                                            | Pause one schedule instance (mutation)                                                                                                                                        |
-| `resume_schedule`    | `scheduleId`                                                                                            | Resume a paused schedule (mutation)                                                                                                                                           |
-| `delete_schedule`    | `scheduleId`                                                                                            | Delete a schedule; runs keep history (mutation)                                                                                                                               |
-| `list_runs`          | `task? status? since? until? runner? limit? offset?`                                                    | Runs, newest first; filter by task/status/runner and the `startedAt` window (`since`/`until`, ISO-8601, inclusive)                                                            |
-| `get_run`            | `runId`                                                                                                 | One run: status, error, log, result, artifacts                                                                                                                                |
-| `trigger_task`       | `name data?`                                                                                            | Run a task immediately (mutation); `data` validated against the task `inputSchema`                                                                                            |
-| `cancel_run`         | `runId`                                                                                                 | Cancel a running/queued run (mutation); a terminal run → 409                                                                                                                  |
-| `retry_run`          | `runId triggeredBy?`                                                                                    | Re-execute a finished run with its original data (mutation)                                                                                                                   |
-| `pause_task`         | `name`                                                                                                  | Stop scheduling a task (mutation)                                                                                                                                             |
-| `resume_task`        | `name`                                                                                                  | Resume a paused task (mutation)                                                                                                                                               |
-| `pause_queue`        | —                                                                                                       | Pause the whole queue (mutation, idempotent): recurring schedules skip the window, `once`/retries are deferred                                                                |
-| `resume_queue`       | —                                                                                                       | Resume a paused queue (mutation, idempotent); deferred runs play out once                                                                                                     |
-| `delete_task`        | `name`                                                                                                  | Delete a task; runs keep history (mutation)                                                                                                                                   |
-| `delete_run`         | `runId`                                                                                                 | Delete a run from history (mutation)                                                                                                                                          |
-| `list_webhooks`      | `limit? offset?`                                                                                        | Incoming webhooks; secrets are never returned (`hasSecret` + `previousSecretExpiresAt` only)                                                                                  |
-| `get_webhook`        | `webhookId`                                                                                             | One incoming webhook by id (secret values are write-only)                                                                                                                     |
-| `create_webhook`     | `taskName provider secret providerConfig? filter? template? previousSecret? priority? retry? dedupKey?` | Create a runtime webhook (mutation); `provider` ∈ \`generic                                                                                                                   |
-| `update_webhook`     | `webhookId` + any declarative field                                                                     | Edit a webhook in place (mutation, partial merge) — only fields present change                                                                                                |
-| `delete_webhook`     | `webhookId`                                                                                             | Delete a webhook (mutation); pending slots are retired as `slot-deleted`                                                                                                      |
-| `list_tokens`        | `limit? offset?`                                                                                        | Trigger tokens metadata only (never the plaintext or hash)                                                                                                                    |
-| `create_token`       | `taskName label expiresAt?`                                                                             | Create a trigger token for one task (mutation) — plaintext is returned exactly once                                                                                           |
-| `revoke_token`       | `tokenId`                                                                                               | Revoke a trigger token (mutation) — takes effect immediately                                                                                                                  |
-| `list_deliveries`    | `webhookId? status? limit? offset?`                                                                     | Webhook delivery journal, newest first, with the `runIds` projection; `status` ∈ \`scheduled                                                                                  |
-| `list_sources`       | —                                                                                                       | Task sources: id, type, state (\`ok                                                                                                                                           |
-| `get_source`         | `sourceId`                                                                                              | One source by id (never returns secret values)                                                                                                                                |
-| `create_source`      | `id type data? ceiling?`                                                                                | Register a task source (mutation); bad id → 400, duplicate → 409, ceiling outside global → `policy-conflict`                                                                  |
-| `update_source`      | `sourceId type? data? ceiling?`                                                                         | Update a source (mutation, data shallow-merge); id is immutable                                                                                                               |
-| `delete_source`      | `sourceId purgeTasks?`                                                                                  | Soft-delete a source (mutation): archived + tasks orphaned; `purgeTasks: true` purges task rows                                                                               |
-| `refresh_source`     | `sourceId`                                                                                              | Sync the manifest now (mutation); returns outcome/state/applied/orphaned/drifted                                                                                              |
-| `list_sources_tasks` | `sourceId`                                                                                              | `[{name, id, orphaned, drifted, pinned, owner}]`                                                                                                                              |
-| `accept_drift`       | `sourceId taskId`                                                                                       | Accept the recommendation for a task (mutation); pin cleared, `schedule.owner` stays operator                                                                                 |
-| `reject_drift`       | `sourceId taskId`                                                                                       | Reject drift until a new manifest digest (mutation)                                                                                                                           |
-| `pin_task`           | `sourceId taskId`                                                                                       | Pin a task (mutation): sync holds config/inputSchema/timeoutMs                                                                                                                |
-| `unpin_task`         | `sourceId taskId`                                                                                       | Unpin a task (mutation)                                                                                                                                                       |
-| `set_secret`         | `name value`                                                                                            | Set a secret value (mutation, write-only — never returned or listed)                                                                                                          |
-| `list_secrets`       | —                                                                                                       | Secret names and metadata only (never values or ciphertext)                                                                                                                   |
-| `get_policy`         | —                                                                                                       | Global policy ceiling + policy-drift flag                                                                                                                                     |
-| `set_policy`         | `policy`                                                                                                | Replace the global ceiling (mutation); narrowing that breaks a source fails with `policy-conflict: <ids>`                                                                     |
+| Tool                           | Args                                                                                                    | Description                                                                                                                                                                   |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `list_tasks`                   | —                                                                                                       | All tasks: name, runner, schedule, paused, next run                                                                                                                           |
+| `get_task`                     | `name`                                                                                                  | One task, full config                                                                                                                                                         |
+| `list_schedules`               | —                                                                                                       | Schedules: taskName, schedule (cron/interval/once), tz, nextRunAt, lastRunAt, paused, disabled, disabledBy, effectiveStatus (`disabled` when the row or its task is disabled) |
+| `get_schedule`                 | `scheduleId`                                                                                            | One schedule: rule, tz, data, effectiveStatus                                                                                                                                 |
+| `create_schedule`              | `taskName schedule tz?`                                                                                 | Create (or upsert by `dedupKey`) a schedule (mutation); `data` validated against the task `inputSchema`                                                                       |
+| `update_schedule`              | `scheduleId schedule? tz?`                                                                              | Edit a schedule in place (mutation, partial merge)                                                                                                                            |
+| `pause_schedule`               | `scheduleId`                                                                                            | Pause one schedule instance (mutation)                                                                                                                                        |
+| `resume_schedule`              | `scheduleId`                                                                                            | Resume a paused schedule (mutation)                                                                                                                                           |
+| `delete_schedule`              | `scheduleId`                                                                                            | Delete a schedule; runs keep history (mutation)                                                                                                                               |
+| `list_runs`                    | `task? status? since? until? runner? limit? offset?`                                                    | Runs, newest first; filter by task/status/runner and the `startedAt` window (`since`/`until`, ISO-8601, inclusive)                                                            |
+| `get_run`                      | `runId`                                                                                                 | One run: status, error, log, result, artifacts                                                                                                                                |
+| `trigger_task`                 | `name data?`                                                                                            | Run a task immediately (mutation); `data` validated against the task `inputSchema`                                                                                            |
+| `cancel_run`                   | `runId`                                                                                                 | Cancel a running/queued run (mutation); a terminal run → 409                                                                                                                  |
+| `retry_run`                    | `runId triggeredBy?`                                                                                    | Re-execute a finished run with its original data (mutation)                                                                                                                   |
+| `pause_task`                   | `name`                                                                                                  | Stop scheduling a task (mutation)                                                                                                                                             |
+| `resume_task`                  | `name`                                                                                                  | Resume a paused task (mutation)                                                                                                                                               |
+| `pause_queue`                  | —                                                                                                       | Pause the whole queue (mutation, idempotent): recurring schedules skip the window, `once`/retries are deferred                                                                |
+| `resume_queue`                 | —                                                                                                       | Resume a paused queue (mutation, idempotent); deferred runs play out once                                                                                                     |
+| `delete_task`                  | `name`                                                                                                  | Delete a task; runs keep history (mutation)                                                                                                                                   |
+| `delete_run`                   | `runId`                                                                                                 | Delete a run from history (mutation)                                                                                                                                          |
+| `list_webhooks`                | `limit? offset?`                                                                                        | Incoming webhooks; secrets are never returned (`hasSecret` + `previousSecretExpiresAt` only)                                                                                  |
+| `get_webhook`                  | `webhookId`                                                                                             | One incoming webhook by id (secret values are write-only)                                                                                                                     |
+| `create_webhook`               | `taskName provider secret providerConfig? filter? template? previousSecret? priority? retry? dedupKey?` | Create a runtime webhook (mutation); `provider` ∈ \`generic                                                                                                                   |
+| `update_webhook`               | `webhookId` + any declarative field                                                                     | Edit a webhook in place (mutation, partial merge) — only fields present change                                                                                                |
+| `delete_webhook`               | `webhookId`                                                                                             | Delete a webhook (mutation); pending slots are retired as `slot-deleted`                                                                                                      |
+| `list_tokens`                  | `limit? offset?`                                                                                        | Trigger tokens metadata only (never the plaintext or hash)                                                                                                                    |
+| `create_token`                 | `taskName label expiresAt?`                                                                             | Create a trigger token for one task (mutation) — plaintext is returned exactly once                                                                                           |
+| `revoke_token`                 | `tokenId`                                                                                               | Revoke a trigger token (mutation) — takes effect immediately                                                                                                                  |
+| `list_deliveries`              | `webhookId? status? limit? offset?`                                                                     | Webhook delivery journal, newest first, with the `runIds` projection; `status` ∈ \`scheduled                                                                                  |
+| `list_sources`                 | —                                                                                                       | Task sources: id, type, state (\`ok                                                                                                                                           |
+| `get_source`                   | `sourceId`                                                                                              | One source by id (never returns secret values)                                                                                                                                |
+| `create_source`                | `id type data? ceiling?`                                                                                | Register a task source (mutation); bad id → 400, duplicate → 409, ceiling outside global → `policy-conflict`                                                                  |
+| `update_source`                | `sourceId type? data? ceiling?`                                                                         | Update a source (mutation, data shallow-merge); id is immutable                                                                                                               |
+| `delete_source`                | `sourceId purgeTasks?`                                                                                  | Soft-delete a source (mutation): archived + tasks orphaned; `purgeTasks: true` purges task rows                                                                               |
+| `refresh_source`               | `sourceId`                                                                                              | Sync the manifest now (mutation); returns outcome/state/applied/orphaned/drifted                                                                                              |
+| `list_sources_tasks`           | `sourceId`                                                                                              | `[{name, id, orphaned, drifted, pinned, owner}]`                                                                                                                              |
+| `accept_drift`                 | `sourceId taskId`                                                                                       | Accept the recommendation for a task (mutation); pin cleared, `schedule.owner` stays operator                                                                                 |
+| `reject_drift`                 | `sourceId taskId`                                                                                       | Reject drift until a new manifest digest (mutation)                                                                                                                           |
+| `pin_task`                     | `sourceId taskId`                                                                                       | Pin a task (mutation): sync holds config/inputSchema/timeoutMs                                                                                                                |
+| `unpin_task`                   | `sourceId taskId`                                                                                       | Unpin a task (mutation)                                                                                                                                                       |
+| `set_secret`                   | `name value`                                                                                            | Set a secret value (mutation, write-only — never returned or listed)                                                                                                          |
+| `list_secrets`                 | —                                                                                                       | Secret names and metadata only (never values or ciphertext)                                                                                                                   |
+| `get_policy`                   | —                                                                                                       | Global policy ceiling + policy-drift flag                                                                                                                                     |
+| `set_policy`                   | `policy`                                                                                                | Replace the global ceiling (mutation); narrowing that breaks a source fails with `policy-conflict: <ids>`                                                                     |
+| `list_outbound_subscriptions`  | —                                                                                                       | Outbound webhook subscriptions (secrets never returned: `hasSecret` + `previousSecretExpiresAt`; headers are names)                                                           |
+| `get_outbound_subscription`    | `subscriptionId`                                                                                        | One outbound subscription (secret values are write-only)                                                                                                                      |
+| `create_outbound_subscription` | `url types taskNames? externalIds? headers? allowPrivate? timeoutMs? paused? secret?`                   | Create a runtime outbound subscription (mutation) — returns `{subscription, secret}`, plaintext secret shown once                                                             |
+| `update_outbound_subscription` | `subscriptionId url? types? taskNames? externalIds? headers? allowPrivate? timeoutMs? paused?`          | Edit an outbound subscription in place (mutation, partial merge); file-managed → 409                                                                                          |
+| `delete_outbound_subscription` | `subscriptionId`                                                                                        | Delete an outbound subscription (mutation); pending deliveries cancelled, history kept                                                                                        |
+| `outbound_subscription_action` | `subscriptionId action`                                                                                 | Subscription lifecycle (mutation): \`pause                                                                                                                                    |
+| `list_outbound_event_types`    | —                                                                                                       | The outbound event types with contract version and description                                                                                                                |
+| `list_outbound_events`         | `type? taskName? scheduleId? since? until? limit? cursor?`                                              | Captured outbound events (keyset: `{events, nextCursor}`)                                                                                                                     |
+| `get_outbound_event`           | `eventId`                                                                                               | One outbound event (payload = full envelope)                                                                                                                                  |
+| `list_outbound_deliveries`     | `subscriptionId? status? eventId? eventType? limit? cursor?`                                            | Outbound deliveries without attemptLog/lease (keyset: `{deliveries, nextCursor}`)                                                                                             |
+| `get_outbound_delivery`        | `deliveryId`                                                                                            | One delivery: summary + attemptLog + event snapshot (`event: null` when pruned)                                                                                               |
+| `outbound_stats`               | —                                                                                                       | Delivery backlog snapshot: `pending`/`inflight`/`dead`, `oldestPendingAt`/`oldestDeadAt`, `subscriptions`, `deadBySubscription`                                               |
+| `resubmit_outbound_delivery`   | `deliveryId`                                                                                            | Resubmit a dead outbound delivery (mutation): back to pending                                                                                                                 |
+| `discard_outbound_delivery`    | `deliveryId`                                                                                            | Discard a dead outbound delivery (mutation, terminal)                                                                                                                         |
 
 `pause_queue`/`resume_queue` are **mutations** — gated by `--readonly` like the
 rest. There are deliberately **no bulk run tools**: a batch cancel/retry is an
 operator action (CLI `sched cancel <id...>` / admin API); an agent makes an
 explicit loop of `cancel_run`/`retry_run` calls.
 
-Mutations (`trigger_task`, `pause_task`, `resume_task`, `pause_queue`, `resume_queue`, `delete_run`, `cancel_run`, `retry_run`, `delete_task`, `create_schedule`, `update_schedule`, `pause_schedule`, `resume_schedule`, `delete_schedule`, `create_webhook`, `update_webhook`, `delete_webhook`, `create_token`, `revoke_token`, `create_source`, `update_source`, `delete_source`, `refresh_source`, `accept_drift`, `reject_drift`, `pin_task`, `unpin_task`, `set_secret`, `set_policy`) are disabled in `--readonly` mode.
+Mutations (`trigger_task`, `pause_task`, `resume_task`, `pause_queue`, `resume_queue`, `delete_run`, `cancel_run`, `retry_run`, `delete_task`, `create_schedule`, `update_schedule`, `pause_schedule`, `resume_schedule`, `delete_schedule`, `create_webhook`, `update_webhook`, `delete_webhook`, `create_token`, `revoke_token`, `create_source`, `update_source`, `delete_source`, `refresh_source`, `accept_drift`, `reject_drift`, `pin_task`, `unpin_task`, `set_secret`, `set_policy`, `create_outbound_subscription`, `update_outbound_subscription`, `delete_outbound_subscription`, `outbound_subscription_action`, `resubmit_outbound_delivery`, `discard_outbound_delivery`) are disabled in `--readonly` mode.
 
 ## Safety model
 
@@ -6585,6 +7847,47 @@ throws — see [Admin API](https://schedjs.github.io/schedjs/admin-api)).
 - `X-Forwarded-For` is not trusted for rate-limit keys — the socket address is
   used; `/health` is intentionally outside the limiter.
 
+## Outgoing webhooks
+
+- **Signed requests** — every delivery is signed with Standard Webhooks v1
+  (`webhook-id`, `webhook-timestamp`, `webhook-signature: v1,<base64 HMAC-SHA256(key, "id.ts.body")>`); `whsec_` secrets are
+  base64-decoded to 32 bytes and validated (`422 invalid-secret`). Receivers
+  should verify over the raw body, enforce a timestamp tolerance and dedup on
+  `webhook-id`.
+- **Write-only secrets** — the plaintext secret appears only in the create and
+  rotate responses; responses expose `hasSecret` and `previousSecretExpiresAt`
+  only, and subscription `headers` are returned as names. Rotation keeps the old
+  secret valid for 24 h with a dual `webhook-signature` header; the old value is
+  dropped lazily at send time. A rotate race → `409 rotate-conflict`.
+- **SSRF guard** — destinations must be `http`/`https`, 1..2048 chars, without
+  `userinfo`; `localhost` / `*.localhost` and private IP literals (loose IPv4
+  forms normalized) are rejected at create/patch and at send time. DNS is
+  resolved in the connect path (one lookup per attempt, no cache) and the socket
+  connects to the verified IP while TLS keeps the hostname for SNI and
+  certificate validation; redirects are not followed. The full block list covers
+  loopback, RFC1918, link-local, CGNAT, documentation, benchmark, multicast and
+  reserved ranges plus IPv6 `::/96`, `::ffff:0:0/96`, `64:ff9b::/96`
+  (recursively), 6to4, Teredo, ULA, link/site-local and multicast.
+- **`allowPrivate` is an explicit trust grant** — `allowPrivate: true` permits
+  localhost names and private-network destinations for that subscription only
+  (used by local receivers and by the `alerts` preset, which kept legacy
+  behaviour). Do not set it for public destinations.
+- **Owned headers** — a subscription cannot set reserved headers
+  (`content-type`, `content-length`, `host`, `transfer-encoding`, `connection`,
+  `user-agent`, `webhook-id`, `webhook-timestamp`, `webhook-signature`,
+  `x-sched-signature-256`) → `422 invalid-header`; duplicates and non-string
+  values are rejected too.
+- **Bounded work** — per-attempt timeout 1..60 s (default 15 s), response read
+  cap 8 KB, response bodies in `attemptLog` trimmed to 2048 bytes on the 3
+  newest entries (at most 40 entries), 10 attempts / 96 h lifetime, global and
+  per-subscription concurrency caps, retention 30 days for terminal deliveries
+  and their events (dead rows stay for inspection).
+- **`tasks.json` secrets** — `${ENV}` placeholders resolve only in `secret` and
+  header values on the file-load path; a missing variable fails fast naming the
+  variable, never the value.
+- **Bounded emit** — emitting an event never throws; append retries 3 times and
+  is dropped with a log line on failure, so outbound trouble cannot fail a run.
+
 
 # Task sources (sources)
 
@@ -7016,7 +8319,7 @@ The component is built on `@ui-sdk/core`: `createAgent().snapshot()` sees parts 
 | Light | `docs/public/ui/alert-light-375.png` | `docs/public/ui/alert-light-768.png` | `docs/public/ui/alert-light-1440.png` |
 | Dark  | `docs/public/ui/alert-dark-375.png`  | `docs/public/ui/alert-dark-768.png`  | `docs/public/ui/alert-dark-1440.png`  |
 
-React frame (1280): `docs/public/ui/alert-react.png`. Frame manifest: `docs/public/ui/manifest.json` (168 files: 24 items × 6 Vue frames + 24 React frames).
+React frame (1280): `docs/public/ui/alert-react.png`. Frame manifest: `docs/public/ui/manifest.json` (182 files: 26 items × 6 Vue frames + 26 React frames).
 
 ## Changelog
 
@@ -7232,7 +8535,7 @@ The component is built on `@ui-sdk/core`: `createAgent().snapshot()` sees parts 
 | Light | `docs/public/ui/badge-light-375.png` | `docs/public/ui/badge-light-768.png` | `docs/public/ui/badge-light-1440.png` |
 | Dark  | `docs/public/ui/badge-dark-375.png`  | `docs/public/ui/badge-dark-768.png`  | `docs/public/ui/badge-dark-1440.png`  |
 
-React frame (1280): `docs/public/ui/badge-react.png`. Frame manifest: `docs/public/ui/manifest.json` (168 files: 24 items × 6 Vue frames + 24 React frames).
+React frame (1280): `docs/public/ui/badge-react.png`. Frame manifest: `docs/public/ui/manifest.json` (182 files: 26 items × 6 Vue frames + 26 React frames).
 
 ## Changelog
 
@@ -7418,7 +8721,7 @@ The component is built on `@ui-sdk/core`: `createAgent().snapshot()` sees parts 
 | Light | `docs/public/ui/button-light-375.png` | `docs/public/ui/button-light-768.png` | `docs/public/ui/button-light-1440.png` |
 | Dark  | `docs/public/ui/button-dark-375.png`  | `docs/public/ui/button-dark-768.png`  | `docs/public/ui/button-dark-1440.png`  |
 
-React frame (1280): `docs/public/ui/button-react.png`. Frame manifest: `docs/public/ui/manifest.json` (168 files: 24 items × 6 Vue frames + 24 React frames).
+React frame (1280): `docs/public/ui/button-react.png`. Frame manifest: `docs/public/ui/manifest.json` (182 files: 26 items × 6 Vue frames + 26 React frames).
 
 ## Changelog
 
@@ -7601,7 +8904,7 @@ The component is built on `@ui-sdk/core`: `createAgent().snapshot()` sees parts 
 | Light | `docs/public/ui/card-light-375.png` | `docs/public/ui/card-light-768.png` | `docs/public/ui/card-light-1440.png` |
 | Dark  | `docs/public/ui/card-dark-375.png`  | `docs/public/ui/card-dark-768.png`  | `docs/public/ui/card-dark-1440.png`  |
 
-React frame (1280): `docs/public/ui/card-react.png`. Frame manifest: `docs/public/ui/manifest.json` (168 files: 24 items × 6 Vue frames + 24 React frames).
+React frame (1280): `docs/public/ui/card-react.png`. Frame manifest: `docs/public/ui/manifest.json` (182 files: 26 items × 6 Vue frames + 26 React frames).
 
 ## Changelog
 
@@ -7778,7 +9081,7 @@ The component is built on `@ui-sdk/core`: `createAgent().snapshot()` sees parts 
 | Light | `docs/public/ui/create-dialog-light-375.png` | `docs/public/ui/create-dialog-light-768.png` | `docs/public/ui/create-dialog-light-1440.png` |
 | Dark  | `docs/public/ui/create-dialog-dark-375.png`  | `docs/public/ui/create-dialog-dark-768.png`  | `docs/public/ui/create-dialog-dark-1440.png`  |
 
-React frame (1280): `docs/public/ui/create-dialog-react.png`. Frame manifest: `docs/public/ui/manifest.json` (168 files: 24 items × 6 Vue frames + 24 React frames).
+React frame (1280): `docs/public/ui/create-dialog-react.png`. Frame manifest: `docs/public/ui/manifest.json` (182 files: 26 items × 6 Vue frames + 26 React frames).
 
 ## Changelog
 
@@ -7981,7 +9284,7 @@ The component is built on `@ui-sdk/core`: `createAgent().snapshot()` sees parts 
 | Light | `docs/public/ui/cron-field-light-375.png` | `docs/public/ui/cron-field-light-768.png` | `docs/public/ui/cron-field-light-1440.png` |
 | Dark  | `docs/public/ui/cron-field-dark-375.png`  | `docs/public/ui/cron-field-dark-768.png`  | `docs/public/ui/cron-field-dark-1440.png`  |
 
-React frame (1280): `docs/public/ui/cron-field-react.png`. Frame manifest: `docs/public/ui/manifest.json` (168 files: 24 items × 6 Vue frames + 24 React frames).
+React frame (1280): `docs/public/ui/cron-field-react.png`. Frame manifest: `docs/public/ui/manifest.json` (182 files: 26 items × 6 Vue frames + 26 React frames).
 
 ## Changelog
 
@@ -8204,7 +9507,7 @@ The component is built on `@ui-sdk/core`: `createAgent().snapshot()` sees parts 
 | Light | `docs/public/ui/data-table-light-375.png` | `docs/public/ui/data-table-light-768.png` | `docs/public/ui/data-table-light-1440.png` |
 | Dark  | `docs/public/ui/data-table-dark-375.png`  | `docs/public/ui/data-table-dark-768.png`  | `docs/public/ui/data-table-dark-1440.png`  |
 
-React frame (1280): `docs/public/ui/data-table-react.png`. Frame manifest: `docs/public/ui/manifest.json` (168 files: 24 items × 6 Vue frames + 24 React frames).
+React frame (1280): `docs/public/ui/data-table-react.png`. Frame manifest: `docs/public/ui/manifest.json` (182 files: 26 items × 6 Vue frames + 26 React frames).
 
 ## Changelog
 
@@ -8367,7 +9670,7 @@ The component is built on `@ui-sdk/core`: `createAgent().snapshot()` sees parts 
 | Light | `docs/public/ui/date-picker-light-375.png` | `docs/public/ui/date-picker-light-768.png` | `docs/public/ui/date-picker-light-1440.png` |
 | Dark  | `docs/public/ui/date-picker-dark-375.png`  | `docs/public/ui/date-picker-dark-768.png`  | `docs/public/ui/date-picker-dark-1440.png`  |
 
-React frame (1280): `docs/public/ui/date-picker-react.png`. Frame manifest: `docs/public/ui/manifest.json` (168 files: 24 items × 6 Vue frames + 24 React frames).
+React frame (1280): `docs/public/ui/date-picker-react.png`. Frame manifest: `docs/public/ui/manifest.json` (182 files: 26 items × 6 Vue frames + 26 React frames).
 
 ## Changelog
 
@@ -8551,7 +9854,7 @@ The component is built on `@ui-sdk/core`: `createAgent().snapshot()` sees parts 
 | Light | `docs/public/ui/field-light-375.png` | `docs/public/ui/field-light-768.png` | `docs/public/ui/field-light-1440.png` |
 | Dark  | `docs/public/ui/field-dark-375.png`  | `docs/public/ui/field-dark-768.png`  | `docs/public/ui/field-dark-1440.png`  |
 
-React frame (1280): `docs/public/ui/field-react.png`. Frame manifest: `docs/public/ui/manifest.json` (168 files: 24 items × 6 Vue frames + 24 React frames).
+React frame (1280): `docs/public/ui/field-react.png`. Frame manifest: `docs/public/ui/manifest.json` (182 files: 26 items × 6 Vue frames + 26 React frames).
 
 ## Changelog
 
@@ -8739,7 +10042,7 @@ The component is built on `@ui-sdk/core`: `createAgent().snapshot()` sees parts 
 | Light | `docs/public/ui/input-light-375.png` | `docs/public/ui/input-light-768.png` | `docs/public/ui/input-light-1440.png` |
 | Dark  | `docs/public/ui/input-dark-375.png`  | `docs/public/ui/input-dark-768.png`  | `docs/public/ui/input-dark-1440.png`  |
 
-React frame (1280): `docs/public/ui/input-react.png`. Frame manifest: `docs/public/ui/manifest.json` (168 files: 24 items × 6 Vue frames + 24 React frames).
+React frame (1280): `docs/public/ui/input-react.png`. Frame manifest: `docs/public/ui/manifest.json` (182 files: 26 items × 6 Vue frames + 26 React frames).
 
 ## Changelog
 
@@ -8764,6 +10067,436 @@ React frame (1280): `docs/public/ui/input-react.png`. Frame manifest: `docs/publ
     The item source lives in the sched repository (
 
     `packages/registry/items/input/`
+
+    ), MIT license; a provenance header sits at the top of every file, and ports from graffa carry 
+
+    `PROVENANCE.md`
+
+    .
+    ::::
+
+    ::::accordion-item{label="How do I update the component?"}
+    Run 
+
+    `add`
+
+     again with 
+
+    `--overwrite`
+
+     — shadcn shows a diff against the current file.
+    ::::
+  :::
+::
+
+
+# Outbound deliveries
+
+Sched registry component `outbound-deliveries` — React and Vue, built on `@ui-sdk/core`.
+
+## Installation
+
+::tabs{sync="binding"}
+  :::tabs-item{label="React"}
+    ::::code-group
+    ```bash [npm]
+    npx shadcn@latest add https://schedjs.github.io/schedjs/ui/r/outbound-deliveries.json
+    ```
+
+    ```bash [pnpm]
+    pnpm dlx shadcn@latest add https://schedjs.github.io/schedjs/ui/r/outbound-deliveries.json
+    ```
+
+    ```bash [yarn]
+    yarn dlx shadcn@latest add https://schedjs.github.io/schedjs/ui/r/outbound-deliveries.json
+    ```
+
+    ```bash [bun]
+    bunx shadcn@latest add https://schedjs.github.io/schedjs/ui/r/outbound-deliveries.json
+    ```
+    ::::
+  :::
+::
+
+\::
+
+::tabs-item{label="Vue"}
+  :::code-group
+  ```bash [npm]
+  npx shadcn@latest add https://schedjs.github.io/schedjs/ui/r/vue/outbound-deliveries.json
+  ```
+
+  ```bash [pnpm]
+  pnpm dlx shadcn@latest add https://schedjs.github.io/schedjs/ui/r/vue/outbound-deliveries.json
+  ```
+
+  ```bash [yarn]
+  yarn dlx shadcn@latest add https://schedjs.github.io/schedjs/ui/r/vue/outbound-deliveries.json
+  ```
+
+  ```bash [bun]
+  bunx shadcn@latest add https://schedjs.github.io/schedjs/ui/r/vue/outbound-deliveries.json
+  ```
+  :::
+::
+
+\::
+
+**Adds:** `components/ui/outbound-deliveries.tsx` (React), `components/ui/outbound-deliveries.vue` (Vue).
+
+**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.1` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.1` in `dependencies`.
+
+## Usage
+
+::code-group
+```tsx [React]
+import { OutboundDeliveries } from "@/components/ui/outbound-deliveries";
+
+<OutboundDeliveries />
+```
+
+```vue [Vue]
+<script setup lang="ts">
+import OutboundDeliveries from "@/components/ui/outbound-deliveries.vue";
+</script>
+
+<template>
+  <OutboundDeliveries />
+</template>
+```
+::
+
+## Examples
+
+### Basic
+
+::code-preview
+  :::ui-demo
+  ---
+  name: outbound-deliveries
+  preset: default
+  ---
+  #code
+  ```vue
+  <UiDemo name="outbound-deliveries" preset="default" />
+  ```
+  :::
+::
+
+### Detail
+
+::code-preview
+  :::ui-demo
+  ---
+  name: outbound-deliveries
+  preset: detail
+  ---
+  #code
+  ```vue
+  <UiDemo name="outbound-deliveries" preset="detail" />
+  ```
+  :::
+::
+
+### Empty
+
+::code-preview
+  :::ui-demo
+  ---
+  name: outbound-deliveries
+  preset: empty
+  ---
+  #code
+  ```vue
+  <UiDemo name="outbound-deliveries" preset="empty" />
+  ```
+  :::
+::
+
+## Filters and detail
+
+- Filters: subscription, delivery status and event type — each change calls `onFilterChange` with only the set keys.
+- Detail renders the event payload (JSON text) and the attempt log as plain text (`responseBody` is untrusted receiver output, never HTML).
+- `Resubmit` and `Discard` appear only for a `dead` delivery and call `onResubmit(id)` / `onDiscard(id)`; `canMutate={false}` locks them.
+- `hasMore` shows `Load more` → `onLoadMore()` for cursor paging.
+- The root element is the single `data-state` carrier (`loading` / `error` / `empty` / `ready`); the agent `refresh` action is gated by `busy` like the button.
+
+## API
+
+| Prop             | Type                                       | Required |
+| ---------------- | ------------------------------------------ | -------- |
+| `deliveries`     | `OutboundDeliveryRow[]`                    | no       |
+| `subscriptions`  | `OutboundSubscriptionOption[]`             | no       |
+| `filter`         | `OutboundDeliveryFilter`                   | no       |
+| `detail`         | `OutboundDeliveryDetail | null`            | no       |
+| `hasMore`        | `boolean`                                  | no       |
+| `loading`        | `boolean`                                  | no       |
+| `error`          | `string`                                   | no       |
+| `canMutate`      | `boolean`                                  | no       |
+| `busy`           | `boolean`                                  | no       |
+| `onFilterChange` | `(filter: OutboundDeliveryFilter) => void` | no       |
+| `onSelect`       | `(id: string) => void`                     | no       |
+| `onLoadMore`     | `() => void`                               | no       |
+| `onRefresh`      | `() => void`                               | no       |
+| `onResubmit`     | `(id: string) => void`                     | no       |
+| `onDiscard`      | `(id: string) => void`                     | no       |
+
+## Accessibility
+
+- Wave gate: axe-core (wcag2a + wcag2aa) — 0 violations; text contrast ≥ AA in light and dark themes.
+- States and roles are declared by ARIA attributes on the element (`aria-invalid`, `role="status"`, `aria-expanded`…).
+- Focus is visible, controls are keyboard reachable (Tab); scrollable areas are `tabindex="0"`.
+
+## Agent view
+
+::ui-agent-view
+The component is built on `@ui-sdk/core`: `createAgent().snapshot()` sees parts and states, `agent.act()` changes a value or state. Actions and states follow the item's prop types.
+
+## Frames
+
+| Theme | 375                                                | 768                                                | 1440                                                |
+| ----- | -------------------------------------------------- | -------------------------------------------------- | --------------------------------------------------- |
+| Light | `docs/public/ui/outbound-deliveries-light-375.png` | `docs/public/ui/outbound-deliveries-light-768.png` | `docs/public/ui/outbound-deliveries-light-1440.png` |
+| Dark  | `docs/public/ui/outbound-deliveries-dark-375.png`  | `docs/public/ui/outbound-deliveries-dark-768.png`  | `docs/public/ui/outbound-deliveries-dark-1440.png`  |
+
+React frame (1280): `docs/public/ui/outbound-deliveries-react.png`. Frame manifest: `docs/public/ui/manifest.json` (182 files: 26 items × 6 Vue frames + 26 React frames).
+
+## Changelog
+
+- `1.0.1` — first publication of the item.
+
+## FAQ
+
+  :::accordion
+    ::::accordion-item{label="How do I install the component?"}
+    React: 
+
+    `npx shadcn@latest add https://schedjs.github.io/schedjs/ui/r/outbound-deliveries.json`
+
+    . Vue: 
+
+    `npx shadcn@latest add https://schedjs.github.io/schedjs/ui/r/vue/outbound-deliveries.json`
+
+    .
+    ::::
+
+    ::::accordion-item{label="License and provenance"}
+    The item source lives in the sched repository (
+
+    `packages/registry/items/outbound-deliveries/`
+
+    ), MIT license; a provenance header sits at the top of every file, and ports from graffa carry 
+
+    `PROVENANCE.md`
+
+    .
+    ::::
+
+    ::::accordion-item{label="How do I update the component?"}
+    Run 
+
+    `add`
+
+     again with 
+
+    `--overwrite`
+
+     — shadcn shows a diff against the current file.
+    ::::
+  :::
+::
+
+
+# Outbound subscriptions
+
+Sched registry component `outbound-subscriptions` — React and Vue, built on `@ui-sdk/core`.
+
+## Installation
+
+::tabs{sync="binding"}
+  :::tabs-item{label="React"}
+    ::::code-group
+    ```bash [npm]
+    npx shadcn@latest add https://schedjs.github.io/schedjs/ui/r/outbound-subscriptions.json
+    ```
+
+    ```bash [pnpm]
+    pnpm dlx shadcn@latest add https://schedjs.github.io/schedjs/ui/r/outbound-subscriptions.json
+    ```
+
+    ```bash [yarn]
+    yarn dlx shadcn@latest add https://schedjs.github.io/schedjs/ui/r/outbound-subscriptions.json
+    ```
+
+    ```bash [bun]
+    bunx shadcn@latest add https://schedjs.github.io/schedjs/ui/r/outbound-subscriptions.json
+    ```
+    ::::
+  :::
+::
+
+\::
+
+::tabs-item{label="Vue"}
+  :::code-group
+  ```bash [npm]
+  npx shadcn@latest add https://schedjs.github.io/schedjs/ui/r/vue/outbound-subscriptions.json
+  ```
+
+  ```bash [pnpm]
+  pnpm dlx shadcn@latest add https://schedjs.github.io/schedjs/ui/r/vue/outbound-subscriptions.json
+  ```
+
+  ```bash [yarn]
+  yarn dlx shadcn@latest add https://schedjs.github.io/schedjs/ui/r/vue/outbound-subscriptions.json
+  ```
+
+  ```bash [bun]
+  bunx shadcn@latest add https://schedjs.github.io/schedjs/ui/r/vue/outbound-subscriptions.json
+  ```
+  :::
+::
+
+\::
+
+**Adds:** `components/ui/outbound-subscriptions.tsx` (React), `components/ui/outbound-subscriptions.vue` (Vue).
+
+**Pins:** React — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/react@0.1.0-beta.25` in `peerDependencies`, `lucide-react@1.94.0`, `@schedjs/ui-headless@1.0.1` in `dependencies`. Vue — `@ui-sdk/core@0.1.0-beta.25`, `@ui-sdk/vue@0.1.0-beta.25` in `peerDependencies`, `@lucide/vue@1.94.0`, `@schedjs/ui-headless@1.0.1` in `dependencies`.
+
+## Usage
+
+::code-group
+```tsx [React]
+import { OutboundSubscriptions } from "@/components/ui/outbound-subscriptions";
+
+<OutboundSubscriptions />
+```
+
+```vue [Vue]
+<script setup lang="ts">
+import OutboundSubscriptions from "@/components/ui/outbound-subscriptions.vue";
+</script>
+
+<template>
+  <OutboundSubscriptions />
+</template>
+```
+::
+
+## Examples
+
+### Basic
+
+::code-preview
+  :::ui-demo
+  ---
+  name: outbound-subscriptions
+  preset: default
+  ---
+  #code
+  ```vue
+  <UiDemo name="outbound-subscriptions" preset="default" />
+  ```
+  :::
+::
+
+### Empty
+
+::code-preview
+  :::ui-demo
+  ---
+  name: outbound-subscriptions
+  preset: empty
+  ---
+  #code
+  ```vue
+  <UiDemo name="outbound-subscriptions" preset="empty" />
+  ```
+  :::
+::
+
+### Error
+
+::code-preview
+  :::ui-demo
+  ---
+  name: outbound-subscriptions
+  preset: error
+  ---
+  #code
+  ```vue
+  <UiDemo name="outbound-subscriptions" preset="error" />
+  ```
+  :::
+::
+
+## Rows and actions
+
+- Each row shows URL, event types, state (`active` / `paused` / `disabled (<reason>)`), the dead counter from `stats.deadBySubscription`, secret status and `lastDeliveredAt`.
+- Lifecycle buttons call `onAction(id, 'pause' | 'resume' | 'disable' | 'enable')`; `Rotate secret` calls `onRotate(id)`; `Delete` arms a two-step confirm before `onDelete(id)`.
+- `fileManaged` rows carry no mutation buttons (declared in `tasks.json`); `canMutate={false}` locks every mutation and `busy` disables them while a request is in flight. The agent `refresh` action is gated by `busy` the same way as the button.
+- The root element is the single `data-state` carrier (`loading` / `error` / `empty` / `ready`).
+- The item is presentational: it never calls the API and never renders a secret value.
+
+## API
+
+| Prop            | Type                                                       | Required |
+| --------------- | ---------------------------------------------------------- | -------- |
+| `subscriptions` | `OutboundSubscriptionRow[]`                                | no       |
+| `stats`         | `OutboundSubscriptionStats | null`                         | no       |
+| `loading`       | `boolean`                                                  | no       |
+| `error`         | `string`                                                   | no       |
+| `canMutate`     | `boolean`                                                  | no       |
+| `busy`          | `boolean`                                                  | no       |
+| `onRefresh`     | `() => void`                                               | no       |
+| `onCreate`      | `() => void`                                               | no       |
+| `onAction`      | `(id: string, action: OutboundSubscriptionAction) => void` | no       |
+| `onRotate`      | `(id: string) => void`                                     | no       |
+| `onDelete`      | `(id: string) => void`                                     | no       |
+
+## Accessibility
+
+- Wave gate: axe-core (wcag2a + wcag2aa) — 0 violations; text contrast ≥ AA in light and dark themes.
+- States and roles are declared by ARIA attributes on the element (`aria-invalid`, `role="status"`, `aria-expanded`…).
+- Focus is visible, controls are keyboard reachable (Tab); scrollable areas are `tabindex="0"`.
+
+## Agent view
+
+::ui-agent-view
+The component is built on `@ui-sdk/core`: `createAgent().snapshot()` sees parts and states, `agent.act()` changes a value or state. Actions and states follow the item's prop types.
+
+## Frames
+
+| Theme | 375                                                   | 768                                                   | 1440                                                   |
+| ----- | ----------------------------------------------------- | ----------------------------------------------------- | ------------------------------------------------------ |
+| Light | `docs/public/ui/outbound-subscriptions-light-375.png` | `docs/public/ui/outbound-subscriptions-light-768.png` | `docs/public/ui/outbound-subscriptions-light-1440.png` |
+| Dark  | `docs/public/ui/outbound-subscriptions-dark-375.png`  | `docs/public/ui/outbound-subscriptions-dark-768.png`  | `docs/public/ui/outbound-subscriptions-dark-1440.png`  |
+
+React frame (1280): `docs/public/ui/outbound-subscriptions-react.png`. Frame manifest: `docs/public/ui/manifest.json` (182 files: 26 items × 6 Vue frames + 26 React frames).
+
+## Changelog
+
+- `1.0.1` — first publication of the item.
+
+## FAQ
+
+  :::accordion
+    ::::accordion-item{label="How do I install the component?"}
+    React: 
+
+    `npx shadcn@latest add https://schedjs.github.io/schedjs/ui/r/outbound-subscriptions.json`
+
+    . Vue: 
+
+    `npx shadcn@latest add https://schedjs.github.io/schedjs/ui/r/vue/outbound-subscriptions.json`
+
+    .
+    ::::
+
+    ::::accordion-item{label="License and provenance"}
+    The item source lives in the sched repository (
+
+    `packages/registry/items/outbound-subscriptions/`
 
     ), MIT license; a provenance header sits at the top of every file, and ports from graffa carry 
 
@@ -8939,7 +10672,7 @@ The component is built on `@ui-sdk/core`: `createAgent().snapshot()` sees parts 
 | Light | `docs/public/ui/queue-health-light-375.png` | `docs/public/ui/queue-health-light-768.png` | `docs/public/ui/queue-health-light-1440.png` |
 | Dark  | `docs/public/ui/queue-health-dark-375.png`  | `docs/public/ui/queue-health-dark-768.png`  | `docs/public/ui/queue-health-dark-1440.png`  |
 
-React frame (1280): `docs/public/ui/queue-health-react.png`. Frame manifest: `docs/public/ui/manifest.json` (168 files: 24 items × 6 Vue frames + 24 React frames).
+React frame (1280): `docs/public/ui/queue-health-react.png`. Frame manifest: `docs/public/ui/manifest.json` (182 files: 26 items × 6 Vue frames + 26 React frames).
 
 ## Changelog
 
@@ -9142,7 +10875,7 @@ The component is built on `@ui-sdk/core`: `createAgent().snapshot()` sees parts 
 | Light | `docs/public/ui/run-log-light-375.png` | `docs/public/ui/run-log-light-768.png` | `docs/public/ui/run-log-light-1440.png` |
 | Dark  | `docs/public/ui/run-log-dark-375.png`  | `docs/public/ui/run-log-dark-768.png`  | `docs/public/ui/run-log-dark-1440.png`  |
 
-React frame (1280): `docs/public/ui/run-log-react.png`. Frame manifest: `docs/public/ui/manifest.json` (168 files: 24 items × 6 Vue frames + 24 React frames).
+React frame (1280): `docs/public/ui/run-log-react.png`. Frame manifest: `docs/public/ui/manifest.json` (182 files: 26 items × 6 Vue frames + 26 React frames).
 
 ## Changelog
 
@@ -9374,7 +11107,7 @@ The component is built on `@ui-sdk/core`: `createAgent().snapshot()` sees parts 
 | Light | `docs/public/ui/run-status-light-375.png` | `docs/public/ui/run-status-light-768.png` | `docs/public/ui/run-status-light-1440.png` |
 | Dark  | `docs/public/ui/run-status-dark-375.png`  | `docs/public/ui/run-status-dark-768.png`  | `docs/public/ui/run-status-dark-1440.png`  |
 
-React frame (1280): `docs/public/ui/run-status-react.png`. Frame manifest: `docs/public/ui/manifest.json` (168 files: 24 items × 6 Vue frames + 24 React frames).
+React frame (1280): `docs/public/ui/run-status-react.png`. Frame manifest: `docs/public/ui/manifest.json` (182 files: 26 items × 6 Vue frames + 26 React frames).
 
 ## Changelog
 
@@ -9569,7 +11302,7 @@ The component is built on `@ui-sdk/core`: `createAgent().snapshot()` sees parts 
 | Light | `docs/public/ui/runs-block-light-375.png` | `docs/public/ui/runs-block-light-768.png` | `docs/public/ui/runs-block-light-1440.png` |
 | Dark  | `docs/public/ui/runs-block-dark-375.png`  | `docs/public/ui/runs-block-dark-768.png`  | `docs/public/ui/runs-block-dark-1440.png`  |
 
-React frame (1280): `docs/public/ui/runs-block-react.png`. Frame manifest: `docs/public/ui/manifest.json` (168 files: 24 items × 6 Vue frames + 24 React frames).
+React frame (1280): `docs/public/ui/runs-block-react.png`. Frame manifest: `docs/public/ui/manifest.json` (182 files: 26 items × 6 Vue frames + 26 React frames).
 
 ## Changelog
 
@@ -9757,7 +11490,7 @@ The component is built on `@ui-sdk/core`: `createAgent().snapshot()` sees parts 
 | Light | `docs/public/ui/schedule-form-light-375.png` | `docs/public/ui/schedule-form-light-768.png` | `docs/public/ui/schedule-form-light-1440.png` |
 | Dark  | `docs/public/ui/schedule-form-dark-375.png`  | `docs/public/ui/schedule-form-dark-768.png`  | `docs/public/ui/schedule-form-dark-1440.png`  |
 
-React frame (1280): `docs/public/ui/schedule-form-react.png`. Frame manifest: `docs/public/ui/manifest.json` (168 files: 24 items × 6 Vue frames + 24 React frames).
+React frame (1280): `docs/public/ui/schedule-form-react.png`. Frame manifest: `docs/public/ui/manifest.json` (182 files: 26 items × 6 Vue frames + 26 React frames).
 
 ## Changelog
 
@@ -9945,7 +11678,7 @@ The component is built on `@ui-sdk/core`: `createAgent().snapshot()` sees parts 
 | Light | `docs/public/ui/segmented-control-light-375.png` | `docs/public/ui/segmented-control-light-768.png` | `docs/public/ui/segmented-control-light-1440.png` |
 | Dark  | `docs/public/ui/segmented-control-dark-375.png`  | `docs/public/ui/segmented-control-dark-768.png`  | `docs/public/ui/segmented-control-dark-1440.png`  |
 
-React frame (1280): `docs/public/ui/segmented-control-react.png`. Frame manifest: `docs/public/ui/manifest.json` (168 files: 24 items × 6 Vue frames + 24 React frames).
+React frame (1280): `docs/public/ui/segmented-control-react.png`. Frame manifest: `docs/public/ui/manifest.json` (182 files: 26 items × 6 Vue frames + 26 React frames).
 
 ## Changelog
 
@@ -10111,7 +11844,7 @@ The component is built on `@ui-sdk/core`: `createAgent().snapshot()` sees parts 
 | Light | `docs/public/ui/select-light-375.png` | `docs/public/ui/select-light-768.png` | `docs/public/ui/select-light-1440.png` |
 | Dark  | `docs/public/ui/select-dark-375.png`  | `docs/public/ui/select-dark-768.png`  | `docs/public/ui/select-dark-1440.png`  |
 
-React frame (1280): `docs/public/ui/select-react.png`. Frame manifest: `docs/public/ui/manifest.json` (168 files: 24 items × 6 Vue frames + 24 React frames).
+React frame (1280): `docs/public/ui/select-react.png`. Frame manifest: `docs/public/ui/manifest.json` (182 files: 26 items × 6 Vue frames + 26 React frames).
 
 ## Changelog
 
@@ -10295,7 +12028,7 @@ The component is built on `@ui-sdk/core`: `createAgent().snapshot()` sees parts 
 | Light | `docs/public/ui/separator-light-375.png` | `docs/public/ui/separator-light-768.png` | `docs/public/ui/separator-light-1440.png` |
 | Dark  | `docs/public/ui/separator-dark-375.png`  | `docs/public/ui/separator-dark-768.png`  | `docs/public/ui/separator-dark-1440.png`  |
 
-React frame (1280): `docs/public/ui/separator-react.png`. Frame manifest: `docs/public/ui/manifest.json` (168 files: 24 items × 6 Vue frames + 24 React frames).
+React frame (1280): `docs/public/ui/separator-react.png`. Frame manifest: `docs/public/ui/manifest.json` (182 files: 26 items × 6 Vue frames + 26 React frames).
 
 ## Changelog
 
@@ -10465,7 +12198,7 @@ The component is built on `@ui-sdk/core`: `createAgent().snapshot()` sees parts 
 | Light | `docs/public/ui/sidebar-light-375.png` | `docs/public/ui/sidebar-light-768.png` | `docs/public/ui/sidebar-light-1440.png` |
 | Dark  | `docs/public/ui/sidebar-dark-375.png`  | `docs/public/ui/sidebar-dark-768.png`  | `docs/public/ui/sidebar-dark-1440.png`  |
 
-React frame (1280): `docs/public/ui/sidebar-react.png`. Frame manifest: `docs/public/ui/manifest.json` (168 files: 24 items × 6 Vue frames + 24 React frames).
+React frame (1280): `docs/public/ui/sidebar-react.png`. Frame manifest: `docs/public/ui/manifest.json` (182 files: 26 items × 6 Vue frames + 26 React frames).
 
 ## Changelog
 
@@ -10645,7 +12378,7 @@ The component is built on `@ui-sdk/core`: `createAgent().snapshot()` sees parts 
 | Light | `docs/public/ui/time-input-light-375.png` | `docs/public/ui/time-input-light-768.png` | `docs/public/ui/time-input-light-1440.png` |
 | Dark  | `docs/public/ui/time-input-dark-375.png`  | `docs/public/ui/time-input-dark-768.png`  | `docs/public/ui/time-input-dark-1440.png`  |
 
-React frame (1280): `docs/public/ui/time-input-react.png`. Frame manifest: `docs/public/ui/manifest.json` (168 files: 24 items × 6 Vue frames + 24 React frames).
+React frame (1280): `docs/public/ui/time-input-react.png`. Frame manifest: `docs/public/ui/manifest.json` (182 files: 26 items × 6 Vue frames + 26 React frames).
 
 ## Changelog
 
@@ -10830,7 +12563,7 @@ The component is built on `@ui-sdk/core`: `createAgent().snapshot()` sees parts 
 | Light | `docs/public/ui/tokens-list-light-375.png` | `docs/public/ui/tokens-list-light-768.png` | `docs/public/ui/tokens-list-light-1440.png` |
 | Dark  | `docs/public/ui/tokens-list-dark-375.png`  | `docs/public/ui/tokens-list-dark-768.png`  | `docs/public/ui/tokens-list-dark-1440.png`  |
 
-React frame (1280): `docs/public/ui/tokens-list-react.png`. Frame manifest: `docs/public/ui/manifest.json` (168 files: 24 items × 6 Vue frames + 24 React frames).
+React frame (1280): `docs/public/ui/tokens-list-react.png`. Frame manifest: `docs/public/ui/manifest.json` (182 files: 26 items × 6 Vue frames + 26 React frames).
 
 ## Changelog
 
@@ -10998,7 +12731,7 @@ The component is built on `@ui-sdk/core`: `createAgent().snapshot()` sees parts 
 | Light | `docs/public/ui/tooltip-light-375.png` | `docs/public/ui/tooltip-light-768.png` | `docs/public/ui/tooltip-light-1440.png` |
 | Dark  | `docs/public/ui/tooltip-dark-375.png`  | `docs/public/ui/tooltip-dark-768.png`  | `docs/public/ui/tooltip-dark-1440.png`  |
 
-React frame (1280): `docs/public/ui/tooltip-react.png`. Frame manifest: `docs/public/ui/manifest.json` (168 files: 24 items × 6 Vue frames + 24 React frames).
+React frame (1280): `docs/public/ui/tooltip-react.png`. Frame manifest: `docs/public/ui/manifest.json` (182 files: 26 items × 6 Vue frames + 26 React frames).
 
 ## Changelog
 
@@ -11200,7 +12933,7 @@ The component is built on `@ui-sdk/core`: `createAgent().snapshot()` sees parts 
 | Light | `docs/public/ui/upcoming-runs-light-375.png` | `docs/public/ui/upcoming-runs-light-768.png` | `docs/public/ui/upcoming-runs-light-1440.png` |
 | Dark  | `docs/public/ui/upcoming-runs-dark-375.png`  | `docs/public/ui/upcoming-runs-dark-768.png`  | `docs/public/ui/upcoming-runs-dark-1440.png`  |
 
-React frame (1280): `docs/public/ui/upcoming-runs-react.png`. Frame manifest: `docs/public/ui/manifest.json` (168 files: 24 items × 6 Vue frames + 24 React frames).
+React frame (1280): `docs/public/ui/upcoming-runs-react.png`. Frame manifest: `docs/public/ui/manifest.json` (182 files: 26 items × 6 Vue frames + 26 React frames).
 
 ## Changelog
 
@@ -11389,7 +13122,7 @@ The component is built on `@ui-sdk/core`: `createAgent().snapshot()` sees parts 
 | Light | `docs/public/ui/webhook-deliveries-light-375.png` | `docs/public/ui/webhook-deliveries-light-768.png` | `docs/public/ui/webhook-deliveries-light-1440.png` |
 | Dark  | `docs/public/ui/webhook-deliveries-dark-375.png`  | `docs/public/ui/webhook-deliveries-dark-768.png`  | `docs/public/ui/webhook-deliveries-dark-1440.png`  |
 
-React frame (1280): `docs/public/ui/webhook-deliveries-react.png`. Frame manifest: `docs/public/ui/manifest.json` (168 files: 24 items × 6 Vue frames + 24 React frames).
+React frame (1280): `docs/public/ui/webhook-deliveries-react.png`. Frame manifest: `docs/public/ui/manifest.json` (182 files: 26 items × 6 Vue frames + 26 React frames).
 
 ## Changelog
 

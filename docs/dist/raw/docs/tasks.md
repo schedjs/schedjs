@@ -36,10 +36,12 @@ tasks are disabled.
 }
 ```
 
-The file has three top-level blocks: `tasks` (the definitions), optional `runners`
+The file has the top-level blocks `tasks` (the definitions), optional `runners`
 (sandbox ceilings — the **first-run seed** of the runtime ceiling policy, see
-[Runtime ceiling policy](#runtime-ceiling-policy)) and optional `alerts`
-(platform-level status webhooks — see [Self-hosting → Status alerts](self-hosting#status-alerts)).
+[Runtime ceiling policy](#runtime-ceiling-policy)), optional `alerts`
+(platform-level status webhooks — see [Self-hosting → Status alerts](self-hosting#status-alerts))
+and optional `subscriptions` (file-managed outgoing webhook subscriptions — see
+[Outgoing subscriptions](#outgoing-subscriptions-subscriptions)).
 A programmatic `createDaemon({ alerts })` option overrides the file's `alerts` block.
 
 ### Per-task alert routing
@@ -83,6 +85,13 @@ see [Self-hosting → Status alerts](self-hosting#status-alerts) for the recover
 - Malformed `alerts` (bad status, non-boolean `onMissed`/`onSyncFailed`, `onStreak`
 that is not an integer ≥ 1, webhook without a string `url`) fails at load, not on
 runs — in the root block and in a per-task block alike.
+- **Delivery** — alerts are durable outgoing webhook preset subscriptions
+(`preset: 'alerts'`): the root `alerts` block becomes the `alerts` preset, a task
+with its own `alerts.webhook` becomes `alerts:<sha256(taskName)[:16]>`. They are
+file-managed (`409 file-managed` for API mutations), retry 10 times over up to
+96 h, keep a delivery journal/DLQ with resubmit/discard, and send the legacy
+`X-Sched-Signature-256` header when `alerts.webhook.secret` is configured. See
+[Outgoing webhooks → Alerts preset](outbound-webhooks#alerts-preset-subscriptions).
 
 ## Priority, retry and the run deadline
 
@@ -1128,6 +1137,180 @@ Sync semantics: webhooks upsert by id; removed from the file → `disabled: true
 sync clears its own flag while an operator disable stays; runtime webhooks are never
 touched. Order on sync: removed webhooks are marked first, then `${ENV}` is resolved
 for the present ones only — a removed webhook whose env var is gone never breaks sync.
+
+## Outgoing subscriptions (`subscriptions[]`)
+
+A top-level `subscriptions[]` block declares **file-managed outgoing webhook
+subscriptions** — sched signs and POSTs matching events to `url`:
+
+```json
+{
+  "tasks": [{ "name": "nightly-backup", "runner": "http", "config": { "url": "http://worker:3000/backup" } }],
+  "subscriptions": [
+    {
+      "dedupKey": "ops-events",
+      "url": "https://hooks.example.com/sched",
+      "secret": "${SCHED_OUTBOUND_SECRET}",
+      "types": ["run.failed", "run.succeeded"],
+      "taskNames": ["nightly-*"],
+      "externalIds": null,
+      "headers": { "X-Team": "${TEAM_TOKEN}" },
+      "allowPrivate": false,
+      "timeoutMs": 5000,
+      "paused": false
+    }
+  ]
+}
+```
+
+<table>
+<thead>
+  <tr>
+    <th>
+      Field
+    </th>
+    
+    <th>
+      Notes
+    </th>
+  </tr>
+</thead>
+
+<tbody>
+  <tr>
+    <td>
+      <code>
+        dedupKey
+      </code>
+    </td>
+    
+    <td>
+      required, trimmed, unique in the file; <code>
+        alerts
+      </code>
+      
+       and <code>
+        alerts:*
+      </code>
+      
+       are reserved (<code>
+        reserved-dedup-key
+      </code>
+      
+      ); id derived: <code>
+        sub_<sha256(dedupKey)[:24]>
+      </code>
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        url
+      </code>
+      
+      , <code>
+        secret
+      </code>
+      
+      , <code>
+        types
+      </code>
+    </td>
+    
+    <td>
+      required; <code>
+        types
+      </code>
+      
+       is a non-empty list of the 12 event types; validation codes as in the admin API
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        taskNames
+      </code>
+      
+      , <code>
+        externalIds
+      </code>
+    </td>
+    
+    <td>
+      optional glob arrays (<code>
+        *
+      </code>
+      
+      , case-sensitive, <code>
+        [A-Za-z0-9_.:-]
+      </code>
+      
+      ); null/omitted = all
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        headers
+      </code>
+    </td>
+    
+    <td>
+      optional <code>
+        { name: value }
+      </code>
+      
+      ; reserved headers rejected (<code>
+        invalid-header
+      </code>
+      
+      )
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        allowPrivate
+      </code>
+      
+      , <code>
+        timeoutMs
+      </code>
+      
+      , <code>
+        paused
+      </code>
+    </td>
+    
+    <td>
+      optional; <code>
+        timeoutMs
+      </code>
+      
+       integer in <code>
+        1000..60000
+      </code>
+    </td>
+  </tr>
+</tbody>
+</table>
+
+The whole list is validated eagerly — any error fails the file load (`outbound subscription <id>: …`). `${ENV}` placeholders are substituted **only** in
+`secret` and header values on the file-load path; a missing variable fails fast
+with `outbound subscription <id>: missing env <NAME>`.
+
+Sync semantics: entries upsert by id (preserving `createdAt`, `previousSecret`,
+`lastDeliveredAt`) and are `fileManaged: true` (API mutations → `409 file-managed`). A removed entry is disabled with `disabledBy: 'sync'` and its
+pending deliveries are cancelled; a returned entry clears the sync disable and
+sets `enabledAt = now`. Operator-disabled rows stay disabled; an `auto`/`gone`
+disabled row is re-enabled when `url` or `secret` changes. A `secret` change
+rotates the secret (old valid 24 h; one CAS retry, then logged and skipped).
+Runtime subscriptions are never touched. Full delivery semantics:
+[Outgoing webhooks](outbound-webhooks).
 
 ## Pause — two levels (AND semantics)
 

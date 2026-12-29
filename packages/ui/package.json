@@ -1,6 +1,6 @@
 {
   "name": "@schedjs/ui",
-  "version": "1.2.1",
+  "version": "1.3.0",
   "description": "Standalone sched admin UI — `sched-ui serve` (React app built from UI registry items + Admin API proxy)",
   "type": "module",
   "bin": {

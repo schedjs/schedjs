@@ -106,7 +106,7 @@ describe('sqlite adapter — access schema step (task:5827)', () => {
     ]);
     // the legacy table is kept intact (drop is a next-major decision)
     expect((db.prepare('SELECT COUNT(*) AS c FROM trigger_tokens').get() as { c: number }).c).toBe(3);
-    expect(schemaVersion(db)).toBe(16);
+    expect(schemaVersion(db)).toBe(17);
 
     // old plaintext hashes keep authenticating, through both the legacy alias and api_keys
     expect(await storage.getTriggerTokenByHash('a'.repeat(64))).toEqual({
@@ -137,7 +137,7 @@ describe('sqlite adapter — access schema step (task:5827)', () => {
     createSqliteStorage(db);
     createSqliteStorage(db);
     expect(apiKeyRows(db)).toEqual(before);
-    expect(schemaVersion(db)).toBe(16);
+    expect(schemaVersion(db)).toBe(17);
   });
 
   it('a pre-existing api_keys row with the same keyHash is left untouched (field check)', () => {
@@ -177,7 +177,7 @@ describe('sqlite adapter — access schema step (task:5827)', () => {
       const c = (db2.prepare('SELECT COUNT(*) AS c FROM api_keys').get() as { c: number }).c;
       expect(c).toBe(3);
       expect((db1.prepare('SELECT COUNT(*) AS c FROM api_keys').get() as { c: number }).c).toBe(3);
-      expect(schemaVersion(db2)).toBe(16);
+      expect(schemaVersion(db2)).toBe(17);
     } finally {
       db1.close();
       db2.close();
@@ -249,5 +249,164 @@ describe('sqlite adapter — access schema step (task:5827)', () => {
     const row = db.prepare('SELECT * FROM trigger_tokens WHERE id = ?').get('tok-9') as Record<string, unknown>;
     expect(row.token_hash).toBe('z'.repeat(64));
     expect(row.label).toBe('ci-v2');
+  });
+});
+
+describe('sqlite adapter — v17 outbound schema (task:6066, requirements:265 AC2/AC5)', () => {
+  const OUTBOUND_TABLES = ['outbound_subscriptions', 'outbound_events', 'outbound_deliveries'];
+  const OUTBOUND_INDEXES = [
+    'idx_outbound_subs_dedup',
+    'idx_outbound_events_type_at',
+    'idx_outbound_events_at',
+    'idx_outbound_events_fanout',
+    'idx_outbound_del_sub_at',
+    'idx_outbound_del_claim',
+    'idx_outbound_del_lease',
+    'idx_outbound_del_event',
+    'idx_outbound_del_event_sub',
+  ];
+
+  function names(db: DatabaseSync, type: 'table' | 'index'): string[] {
+    return (
+      db.prepare(`SELECT name FROM sqlite_master WHERE type = ? AND name NOT LIKE 'sqlite_%' ORDER BY name`).all(type) as Array<{
+        name: string;
+      }>
+    ).map((r) => r.name);
+  }
+
+  function seedV16(db: DatabaseSync): void {
+    db.exec(`
+      CREATE TABLE sched_schema_version (version INTEGER NOT NULL PRIMARY KEY);
+      INSERT INTO sched_schema_version (version) VALUES (16);
+      CREATE TABLE scheduled_tasks (
+        name TEXT PRIMARY KEY, runner TEXT NOT NULL DEFAULT 'http', schedule_json TEXT NOT NULL,
+        tz TEXT NOT NULL DEFAULT 'UTC', config_json TEXT NOT NULL DEFAULT '{}', next_run_at INTEGER,
+        last_run_at INTEGER, locked_at INTEGER, fail_count INTEGER NOT NULL DEFAULT 0,
+        priority INTEGER NOT NULL DEFAULT 0, retry_json TEXT, retry_count INTEGER NOT NULL DEFAULT 0,
+        last_run_id TEXT, paused INTEGER NOT NULL DEFAULT 0, disabled INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
+      INSERT INTO scheduled_tasks (name, schedule_json, created_at, updated_at)
+        VALUES ('legacy-task', '{"kind":"cron","cron":"0 9 * * *"}', 1, 1);
+    `);
+  }
+
+  it('creates the three outbound tables and all nine indexes on an existing v16 DB and keeps legacy rows', () => {
+    const db = new DatabaseSync(':memory:');
+    seedV16(db);
+    createSqliteStorage(db);
+
+    expect(schemaVersion(db)).toBe(17);
+    expect(names(db, 'table')).toEqual(expect.arrayContaining(OUTBOUND_TABLES));
+    expect(names(db, 'index')).toEqual(expect.arrayContaining(OUTBOUND_INDEXES));
+    expect((db.prepare(`SELECT COUNT(*) AS c FROM scheduled_tasks WHERE name = 'legacy-task'`).get() as { c: number }).c).toBe(1);
+    const subCols = (db.prepare(`PRAGMA table_info(outbound_subscriptions)`).all() as Array<{ name: string }>).map((c) => c.name);
+    expect(subCols).toEqual(
+      expect.arrayContaining([
+        'id',
+        'url',
+        'secret',
+        'previous_secret',
+        'previous_secret_expires_at',
+        'types_json',
+        'task_names_json',
+        'external_ids_json',
+        'headers_json',
+        'allow_private',
+        'timeout_ms',
+        'paused',
+        'disabled',
+        'disabled_by',
+        'disabled_at',
+        'enabled_at',
+        'last_delivered_at',
+        'preset',
+        'preset_config_json',
+        'file_managed',
+        'dedup_key',
+        'created_at',
+        'updated_at',
+      ]),
+    );
+    const delCols = (db.prepare(`PRAGMA table_info(outbound_deliveries)`).all() as Array<{ name: string }>).map((c) => c.name);
+    expect(delCols).toEqual(
+      expect.arrayContaining([
+        'id',
+        'event_id',
+        'subscription_id',
+        'status',
+        'reason',
+        'attempts',
+        'attempt_log_seq',
+        'next_attempt_at',
+        'lease_token',
+        'lease_until',
+        'last_status_code',
+        'last_error',
+        'attempt_log_json',
+        'created_at',
+        'resubmitted_at',
+        'resubmit_count',
+        'finished_at',
+      ]),
+    );
+    expect(
+      (db.prepare(`SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_outbound_del_event_sub'`).get() as {
+        sql: string;
+      }).sql,
+    ).toMatch(/CREATE UNIQUE INDEX/i);
+  });
+
+  it('re-open on v17 is idempotent: no duplicates, no schema error, data survives', () => {
+    const db = new DatabaseSync(':memory:');
+    seedV16(db);
+    const storage = createSqliteStorage(db);
+    const tablesBefore = names(db, 'table');
+    const indexesBefore = names(db, 'index');
+    expect(() => createSqliteStorage(db)).not.toThrow();
+    expect(() => createSqliteStorage(db)).not.toThrow();
+    expect(names(db, 'table')).toEqual(tablesBefore);
+    expect(names(db, 'index')).toEqual(indexesBefore);
+    expect(schemaVersion(db)).toBe(17);
+    expect((db.prepare(`SELECT COUNT(*) AS c FROM scheduled_tasks`).get() as { c: number }).c).toBe(1);
+    void storage;
+  });
+
+  it('sqlite with tablePrefix creates prefixed outbound tables and leaves a host table of the same name alone', async () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec(`CREATE TABLE outbound_events (id INTEGER PRIMARY KEY, payload TEXT)`);
+    db.exec(`INSERT INTO outbound_events (id, payload) VALUES (1, 'host')`);
+    const storage = createSqliteStorage(db, { tablePrefix: 'sched_' });
+    await storage.upsertOutboundSubscription({
+      id: 'sub-1',
+      url: 'https://example.test/hook',
+      secret: 'whsec_x',
+      previousSecret: null,
+      previousSecretExpiresAt: null,
+      types: ['run.failed'],
+      taskNames: null,
+      externalIds: null,
+      headers: null,
+      allowPrivate: false,
+      timeoutMs: null,
+      paused: false,
+      disabled: false,
+      disabledBy: null,
+      disabledAt: null,
+      enabledAt: new Date('2026-08-16T09:00:00Z'),
+      lastDeliveredAt: null,
+      preset: null,
+      presetConfig: null,
+      fileManaged: false,
+      dedupKey: null,
+      createdAt: new Date('2026-08-16T09:00:00Z'),
+      updatedAt: new Date('2026-08-16T09:00:00Z'),
+    });
+    expect(names(db, 'table')).toEqual(
+      expect.arrayContaining(['sched_outbound_subscriptions', 'sched_outbound_events', 'sched_outbound_deliveries']),
+    );
+    expect(names(db, 'index')).toEqual(expect.arrayContaining(OUTBOUND_INDEXES.map((n) => `sched_${n}`)));
+    expect((db.prepare(`SELECT payload FROM outbound_events WHERE id = 1`).get() as { payload: string }).payload).toBe('host');
+    expect((await storage.listOutboundSubscriptions()).map((x) => x.id)).toEqual(['sub-1']);
   });
 });

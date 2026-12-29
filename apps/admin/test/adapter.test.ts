@@ -294,3 +294,78 @@ describe('admin adapter', () => {
     );
   });
 });
+
+describe('admin adapter — outbound webhooks (task:6083, canon C15)', () => {
+  it('maps the outbound surface: subscriptions, actions, rotate, events, deliveries, stats', async () => {
+    const routes: Array<{ method: string; url: string; body?: unknown }> = [];
+    const { client } = clientWith((url, init) => {
+      const parsed = new URL(url, 'http://localhost');
+      const method = init.method ?? 'GET';
+      const body = init.body ? JSON.parse(String(init.body)) : undefined;
+      routes.push({ method, url: parsed.pathname + parsed.search, ...(body !== undefined ? { body } : {}) });
+      if (parsed.pathname === '/api/outbound/subscriptions' && method === 'GET') return jsonResponse({ subscriptions: [{ id: 'sub_1' }] });
+      if (parsed.pathname === '/api/outbound/subscriptions' && method === 'POST') {
+        return jsonResponse({ subscription: { id: 'sub_new' }, secret: 'whsec_NEW' }, 201);
+      }
+      if (parsed.pathname === '/api/outbound/subscriptions/sub_1' && method === 'PATCH') {
+        return jsonResponse({ subscription: { id: 'sub_1', timeoutMs: 5000 } });
+      }
+      if (parsed.pathname === '/api/outbound/subscriptions/sub_1' && method === 'DELETE') {
+        return jsonResponse({ deleted: true, cancelledDeliveries: 2 });
+      }
+      if (/^\/api\/outbound\/subscriptions\/sub_1\/(pause|resume|disable|enable)$/.test(parsed.pathname)) {
+        return jsonResponse({ subscription: { id: 'sub_1', paused: parsed.pathname.endsWith('/pause') } });
+      }
+      if (parsed.pathname === '/api/outbound/subscriptions/sub_1/rotate') {
+        return jsonResponse({ id: 'sub_1', secret: 'whsec_ROT', previousSecretExpiresAt: '2026-02-02T00:00:00.000Z' });
+      }
+      if (parsed.pathname === '/api/outbound/event-types') return jsonResponse({ types: [{ type: 'run.failed', contractVersion: 1, description: 'x' }] });
+      if (parsed.pathname === '/api/outbound/events') return jsonResponse({ events: [{ id: 'evt_1' }], nextCursor: null });
+      if (parsed.pathname === '/api/outbound/deliveries') return jsonResponse({ deliveries: [{ id: 'dlv_1' }], nextCursor: 'c1' });
+      if (parsed.pathname === '/api/outbound/deliveries/dlv_1') return jsonResponse({ delivery: { id: 'dlv_1', status: 'dead' } });
+      if (parsed.pathname === '/api/outbound/deliveries/dlv_1/resubmit') return jsonResponse({ delivery: { id: 'dlv_1', status: 'pending' } });
+      if (parsed.pathname === '/api/outbound/deliveries/dlv_1/discard') return jsonResponse({ delivery: { id: 'dlv_1', status: 'discarded' } });
+      if (parsed.pathname === '/api/outbound/stats') {
+        return jsonResponse({ pending: 1, inflight: 0, dead: 2, oldestPendingAt: null, oldestDeadAt: null, subscriptions: 1, deadBySubscription: { sub_1: 2 } });
+      }
+      return jsonResponse({ error: 'not found' }, 404);
+    });
+
+    expect(await client.listOutboundSubscriptions()).toEqual([{ id: 'sub_1' }]);
+    expect(await client.createOutboundSubscription({ url: 'https://a.test/h', types: ['run.failed'], headers: { 'X-A': '1' } })).toEqual({
+      subscription: { id: 'sub_new' },
+      secret: 'whsec_NEW',
+    });
+    expect(await client.updateOutboundSubscription('sub_1', { timeoutMs: 5000 })).toEqual({ id: 'sub_1', timeoutMs: 5000 });
+    expect(await client.deleteOutboundSubscription('sub_1')).toEqual({ deleted: true, cancelledDeliveries: 2 });
+    expect((await client.outboundSubscriptionAction('sub_1', 'pause')).paused).toBe(true);
+    expect(await client.rotateOutboundSubscriptionSecret('sub_1')).toMatchObject({ id: 'sub_1', secret: 'whsec_ROT' });
+    expect(await client.listOutboundEventTypes()).toEqual([{ type: 'run.failed', contractVersion: 1, description: 'x' }]);
+    expect(await client.listOutboundEvents({ type: 'run.failed', limit: 10, cursor: 'abc' })).toEqual({ events: [{ id: 'evt_1' }], nextCursor: null });
+    expect(await client.listOutboundDeliveries({ subscriptionId: 'sub_1', status: 'dead', eventType: 'run.failed' })).toEqual({
+      deliveries: [{ id: 'dlv_1' }],
+      nextCursor: 'c1',
+    });
+    expect(await client.getOutboundDelivery('dlv_1')).toEqual({ id: 'dlv_1', status: 'dead' });
+    expect(await client.resubmitOutboundDelivery('dlv_1')).toEqual({ id: 'dlv_1', status: 'pending' });
+    expect(await client.discardOutboundDelivery('dlv_1')).toEqual({ id: 'dlv_1', status: 'discarded' });
+    expect(await client.getOutboundStats()).toMatchObject({ dead: 2 });
+
+    expect(routes).toEqual(
+      expect.arrayContaining([
+        { method: 'GET', url: '/api/outbound/subscriptions' },
+        { method: 'POST', url: '/api/outbound/subscriptions', body: { url: 'https://a.test/h', types: ['run.failed'], headers: { 'X-A': '1' } } },
+        { method: 'PATCH', url: '/api/outbound/subscriptions/sub_1', body: { timeoutMs: 5000 } },
+        { method: 'DELETE', url: '/api/outbound/subscriptions/sub_1' },
+        { method: 'POST', url: '/api/outbound/subscriptions/sub_1/pause' },
+        { method: 'POST', url: '/api/outbound/subscriptions/sub_1/rotate' },
+        { method: 'GET', url: '/api/outbound/events?type=run.failed&limit=10&cursor=abc' },
+        { method: 'GET', url: '/api/outbound/deliveries?subscriptionId=sub_1&status=dead&eventType=run.failed' },
+        { method: 'GET', url: '/api/outbound/deliveries/dlv_1' },
+        { method: 'POST', url: '/api/outbound/deliveries/dlv_1/resubmit' },
+        { method: 'POST', url: '/api/outbound/deliveries/dlv_1/discard' },
+        { method: 'GET', url: '/api/outbound/stats' },
+      ]),
+    );
+  });
+});

@@ -5,6 +5,8 @@ import QueueHealth from '../../packages/registry/items/queue-health/vue/queue-he
 import RunsBlock from '../../packages/registry/items/runs-block/vue/runs-block.vue';
 import ScheduleForm from '../../packages/registry/items/schedule-form/vue/schedule-form.vue';
 import WebhookDeliveries from '../../packages/registry/items/webhook-deliveries/vue/webhook-deliveries.vue';
+import OutboundSubscriptions from '../../packages/registry/items/outbound-subscriptions/vue/outbound-subscriptions.vue';
+import OutboundDeliveries from '../../packages/registry/items/outbound-deliveries/vue/outbound-deliveries.vue';
 import TokensList from '../../packages/registry/items/tokens-list/vue/tokens-list.vue';
 import UpcomingRuns from '../../packages/registry/items/upcoming-runs/vue/upcoming-runs.vue';
 import DataTable from '../../packages/registry/items/data-table/vue/data-table.vue';
@@ -36,7 +38,16 @@ import DatePicker from '../../packages/registry/items/date-picker/vue/date-picke
 import TimeInput from '../../packages/registry/items/time-input/vue/time-input.vue';
 import Alert from '../../packages/registry/items/alert/vue/alert.vue';
 import CreateDialog, { DialogActions } from '../../packages/registry/items/create-dialog/vue/create-dialog.vue';
-import { TABLE_COLUMNS, TABLE_ROWS, logLines, type DemoItem } from './demos-data.js';
+import {
+  OUTBOUND_DELIVERY_DETAIL,
+  OUTBOUND_DELIVERY_ROWS,
+  OUTBOUND_SUBSCRIPTION_ROWS,
+  OUTBOUND_SUBSCRIPTION_STATS,
+  TABLE_COLUMNS,
+  TABLE_ROWS,
+  logLines,
+  type DemoItem,
+} from './demos-data.js';
 
 export function vueDemo(item: DemoItem): { component: unknown; props: Record<string, unknown> } {
   switch (item) {
@@ -116,6 +127,24 @@ export function vueDemo(item: DemoItem): { component: unknown; props: Record<str
             { id: 'd2', status: 'delivered', attempts: 1, at: '2026-01-01T00:01:00.000Z' },
           ],
           page: 1,
+          hasMore: true,
+        },
+      };
+    case 'outbound-subscriptions':
+      return {
+        component: OutboundSubscriptions,
+        props: { subscriptions: OUTBOUND_SUBSCRIPTION_ROWS, stats: OUTBOUND_SUBSCRIPTION_STATS },
+      };
+    case 'outbound-deliveries':
+      return {
+        component: OutboundDeliveries,
+        props: {
+          deliveries: OUTBOUND_DELIVERY_ROWS,
+          subscriptions: [
+            { id: 'sub_alerts', url: 'https://alerts.example/hook' },
+            { id: 'sub_slow', url: 'https://slow.example/hook' },
+          ],
+          detail: OUTBOUND_DELIVERY_DETAIL,
           hasMore: true,
         },
       };

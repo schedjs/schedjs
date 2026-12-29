@@ -1,6 +1,63 @@
-# Incoming webhooks
+# Webhooks — incoming and outgoing
 
-> Turn provider webhook events into scheduled runs — ingress listener, tasks.json webhooks[], signature verification, filter/template mapping, delivery journal and secret rotation
+> Incoming webhooks turn provider events into scheduled runs; outgoing webhooks push sched events to your endpoints — signatures, filters, mapping, delivery journals and rotation
+
+sched has two webhook directions that share the delivery-journal vocabulary
+but nothing else:
+
+<table>
+<thead>
+  <tr>
+    <th>
+      Direction
+    </th>
+    
+    <th>
+      Who calls whom
+    </th>
+    
+    <th>
+      Page
+    </th>
+  </tr>
+</thead>
+
+<tbody>
+  <tr>
+    <td>
+      <strong>
+        Incoming
+      </strong>
+    </td>
+    
+    <td>
+      an external provider (GitHub, Stripe, Telegram, your service) POSTs to sched's ingress listener and fires a task
+    </td>
+    
+    <td>
+      this page
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <strong>
+        Outgoing
+      </strong>
+    </td>
+    
+    <td>
+      sched emits run/schedule/queue events and signed POSTs them to your HTTPS endpoint, with retries and a DLQ
+    </td>
+    
+    <td>
+      <a href="outbound-webhooks">
+        Outgoing webhooks
+      </a>
+    </td>
+  </tr>
+</tbody>
+</table>
 
 Incoming webhooks let an external event (a GitHub push, a Stripe payment, a
 Telegram update, or your own service) fire a sched task. Each accepted delivery
@@ -614,3 +671,11 @@ or a private network; rate limiting at the edge if you need per-client IPs.
 - The ingress listener is separate from the admin API — do not expose the admin
 port publicly to compensate.
 - See [Security](security) for the full posture.
+
+## Outgoing webhooks
+
+Pushing sched events to your endpoints (12 event types, Standard Webhooks
+signatures, retries, DLQ, `subscriptions[]` in `tasks.json`) is covered on the
+[Outgoing webhooks](outbound-webhooks) page. The two layers are independent:
+incoming needs `--ingress-port`, outgoing needs no listener — only the
+destination URL.

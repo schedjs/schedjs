@@ -1,7 +1,7 @@
 import { describe, expect, it, beforeEach, afterAll } from 'vitest';
 import { MongoClient } from 'mongodb';
 import { createMongoStorage } from '../src/index.js';
-import { storageContractTests } from '@schedjs/core/storage-contract';
+import { storageContractTests, outboundStorageContractTests } from '@schedjs/core/storage-contract';
 import type { Storage } from '@schedjs/core';
 
 const MONGO_URL = process.env.MONGO_URL ?? 'mongodb://127.0.0.1:27017';
@@ -32,11 +32,89 @@ describe('mongo adapter', () => {
       db.collection('sched_policy').deleteMany({}),
       db.collection('sched_source_audit').deleteMany({}),
       db.collection('sched_source_task_drift').deleteMany({}),
+      db.collection('sched_outbound_subscriptions').deleteMany({}),
+      db.collection('sched_outbound_events').deleteMany({}),
+      db.collection('sched_outbound_deliveries').deleteMany({}),
     ]);
     storage = await createMongoStorage(db);
   });
 
   storageContractTests({ describe, it, expect, beforeEach }, 'mongo', () => storage);
+  outboundStorageContractTests({ describe, it, expect, beforeEach }, 'mongo', () => storage);
+
+  describe('outbound indexes (requirements:265 AC4, task:6069)', () => {
+    const keysOf = async (coll: string) =>
+      (await db.collection(coll).indexes()).map((i) => ({
+        name: i.name,
+        key: i.key,
+        unique: i.unique === true,
+        partial: !!i.partialFilterExpression,
+      }));
+
+    it('creates the three outbound collections with all C1 indexes at open', { timeout: 30_000 }, async () => {
+      expect(await keysOf('sched_outbound_subscriptions')).toEqual(
+        expect.arrayContaining([
+          { name: 'idx_outbound_subs_id', key: { id: 1 }, unique: true, partial: false },
+          { name: 'idx_outbound_subs_dedup', key: { dedupKey: 1 }, unique: true, partial: true },
+        ]),
+      );
+      expect(await keysOf('sched_outbound_events')).toEqual(
+        expect.arrayContaining([
+          { name: 'idx_outbound_events_id', key: { id: 1 }, unique: true, partial: false },
+          { name: 'idx_outbound_events_type_at', key: { type: 1, occurredAt: -1 }, unique: false, partial: false },
+          { name: 'idx_outbound_events_at', key: { occurredAt: -1 }, unique: false, partial: false },
+          { name: 'idx_outbound_events_fanout', key: { fanoutDone: 1 }, unique: false, partial: false },
+        ]),
+      );
+      expect(await keysOf('sched_outbound_deliveries')).toEqual(
+        expect.arrayContaining([
+          { name: 'idx_outbound_del_id', key: { id: 1 }, unique: true, partial: false },
+          { name: 'idx_outbound_del_sub_at', key: { subscriptionId: 1, createdAt: -1 }, unique: false, partial: false },
+          {
+            name: 'idx_outbound_del_claim',
+            key: { status: 1, nextAttemptAt: 1, createdAt: 1, id: 1 },
+            unique: false,
+            partial: false,
+          },
+          { name: 'idx_outbound_del_lease', key: { status: 1, leaseUntil: 1 }, unique: false, partial: false },
+          { name: 'idx_outbound_del_event', key: { eventId: 1 }, unique: false, partial: false },
+          { name: 'idx_outbound_del_event_sub', key: { eventId: 1, subscriptionId: 1 }, unique: true, partial: false },
+        ]),
+      );
+    });
+
+    it('dedupKey partial unique allows many null dedupKeys but rejects duplicates', { timeout: 30_000 }, async () => {
+      const base = {
+        url: 'https://hooks.example.test/x',
+        secret: 'whsec',
+        previousSecret: null,
+        previousSecretExpiresAt: null,
+        types: ['run.failed'],
+        taskNames: null,
+        externalIds: null,
+        headers: null,
+        allowPrivate: false,
+        timeoutMs: null,
+        paused: false,
+        disabled: false,
+        disabledBy: null,
+        disabledAt: null,
+        enabledAt: new Date(1),
+        lastDeliveredAt: null,
+        preset: null,
+        presetConfig: null,
+        fileManaged: false,
+        createdAt: new Date(1),
+        updatedAt: new Date(1),
+      };
+      await storage.upsertOutboundSubscription({ ...base, id: 'sub-a', dedupKey: null } as never);
+      await storage.upsertOutboundSubscription({ ...base, id: 'sub-b', dedupKey: null } as never);
+      await storage.upsertOutboundSubscription({ ...base, id: 'sub-c', dedupKey: 'k1' } as never);
+      await expect(
+        storage.upsertOutboundSubscription({ ...base, id: 'sub-d', dedupKey: 'k1' } as never),
+      ).rejects.toThrow();
+    });
+  });
 
   describe('legacy schedule synthesis (F2)', () => {
     // Legacy books/mongo DBs (storage-mongo 0.2.x) hold the schedule ON the task

@@ -33,6 +33,17 @@ import {
   type DeliveryRow,
   type TriggerTokenRow,
   type CreateTriggerTokenInput,
+  type OutboundAction,
+  type OutboundDeliveryDetail,
+  type OutboundDeliverySummary,
+  type OutboundEventFilter,
+  type OutboundEventRow,
+  type OutboundEventType,
+  type OutboundSecretRotated,
+  type OutboundStats,
+  type OutboundSubscriptionInput,
+  type OutboundSubscriptionPatch,
+  type OutboundSubscriptionRow,
 } from './adapter.js';
 import type { AppConfig } from './config.js';
 import { AppShell } from './AppShell.js';
@@ -51,6 +62,17 @@ import { KeyNewView, KeysView, type IssuedKey } from './views/KeysView.js';
 import { AuditView } from './views/AuditView.js';
 import { OverviewView } from './views/OverviewView.js';
 import { WebhookDetailView, WebhookNewView, WebhooksView, type WebhookDeliveryFilter } from './views/WebhooksView.js';
+import {
+  OutboundDeliveriesView,
+  OutboundDeliveryDetailView,
+  OutboundEventsView,
+  OutboundSecretDialog,
+  OutboundSubscriptionDetailView,
+  OutboundSubscriptionNewView,
+  OutboundSubscriptionsView,
+  OutboundSubTabs,
+  WebhookTabs,
+} from './views/OutboundView.js';
 import { TokenNewView, TokensView, type IssuedTriggerToken } from './views/TokensView.js';
 import { EntityLink, NavContext } from './components/screen.js';
 import { useDebounced } from './components/use-debounced.js';
@@ -93,6 +115,21 @@ function webhookErrorText(err: unknown): string {
   if (err instanceof AdminApiError) {
     if (err.status === 401) return 'session expired — sign in again';
     if (err.status === 403) return 'forbidden — admin role required';
+  }
+  return raw;
+}
+
+/** Server outbound error codes to readable text (task:6083, canon C15). */
+function outboundErrorText(err: unknown): string {
+  const raw = errorText(err);
+  if (raw === 'file-managed') return 'file-managed subscription — declared in tasks.json, edit the file instead';
+  if (raw === 'forbidden') return 'forbidden — operator role required';
+  if (raw === 'invalid-url') return 'invalid url — use https and a public host (or allow private)';
+  if (raw === 'invalid-type') return 'invalid event type';
+  if (raw === 'invalid-cursor') return 'invalid cursor';
+  if (err instanceof AdminApiError) {
+    if (err.status === 401) return 'session expired — sign in again';
+    if (err.status === 403) return 'forbidden — operator role required';
   }
   return raw;
 }
@@ -141,6 +178,15 @@ export function AdminApp({ config }: { config: AppConfig }) {
   const [tokensNote, setTokensNote] = useState('');
   const [tokensBusy, setTokensBusy] = useState(false);
   const [issuedTriggerToken, setIssuedTriggerToken] = useState<IssuedTriggerToken | null>(null);
+  const [outboundNote, setOutboundNote] = useState('');
+  const [outboundBusy, setOutboundBusy] = useState(false);
+  const [issuedOutboundSecret, setIssuedOutboundSecret] = useState<{ title: string; plaintext: string } | null>(null);
+  const [outboundDeliveryFilter, setOutboundDeliveryFilter] = useState<{
+    subscriptionId?: string;
+    status?: string;
+    eventType?: string;
+  }>({});
+  const [outboundEventFilter, setOutboundEventFilter] = useState<OutboundEventFilter>({});
 
   // --- data layer: every table reads through useResource (one mechanism,
   // silent refreshes — the table never unmounts on a poll) ---
@@ -233,6 +279,64 @@ export function AdminApp({ config }: { config: AppConfig }) {
     pollMs: routePoll(route === 'tokens' && adminRole),
     errorText: accessErrorText,
   });
+
+  const onOutboundRoute = route.startsWith('outbound/');
+  const outboundStatsRes = useResource(() => client.getOutboundStats(), {
+    initial: null as OutboundStats | null,
+    enabled: ready && (route === 'overview' || onOutboundRoute),
+    pollMs: routePoll(route === 'overview' || onOutboundRoute),
+    errorText: outboundErrorText,
+  });
+  const outboundSubsRes = useResource(() => client.listOutboundSubscriptions(), {
+    initial: [] as OutboundSubscriptionRow[],
+    enabled: ready && (route === 'overview' || onOutboundRoute || route === 'webhooks'),
+    pollMs: routePoll(route === 'overview' || onOutboundRoute),
+    errorText: outboundErrorText,
+  });
+  const outboundTypesRes = useResource(() => client.listOutboundEventTypes(), {
+    initial: [] as OutboundEventType[],
+    enabled: ready && onOutboundRoute,
+    errorText: outboundErrorText,
+  });
+  const outboundEventsRes = useResource(
+    async () => {
+      const res = await client.listOutboundEvents({ ...outboundEventFilter, limit: 100 });
+      return { events: res.events, nextCursor: res.nextCursor };
+    },
+    {
+      initial: { events: [] as OutboundEventRow[], nextCursor: null as string | null },
+      key: JSON.stringify(outboundEventFilter),
+      enabled: ready && route === 'outbound/events',
+      pollMs: routePoll(route === 'outbound/events'),
+      errorText: outboundErrorText,
+    },
+  );
+  const outboundDeliveriesRes = useResource(
+    async () => {
+      const res = await client.listOutboundDeliveries({ ...outboundDeliveryFilter, limit: 100 });
+      return { deliveries: res.deliveries, nextCursor: res.nextCursor };
+    },
+    {
+      initial: { deliveries: [] as OutboundDeliverySummary[], nextCursor: null as string | null },
+      key: JSON.stringify(outboundDeliveryFilter),
+      enabled: ready && route === 'outbound/deliveries',
+      pollMs: routePoll(route === 'outbound/deliveries'),
+      errorText: outboundErrorText,
+    },
+  );
+  const outboundDeliveryId = route === 'outbound/deliveries' && detailId ? detailId : null;
+  const outboundDeliveryRes = useResource(
+    async () => {
+      if (!outboundDeliveryId) return { delivery: null as OutboundDeliveryDetail | null };
+      return { delivery: await client.getOutboundDelivery(outboundDeliveryId) };
+    },
+    {
+      initial: { delivery: null as OutboundDeliveryDetail | null },
+      key: outboundDeliveryId ?? '',
+      enabled: ready && outboundDeliveryId !== null,
+      errorText: outboundErrorText,
+    },
+  );
 
   const runsRes = useResource(
     async () => {
@@ -389,12 +493,33 @@ export function AdminApp({ config }: { config: AppConfig }) {
   const tokensLoading = tokensRes.loading;
   const tokensError = tokensRes.error;
 
+  const outboundStats = outboundStatsRes.data;
+  const outboundStatsError = outboundStatsRes.error;
+  const outboundSubscriptions = outboundSubsRes.data;
+  const outboundSubsLoading = outboundSubsRes.loading;
+  const outboundSubsError = outboundSubsRes.error;
+  const outboundEventTypes = outboundTypesRes.data;
+  const outboundEvents = outboundEventsRes.data.events;
+  const outboundEventsLoading = outboundEventsRes.loading;
+  const outboundEventsError = outboundEventsRes.error;
+  const outboundDeliveries = outboundDeliveriesRes.data.deliveries;
+  const outboundDeliveriesLoading = outboundDeliveriesRes.loading;
+  const outboundDeliveriesError = outboundDeliveriesRes.error;
+  const outboundDelivery = outboundDeliveryRes.data.delivery;
+  const outboundDeliveryLoading = outboundDeliveryRes.loading;
+  const outboundDeliveryError = outboundDeliveryRes.error;
+
   const loadHealth = healthRes.reload;
   const loadQueue = queueRes.reload;
   const loadOverview = overviewRes.reload;
   const loadWebhooks = webhooksRes.reload;
   const loadDeliveries = deliveriesRes.reload;
   const loadTriggerTokens = tokensRes.reload;
+  const loadOutboundStats = outboundStatsRes.reload;
+  const loadOutboundSubs = outboundSubsRes.reload;
+  const loadOutboundEvents = outboundEventsRes.reload;
+  const loadOutboundDeliveries = outboundDeliveriesRes.reload;
+  const loadOutboundDelivery = outboundDeliveryRes.reload;
   const loadRuns = runsRes.reload;
   const loadSchedules = schedulesRes.reload;
   const loadTasks = tasksRes.reload;
@@ -549,6 +674,84 @@ export function AdminApp({ config }: { config: AppConfig }) {
     return withWebhooksBusy(async () => {
       await client.rotateWebhookSecret(id, secret);
       await loadWebhooks();
+    });
+  }
+
+  async function withOutboundBusy(fn: () => Promise<void>) {
+    setOutboundBusy(true);
+    setOutboundNote('');
+    try {
+      await fn();
+      setOutboundNote('');
+    } catch (err) {
+      if (err instanceof AdminApiError && err.status === 401 && subject?.kind === 'user') {
+        setSubject(null);
+        setOutboundNote('');
+        setAuthPhase('anon');
+      } else {
+        setOutboundNote(outboundErrorText(err));
+      }
+    } finally {
+      setOutboundBusy(false);
+    }
+  }
+
+  function createOutboundSubscription(input: OutboundSubscriptionInput) {
+    return withOutboundBusy(async () => {
+      const created = await client.createOutboundSubscription(input);
+      setIssuedOutboundSecret({
+        title: `Save this signing secret now: ${created.subscription.url}.`,
+        plaintext: created.secret,
+      });
+      await Promise.all([loadOutboundSubs(), loadOutboundStats()]);
+      navigate('outbound/subscriptions');
+    });
+  }
+
+  function updateOutboundSubscription(id: string, patch: OutboundSubscriptionPatch) {
+    return withOutboundBusy(async () => {
+      await client.updateOutboundSubscription(id, patch);
+      await Promise.all([loadOutboundSubs(), loadOutboundStats()]);
+    });
+  }
+
+  function deleteOutboundSubscription(id: string) {
+    return withOutboundBusy(async () => {
+      await client.deleteOutboundSubscription(id);
+      await Promise.all([loadOutboundSubs(), loadOutboundStats()]);
+      navigate('outbound/subscriptions');
+    });
+  }
+
+  function outboundSubscriptionAction(id: string, action: OutboundAction) {
+    return withOutboundBusy(async () => {
+      await client.outboundSubscriptionAction(id, action);
+      await Promise.all([loadOutboundSubs(), loadOutboundStats()]);
+    });
+  }
+
+  function rotateOutboundSubscription(id: string) {
+    return withOutboundBusy(async () => {
+      const rotated: OutboundSecretRotated = await client.rotateOutboundSubscriptionSecret(id);
+      setIssuedOutboundSecret({
+        title: `Save the new signing secret now: subscription ${rotated.id}. The previous secret stays valid until ${formatStamp(rotated.previousSecretExpiresAt)}.`,
+        plaintext: rotated.secret,
+      });
+      await Promise.all([loadOutboundSubs(), loadOutboundStats()]);
+    });
+  }
+
+  function resubmitOutboundDelivery(id: string) {
+    return withOutboundBusy(async () => {
+      await client.resubmitOutboundDelivery(id);
+      await Promise.all([loadOutboundDelivery(), loadOutboundDeliveries(), loadOutboundStats()]);
+    });
+  }
+
+  function discardOutboundDelivery(id: string) {
+    return withOutboundBusy(async () => {
+      await client.discardOutboundDelivery(id);
+      await Promise.all([loadOutboundDelivery(), loadOutboundDeliveries(), loadOutboundStats()]);
     });
   }
 
@@ -1096,6 +1299,95 @@ export function AdminApp({ config }: { config: AppConfig }) {
           driftSources={driftSources}
           policyDrift={policy?.drift === true}
           sourcesError={sourcesError}
+          outboundStats={outboundStats}
+          outboundSubscriptions={outboundSubscriptions}
+          outboundError={outboundStatsError}
+        />
+      ) : null}
+      {route === 'webhooks' ? <WebhookTabs active="incoming" /> : null}
+      {onOutboundRoute ? <WebhookTabs active="outgoing" /> : null}
+      {onOutboundRoute ? (
+        <OutboundSubTabs
+          active={route === 'outbound/deliveries' ? 'deliveries' : route === 'outbound/events' ? 'events' : 'subscriptions'}
+        />
+      ) : null}
+      {route === 'outbound/subscriptions' && detailId === 'new' ? (
+        <OutboundSubscriptionNewView
+          eventTypes={outboundEventTypes}
+          note={outboundNote}
+          busy={outboundBusy}
+          canMutate={canOperate}
+          onCreate={(input) => void createOutboundSubscription(input)}
+        />
+      ) : null}
+      {route === 'outbound/subscriptions' && detailId && detailId !== 'new' ? (
+        <OutboundSubscriptionDetailView
+          subscriptionId={detailId}
+          subscriptions={outboundSubscriptions}
+          eventTypes={outboundEventTypes}
+          loading={outboundSubsLoading}
+          note={outboundNote}
+          busy={outboundBusy}
+          canMutate={canOperate}
+          onUpdate={(id, patch) => void updateOutboundSubscription(id, patch)}
+          onDelete={(id) => void deleteOutboundSubscription(id)}
+          onAction={(id, action) => void outboundSubscriptionAction(id, action)}
+          onRotate={(id) => void rotateOutboundSubscription(id)}
+        />
+      ) : null}
+      {route === 'outbound/subscriptions' && (!detailId || detailId === 'new') ? (
+        <OutboundSubscriptionsView
+          subscriptions={outboundSubscriptions}
+          stats={outboundStats}
+          loading={outboundSubsLoading}
+          error={outboundSubsError}
+          note={outboundNote}
+          canMutate={canOperate}
+          onRefresh={() => void loadOutboundSubs()}
+        />
+      ) : null}
+      {route === 'outbound/deliveries' && detailId ? (
+        <OutboundDeliveryDetailView
+          deliveryId={detailId}
+          delivery={outboundDelivery}
+          loading={outboundDeliveryLoading}
+          error={outboundDeliveryError}
+          note={outboundNote}
+          busy={outboundBusy}
+          canMutate={canOperate}
+          onResubmit={(id) => void resubmitOutboundDelivery(id)}
+          onDiscard={(id) => void discardOutboundDelivery(id)}
+          onRefresh={() => void loadOutboundDelivery()}
+        />
+      ) : null}
+      {route === 'outbound/deliveries' && !detailId ? (
+        <OutboundDeliveriesView
+          deliveries={outboundDeliveries}
+          subscriptions={outboundSubscriptions}
+          loading={outboundDeliveriesLoading}
+          error={outboundDeliveriesError}
+          note={outboundNote}
+          filter={outboundDeliveryFilter}
+          onFilter={setOutboundDeliveryFilter}
+          onRefresh={() => void loadOutboundDeliveries()}
+        />
+      ) : null}
+      {route === 'outbound/events' ? (
+        <OutboundEventsView
+          events={outboundEvents}
+          loading={outboundEventsLoading}
+          error={outboundEventsError}
+          note={outboundNote}
+          filter={outboundEventFilter}
+          onFilter={setOutboundEventFilter}
+          onRefresh={() => void loadOutboundEvents()}
+        />
+      ) : null}
+      {issuedOutboundSecret ? (
+        <OutboundSecretDialog
+          title={issuedOutboundSecret.title}
+          plaintext={issuedOutboundSecret.plaintext}
+          onClose={() => setIssuedOutboundSecret(null)}
         />
       ) : null}
       {route === 'webhooks' && (!detailId || detailId === 'new') ? (

@@ -8,6 +8,9 @@ export type RouteId =
   | 'tasks'
   | 'sources'
   | 'webhooks'
+  | 'outbound/subscriptions'
+  | 'outbound/deliveries'
+  | 'outbound/events'
   | 'tokens'
   | 'access/users'
   | 'access/keys'
@@ -20,6 +23,9 @@ export const ROUTES: RouteId[] = [
   'tasks',
   'sources',
   'webhooks',
+  'outbound/subscriptions',
+  'outbound/deliveries',
+  'outbound/events',
   'tokens',
   'access/users',
   'access/keys',
@@ -38,9 +44,15 @@ export const NAV_GROUPS: Array<{ label: string; items: NavItem[] }> = [
   { label: 'Admin', items: [{ id: 'access/users', label: 'Users' }, { id: 'access/keys', label: 'Keys' }, { id: 'access/audit', label: 'Audit' }] },
 ];
 
+const EXTRA_LABELS: Partial<Record<RouteId, string>> = {
+  'outbound/subscriptions': 'Outbound subscriptions',
+  'outbound/deliveries': 'Outbound deliveries',
+  'outbound/events': 'Outbound events',
+};
+
 export function routeLabel(route: RouteId): string {
   for (const g of NAV_GROUPS) for (const item of g.items) if (item.id === route) return item.label;
-  return 'Overview';
+  return EXTRA_LABELS[route] ?? 'Overview';
 }
 
 /** Routes the admin API serves to the admin role only (server role matrix). */

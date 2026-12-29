@@ -1,6 +1,6 @@
 # Admin API
 
-> REST reference — health, runs, tasks, schedules, queue, webhooks, trigger tokens and deliveries
+> REST reference — health, runs, tasks, schedules, queue, webhooks, outgoing webhooks, trigger tokens and deliveries
 
 The daemon serves a small JSON API under `--admin-port` (mount point `/api`).
 Auth is explicit (requirements:209/212, task:5829/5831) — `createAdminApi`**throws** without `auth: { mode }`; there is no silent dev-open.
@@ -208,6 +208,10 @@ valid credentials -> 404; without credentials -> 401.
       </code>
       
       , <code>
+        /outbound/*
+      </code>
+      
+      , <code>
         /policy
       </code>
     </td>
@@ -235,7 +239,11 @@ valid credentials -> 404; without credentials -> 401.
         DELETE
       </code>
       
-      , actions pause/resume/retry/cancel/refresh/drift/pin)
+      , actions pause/resume/retry/cancel/refresh/drift/pin), outbound subscription mutations and delivery resubmit/discard (<code>
+        /outbound/subscriptions*
+      </code>
+      
+      , `/outbound/deliveries/:id/resubmit
     </td>
   </tr>
   
@@ -975,6 +983,562 @@ Derived slots live in the schedule table as `wh:<webhookId>:<deliveryId>`, are
 `fileManaged: false` (sync never disables them) and are retired only on terminal
 completion / skip branches / webhook delete (at-least-once on crash).
 
+## Outbound webhooks
+
+Outgoing webhooks: subscriptions, captured events and the delivery journal
+(concept, signatures, retries and DLQ — [Outgoing webhooks](outbound-webhooks)).
+All routes sit under admin-auth: `GET` viewer+, mutations operator+ (a trigger
+key gets `403` everywhere here). Secret values are **write-only** — plaintext
+appears only in the create and rotate responses; every view exposes `hasSecret`
+and `previousSecretExpiresAt`, and `headers` carries header names only.
+
+<table>
+<thead>
+  <tr>
+    <th>
+      Route
+    </th>
+    
+    <th>
+      Description
+    </th>
+  </tr>
+</thead>
+
+<tbody>
+  <tr>
+    <td>
+      <code>
+        GET /outbound/event-types
+      </code>
+    </td>
+    
+    <td>
+      <code>
+        { types: [{ type, contractVersion, description }] }
+      </code>
+      
+       — the 12 event types
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        GET /outbound/stats
+      </code>
+    </td>
+    
+    <td>
+      <code>
+        { pending, inflight, dead, oldestPendingAt, oldestDeadAt, subscriptions, deadBySubscription }
+      </code>
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        GET /outbound/subscriptions
+      </code>
+    </td>
+    
+    <td>
+      <code>
+        { subscriptions: SubscriptionView[] }
+      </code>
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        POST /outbound/subscriptions
+      </code>
+    </td>
+    
+    <td>
+      create a runtime subscription; body <code>
+        { url, types, taskNames?, externalIds?, headers?, allowPrivate?, timeoutMs?, paused?, secret? }
+      </code>
+      
+       (unknown fields → <code>
+        400 bad-request
+      </code>
+      
+      ); <code>
+        201 { subscription, secret }
+      </code>
+      
+       — the secret is shown once; validation codes <code>
+        422 invalid-url
+      </code>
+      
+       / <code>
+        invalid-type
+      </code>
+      
+       / <code>
+        invalid-glob
+      </code>
+      
+       / <code>
+        invalid-timeout
+      </code>
+      
+       / <code>
+        invalid-header
+      </code>
+      
+       / <code>
+        invalid-secret
+      </code>
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        GET /outbound/subscriptions/:id
+      </code>
+    </td>
+    
+    <td>
+      one subscription <code>
+        { subscription }
+      </code>
+      
+      ; missing → <code>
+        404 not-found
+      </code>
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        PATCH /outbound/subscriptions/:id
+      </code>
+    </td>
+    
+    <td>
+      partial merge of the create fields <strong>
+        except
+      </strong>
+      
+       <code>
+        secret
+      </code>
+      
+       (unknown or immutable fields, including <code>
+        secret
+      </code>
+      
+      , → <code>
+        400 bad-request
+      </code>
+      
+      ; <code>
+        allowPrivate
+      </code>
+      
+      /<code>
+        paused
+      </code>
+      
+       must be boolean → <code>
+        400
+      </code>
+      
+      ); file-managed → <code>
+        409 file-managed
+      </code>
+      
+      ; <code>
+        { subscription }
+      </code>
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        DELETE /outbound/subscriptions/:id
+      </code>
+    </td>
+    
+    <td>
+      cancel pending deliveries (<code>
+        subscription-deleted
+      </code>
+      
+      ), remove the row, keep history; <code>
+        { deleted: true, cancelledDeliveries }
+      </code>
+      
+      ; file-managed → <code>
+        409 file-managed
+      </code>
+      
+      ; missing → <code>
+        404 not-found
+      </code>
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        POST /outbound/subscriptions/:id/pause
+      </code>
+    </td>
+    
+    <td>
+      freeze pending deliveries → <code>
+        { subscription }
+      </code>
+      
+      ; missing → <code>
+        404 not-found
+      </code>
+      
+      ; file-managed → <code>
+        409 file-managed
+      </code>
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        POST /outbound/subscriptions/:id/resume
+      </code>
+    </td>
+    
+    <td>
+      unfreeze and stagger overdue pending rows → <code>
+        { subscription }
+      </code>
+      
+      ; same errors as pause
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        POST /outbound/subscriptions/:id/disable
+      </code>
+    </td>
+    
+    <td>
+      operator disable + cancel pending (no event) → <code>
+        { subscription }
+      </code>
+      
+      ; same errors as pause
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        POST /outbound/subscriptions/:id/enable
+      </code>
+    </td>
+    
+    <td>
+      idempotent enable (<code>
+        enabledAt = now
+      </code>
+      
+      ) → <code>
+        { subscription }
+      </code>
+      
+      ; same errors as pause
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        POST /outbound/subscriptions/:id/rotate
+      </code>
+    </td>
+    
+    <td>
+      rotate the signing secret → <code>
+        { id, secret, previousSecretExpiresAt }
+      </code>
+      
+       (old secret valid 24 h); file-managed → <code>
+        409 file-managed
+      </code>
+      
+      ; lost race → <code>
+        409 rotate-conflict
+      </code>
+      
+      ; missing → <code>
+        404 not-found
+      </code>
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        GET /outbound/events
+      </code>
+    </td>
+    
+    <td>
+      filters <code>
+        type
+      </code>
+      
+      , <code>
+        taskName
+      </code>
+      
+      , <code>
+        scheduleId
+      </code>
+      
+      , <code>
+        since
+      </code>
+      
+      , <code>
+        until
+      </code>
+      
+      , <code>
+        limit
+      </code>
+      
+       (1..200, default 50), <code>
+        cursor
+      </code>
+      
+       — bad limit or non-ISO <code>
+        since
+      </code>
+      
+      /<code>
+        until
+      </code>
+      
+       → <code>
+        400 bad-request
+      </code>
+      
+      , cursor from another endpoint → <code>
+        422 invalid-cursor
+      </code>
+      
+      ; unknown query parameters are ignored → <code>
+        { events: EventView[], nextCursor }
+      </code>
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        GET /outbound/events/:id
+      </code>
+    </td>
+    
+    <td>
+      one event <code>
+        { event }
+      </code>
+      
+      ; missing/pruned → <code>
+        404 event-not-found
+      </code>
+      
+      ; bad id → <code>
+        422 invalid-id
+      </code>
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        GET /outbound/deliveries
+      </code>
+    </td>
+    
+    <td>
+      filters <code>
+        subscriptionId
+      </code>
+      
+      , <code>
+        status
+      </code>
+      
+       (<code>
+        pending|inflight|delivered|dead|cancelled|discarded
+      </code>
+      
+      ), <code>
+        eventId
+      </code>
+      
+      , <code>
+        eventType
+      </code>
+      
+      , <code>
+        limit
+      </code>
+      
+       (1..200), <code>
+        cursor
+      </code>
+      
+      ; bad status/limit → <code>
+        400 bad-request
+      </code>
+      
+      , foreign cursor → <code>
+        422 invalid-cursor
+      </code>
+      
+       → <code>
+        { deliveries: DeliverySummary[], nextCursor }
+      </code>
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        GET /outbound/deliveries/:id
+      </code>
+    </td>
+    
+    <td>
+      <code>
+        { delivery }
+      </code>
+      
+       — summary + <code>
+        attemptLog
+      </code>
+      
+       + <code>
+        event: { id, type, occurredAt, payload }
+      </code>
+      
+       or <code>
+        null
+      </code>
+      
+       when the event was pruned; missing → <code>
+        404 delivery-not-found
+      </code>
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        POST /outbound/deliveries/:id/resubmit
+      </code>
+    </td>
+    
+    <td>
+      resubmit a delivery → <code>
+        { delivery }
+      </code>
+      
+      ; missing → <code>
+        404 delivery-not-found
+      </code>
+      
+      ; not <code>
+        dead
+      </code>
+      
+       (or <code>
+        discarded
+      </code>
+      
+      ) → <code>
+        409 delivery-not-resubmittable
+      </code>
+      
+      ; subscription deleted → <code>
+        404 subscription-not-found
+      </code>
+      
+      ; subscription disabled → <code>
+        409 subscription-inactive
+      </code>
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      <code>
+        POST /outbound/deliveries/:id/discard
+      </code>
+    </td>
+    
+    <td>
+      discard a <code>
+        dead
+      </code>
+      
+       delivery (terminal <code>
+        discarded
+      </code>
+      
+      ) → <code>
+        { delivery }
+      </code>
+      
+      ; missing → <code>
+        404 delivery-not-found
+      </code>
+      
+      ; not <code>
+        dead
+      </code>
+      
+       → <code>
+        409 not-dead
+      </code>
+    </td>
+  </tr>
+</tbody>
+</table>
+
+Views: **SubscriptionView** omits `secret`, `previousSecret` and `presetConfig`
+and carries `headers: string[]` (fields per canon C13: `enabledAt` and
+`lastDeliveredAt` included); **EventView** adds `payload`, `fanoutDone`,
+`fanoutAttempts`; **DeliverySummary** omits
+`attemptLog` and the lease fields (`leaseToken`, `leaseUntil`) and carries
+`resubmitCount`; **DeliveryDetail** adds `attemptLog` and the event
+snapshot. `:id` must match `[A-Za-z0-9_.:-]{1,200}` (decoded) — otherwise
+`422 invalid-id`. Keyset cursors are endpoint-specific: an events cursor on the
+deliveries route (or a malformed cursor) → `422 invalid-cursor`. The `user-agent: sched/<version>` and `webhook-signature` headers described in [Outgoing
+webhooks](outbound-webhooks#signature-verification) are sent by the delivery
+worker to your receivers — the admin API responses do not carry them.
+
+Outbound error codes: `400 bad-request` (unknown field, bad limit/filter/date),
+`404 not-found` / `subscription-not-found` / `delivery-not-found` /
+`event-not-found`, `409 file-managed` / `delivery-not-resubmittable` /
+`subscription-inactive` / `not-dead` / `rotate-conflict`, `422 invalid-url` /
+`invalid-type` / `invalid-glob` / `invalid-timeout` / `invalid-header` /
+`invalid-secret` / `invalid-id` / `invalid-cursor` / `file-managed-create`.
+
 ## Trigger tokens
 
 `/tokens` is an alias of `/keys` fixed to `scope=trigger` (requirements:211):
@@ -1647,6 +2211,7 @@ until `previousSecretExpiresAt`.
 - `403 { "error": "csrf" }` — cookie-auth mutation without a same-origin `Origin`
 - `404` — unknown route, wrong method, or missing entity
 - `409 { "error": "last-admin" }` — disabling/demoting the last active admin
+- `409` outbound codes — `file-managed`, `delivery-not-resubmittable`, `subscription-inactive`, `not-dead`, `rotate-conflict` (see [Outbound webhooks](#outbound-webhooks))
 - `429 { "error": "too-many-requests", "retryAfter": N }` + `Retry-After` — login rate-limit
 - `500` — internal error with the message in `{ "error": "..." }`
 

@@ -3,7 +3,7 @@
   "info": {
     "title": "sched admin API",
     "description": "REST control-plane of the sched scheduler (daemon `--admin-port`, mounted at `/api/*` by default). Plain HTTP + JSON. Auth modes (requirements:209/212): `users` (cookie sessions), `keys` (Bearer ApiKey + SCHED_ADMIN_KEY), `both`, `trusted-proxy`, `none` (explicit open). Default-deny role matrix: viewer < operator < admin; /auth/* only in users/both. Contract lives in `docs/content/docs/10.admin-api.md`; generate a client in any language from this spec (`openapi-generator`, `kiota`, …).",
-    "version": "0.9.2",
+    "version": "0.10.0",
     "contact": {
       "name": "sched",
       "url": "https://github.com/schedjs"
@@ -2176,16 +2176,6 @@
         ],
         "responses": {
           "200": {
-            "401": {
-              "description": "unauthorized",
-              "content": {
-                "application/json": {
-                  "schema": {
-                    "$ref": "#/components/schemas/Error"
-                  }
-                }
-              }
-            },
             "description": "tokens",
             "content": {
               "application/json": {
@@ -2224,6 +2214,16 @@
                       }
                     }
                   }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
                 }
               }
             }
@@ -3597,6 +3597,1321 @@
           }
         }
       }
+    },
+    "/outbound/event-types": {
+      "get": {
+        "tags": [
+          "outbound"
+        ],
+        "summary": "List the 12 outbound event types with contract version and description",
+        "operationId": "listOutboundEventTypes",
+        "responses": {
+          "200": {
+            "description": "event types",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutboundEventTypes"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "forbidden (role or trigger token)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/outbound/stats": {
+      "get": {
+        "tags": [
+          "outbound"
+        ],
+        "summary": "Delivery backlog snapshot: pending/inflight/dead, oldest timestamps, per-subscription dead counts",
+        "operationId": "getOutboundStats",
+        "responses": {
+          "200": {
+            "description": "stats",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutboundStats"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "forbidden (role or trigger token)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/outbound/subscriptions": {
+      "get": {
+        "tags": [
+          "outbound"
+        ],
+        "summary": "List outbound subscriptions (secrets stripped: hasSecret + previousSecretExpiresAt; headers are names)",
+        "operationId": "listOutboundSubscriptions",
+        "responses": {
+          "200": {
+            "description": "subscription list",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutboundSubscriptionList"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "forbidden (role or trigger token)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "outbound"
+        ],
+        "summary": "Create a runtime outbound subscription (201 {subscription, secret}; plaintext secret shown once)",
+        "operationId": "createOutboundSubscription",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OutboundSubscriptionInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "subscription created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutboundSubscriptionCreated"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "bad-request (unknown field)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "forbidden (role or trigger token)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "invalid-url | invalid-type | invalid-glob | invalid-timeout | invalid-header | invalid-secret | file-managed-create",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/outbound/subscriptions/{id}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/OutboundId"
+        }
+      ],
+      "get": {
+        "tags": [
+          "outbound"
+        ],
+        "summary": "Get one outbound subscription",
+        "operationId": "getOutboundSubscription",
+        "responses": {
+          "200": {
+            "description": "subscription",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutboundSubscriptionMutation"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "forbidden (role or trigger token)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not-found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "invalid-id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "outbound"
+        ],
+        "summary": "Patch an outbound subscription (partial merge; file-managed rows → 409)",
+        "operationId": "updateOutboundSubscription",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OutboundSubscriptionPatch"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "subscription updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutboundSubscriptionMutation"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "bad-request (unknown or immutable field)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "forbidden (role or trigger token)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not-found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "file-managed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "invalid-id | invalid-url | invalid-type | invalid-glob | invalid-timeout | invalid-header",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "outbound"
+        ],
+        "summary": "Delete an outbound subscription (pending deliveries cancelled, history kept)",
+        "operationId": "deleteOutboundSubscription",
+        "responses": {
+          "200": {
+            "description": "deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutboundSubscriptionDeleted"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "forbidden (role or trigger token)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not-found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "file-managed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "invalid-id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/outbound/subscriptions/{id}/pause": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/OutboundId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "outbound"
+        ],
+        "summary": "Pause a subscription (pending deliveries freeze; inflight finishes)",
+        "operationId": "pauseOutboundSubscription",
+        "responses": {
+          "200": {
+            "description": "subscription updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutboundSubscriptionMutation"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "forbidden (role or trigger token)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not-found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "file-managed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "invalid-id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/outbound/subscriptions/{id}/resume": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/OutboundId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "outbound"
+        ],
+        "summary": "Resume a subscription (overdue pending staggered now+min(index,60)s)",
+        "operationId": "resumeOutboundSubscription",
+        "responses": {
+          "200": {
+            "description": "subscription updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutboundSubscriptionMutation"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "forbidden (role or trigger token)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not-found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "file-managed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "invalid-id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/outbound/subscriptions/{id}/disable": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/OutboundId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "outbound"
+        ],
+        "summary": "Operator-disable a subscription (pending cancelled, no event)",
+        "operationId": "disableOutboundSubscription",
+        "responses": {
+          "200": {
+            "description": "subscription updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutboundSubscriptionMutation"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "forbidden (role or trigger token)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not-found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "file-managed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "invalid-id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/outbound/subscriptions/{id}/enable": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/OutboundId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "outbound"
+        ],
+        "summary": "Enable a disabled subscription (idempotent, enabledAt=now; cancelled rows stay cancelled)",
+        "operationId": "enableOutboundSubscription",
+        "responses": {
+          "200": {
+            "description": "subscription updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutboundSubscriptionMutation"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "forbidden (role or trigger token)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not-found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "file-managed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "invalid-id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/outbound/subscriptions/{id}/rotate": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/OutboundId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "outbound"
+        ],
+        "summary": "Rotate a subscription secret (previous secret stays valid for 24h; plaintext shown once)",
+        "operationId": "rotateOutboundSubscriptionSecret",
+        "responses": {
+          "200": {
+            "description": "secret rotated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutboundSecretRotated"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "forbidden (role or trigger token)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not-found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "file-managed | rotate-conflict (lost CAS race after one retry)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "invalid-id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/outbound/events": {
+      "get": {
+        "tags": [
+          "outbound"
+        ],
+        "summary": "List captured outbound events (keyset pagination; endpoint-specific cursor {a,i})",
+        "operationId": "listOutboundEvents",
+        "parameters": [
+          {
+            "name": "type",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "taskName",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "scheduleId",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "until",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "default 50; outside 1..200 → 400 bad-request",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "endpoint-specific keyset cursor; foreign/bad → 422 invalid-cursor",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "events",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutboundEventList"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "bad-request (invalid since/until or limit)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "forbidden (role or trigger token)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "invalid-cursor",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/outbound/events/{id}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/OutboundId"
+        }
+      ],
+      "get": {
+        "tags": [
+          "outbound"
+        ],
+        "summary": "Get one outbound event",
+        "operationId": "getOutboundEvent",
+        "responses": {
+          "200": {
+            "description": "event",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutboundEventResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "forbidden (role or trigger token)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "event-not-found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "invalid-id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/outbound/deliveries": {
+      "get": {
+        "tags": [
+          "outbound"
+        ],
+        "summary": "List outbound deliveries without attemptLog/lease (keyset pagination; endpoint-specific cursor {c,i})",
+        "operationId": "listOutboundDeliveries",
+        "parameters": [
+          {
+            "name": "subscriptionId",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "pending",
+                "inflight",
+                "delivered",
+                "dead",
+                "cancelled",
+                "discarded"
+              ]
+            }
+          },
+          {
+            "name": "eventId",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "eventType",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "default 50; outside 1..200 → 400 bad-request",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "endpoint-specific keyset cursor; foreign/bad → 422 invalid-cursor",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "deliveries",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutboundDeliveryList"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "bad-request (invalid status or limit)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "forbidden (role or trigger token)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "invalid-cursor",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/outbound/deliveries/{id}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/OutboundId"
+        }
+      ],
+      "get": {
+        "tags": [
+          "outbound"
+        ],
+        "summary": "Get one delivery with attemptLog and event snapshot (event:null when pruned)",
+        "operationId": "getOutboundDelivery",
+        "responses": {
+          "200": {
+            "description": "delivery",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutboundDeliveryMutation"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "forbidden (role or trigger token)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "delivery-not-found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "invalid-id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/outbound/deliveries/{id}/resubmit": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/OutboundId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "outbound"
+        ],
+        "summary": "Resubmit a dead delivery (back to pending, resubmitCount+1)",
+        "operationId": "resubmitOutboundDelivery",
+        "responses": {
+          "200": {
+            "description": "delivery requeued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutboundDeliveryMutation"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "forbidden (role or trigger token)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "delivery-not-found | subscription-not-found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "delivery-not-resubmittable | subscription-inactive | file-managed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "invalid-id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/outbound/deliveries/{id}/discard": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/OutboundId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "outbound"
+        ],
+        "summary": "Discard a dead delivery (terminal discarded; no retry)",
+        "operationId": "discardOutboundDelivery",
+        "responses": {
+          "200": {
+            "description": "delivery discarded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutboundDeliveryMutation"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "forbidden (role or trigger token)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "delivery-not-found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "not-dead",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "invalid-id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -3639,6 +4954,16 @@
         "required": true,
         "schema": {
           "type": "string"
+        }
+      },
+      "OutboundId": {
+        "name": "id",
+        "in": "path",
+        "required": true,
+        "description": "decoded and validated against ^[A-Za-z0-9_.:-]{1,200}$; bad → 422 invalid-id",
+        "schema": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,200}$"
         }
       }
     },
@@ -5963,6 +7288,879 @@
                 "type": "string"
               }
             }
+          }
+        }
+      },
+      "OutboundSubscription": {
+        "type": "object",
+        "required": [
+          "allowPrivate",
+          "createdAt",
+          "dedupKey",
+          "disabled",
+          "disabledAt",
+          "disabledBy",
+          "enabledAt",
+          "externalIds",
+          "fileManaged",
+          "hasSecret",
+          "headers",
+          "id",
+          "lastDeliveredAt",
+          "paused",
+          "preset",
+          "previousSecretExpiresAt",
+          "taskNames",
+          "timeoutMs",
+          "types",
+          "updatedAt",
+          "url"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "sub_<uuid> (runtime) | sub_<sha256[:24]> (file) | alerts | alerts:<sha256[:16]>"
+          },
+          "url": {
+            "type": "string"
+          },
+          "types": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "taskNames": {
+            "oneOf": [
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "externalIds": {
+            "oneOf": [
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "headers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "header NAMES only — values are write-only"
+          },
+          "allowPrivate": {
+            "type": "boolean"
+          },
+          "timeoutMs": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "paused": {
+            "type": "boolean"
+          },
+          "disabled": {
+            "type": "boolean"
+          },
+          "disabledBy": {
+            "oneOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "operator",
+                  "sync",
+                  "auto",
+                  "gone"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "disabledAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "enabledAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "lastDeliveredAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "preset": {
+            "oneOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "alerts"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "fileManaged": {
+            "type": "boolean"
+          },
+          "dedupKey": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "hasSecret": {
+            "type": "boolean",
+            "description": "secret/previousSecret are write-only — only this flag is returned"
+          },
+          "previousSecretExpiresAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "OutboundSubscriptionInput": {
+        "type": "object",
+        "required": [
+          "url",
+          "types"
+        ],
+        "properties": {
+          "url": {
+            "type": "string"
+          },
+          "types": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "taskNames": {
+            "oneOf": [
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "externalIds": {
+            "oneOf": [
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "headers": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "allowPrivate": {
+            "type": "boolean"
+          },
+          "timeoutMs": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "paused": {
+            "type": "boolean"
+          },
+          "secret": {
+            "type": "string",
+            "description": "optional whsec_ secret; generated when omitted — returned plaintext once"
+          }
+        }
+      },
+      "OutboundSubscriptionPatch": {
+        "type": "object",
+        "description": "partial merge; id/preset/fileManaged/dedupKey are not accepted",
+        "properties": {
+          "url": {
+            "type": "string"
+          },
+          "types": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "taskNames": {
+            "oneOf": [
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "externalIds": {
+            "oneOf": [
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "headers": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "allowPrivate": {
+            "type": "boolean"
+          },
+          "timeoutMs": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "paused": {
+            "type": "boolean"
+          }
+        }
+      },
+      "OutboundSubscriptionList": {
+        "type": "object",
+        "required": [
+          "subscriptions"
+        ],
+        "properties": {
+          "subscriptions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OutboundSubscription"
+            }
+          }
+        }
+      },
+      "OutboundSubscriptionMutation": {
+        "type": "object",
+        "required": [
+          "subscription"
+        ],
+        "properties": {
+          "subscription": {
+            "$ref": "#/components/schemas/OutboundSubscription"
+          }
+        }
+      },
+      "OutboundSubscriptionCreated": {
+        "type": "object",
+        "required": [
+          "subscription",
+          "secret"
+        ],
+        "properties": {
+          "subscription": {
+            "$ref": "#/components/schemas/OutboundSubscription"
+          },
+          "secret": {
+            "type": "string",
+            "description": "plaintext secret — shown once"
+          }
+        }
+      },
+      "OutboundSecretRotated": {
+        "type": "object",
+        "required": [
+          "id",
+          "secret",
+          "previousSecretExpiresAt"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "secret": {
+            "type": "string",
+            "description": "new plaintext secret — shown once"
+          },
+          "previousSecretExpiresAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "OutboundSubscriptionDeleted": {
+        "type": "object",
+        "required": [
+          "deleted",
+          "cancelledDeliveries"
+        ],
+        "properties": {
+          "deleted": {
+            "type": "boolean"
+          },
+          "cancelledDeliveries": {
+            "type": "integer"
+          }
+        }
+      },
+      "OutboundEventType": {
+        "type": "object",
+        "required": [
+          "type",
+          "contractVersion",
+          "description"
+        ],
+        "properties": {
+          "type": {
+            "type": "string"
+          },
+          "contractVersion": {
+            "type": "integer"
+          },
+          "description": {
+            "type": "string"
+          }
+        }
+      },
+      "OutboundEventTypes": {
+        "type": "object",
+        "required": [
+          "types"
+        ],
+        "properties": {
+          "types": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OutboundEventType"
+            }
+          }
+        }
+      },
+      "OutboundEvent": {
+        "type": "object",
+        "required": [
+          "id",
+          "type",
+          "contractVersion",
+          "occurredAt",
+          "taskName",
+          "scheduleId",
+          "externalId",
+          "runId",
+          "payload",
+          "fanoutDone",
+          "fanoutAttempts",
+          "createdAt"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "evt_<24hex>"
+          },
+          "type": {
+            "type": "string"
+          },
+          "contractVersion": {
+            "type": "integer"
+          },
+          "occurredAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "taskName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scheduleId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "externalId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "runId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "payload": {
+            "description": "full envelope — exactly the request body"
+          },
+          "fanoutDone": {
+            "type": "boolean"
+          },
+          "fanoutAttempts": {
+            "type": "integer",
+            "description": "fanout attempts used (cap OUTBOUND_FANOUT_MAX_ATTEMPTS = 10)"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "OutboundEventList": {
+        "type": "object",
+        "required": [
+          "events",
+          "nextCursor"
+        ],
+        "properties": {
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OutboundEvent"
+            }
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "OutboundEventResponse": {
+        "type": "object",
+        "required": [
+          "event"
+        ],
+        "properties": {
+          "event": {
+            "$ref": "#/components/schemas/OutboundEvent"
+          }
+        }
+      },
+      "OutboundAttemptLogEntry": {
+        "type": "object",
+        "required": [
+          "n",
+          "at",
+          "statusCode",
+          "durationMs",
+          "error",
+          "responseBody"
+        ],
+        "properties": {
+          "n": {
+            "type": "integer",
+            "description": "sequence across resubmits"
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "statusCode": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "durationMs": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "responseBody": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "untrusted receiver body, ≤2048 bytes on the 3 newest entries"
+          }
+        }
+      },
+      "OutboundDeliverySummary": {
+        "type": "object",
+        "required": [
+          "attempts",
+          "createdAt",
+          "eventId",
+          "finishedAt",
+          "id",
+          "lastError",
+          "lastStatusCode",
+          "nextAttemptAt",
+          "reason",
+          "resubmitCount",
+          "resubmittedAt",
+          "status",
+          "subscriptionId"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "eventId": {
+            "type": "string"
+          },
+          "subscriptionId": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "inflight",
+              "delivered",
+              "dead",
+              "cancelled",
+              "discarded"
+            ]
+          },
+          "reason": {
+            "oneOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "subscription-disabled",
+                  "subscription-deleted"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "attempts": {
+            "type": "integer"
+          },
+          "resubmitCount": {
+            "type": "integer",
+            "description": "how many times a dead delivery was resubmitted"
+          },
+          "nextAttemptAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "lastStatusCode": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "lastError": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "resubmittedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "finishedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        }
+      },
+      "OutboundDeliveryDetail": {
+        "type": "object",
+        "required": [
+          "attemptLog",
+          "attempts",
+          "createdAt",
+          "event",
+          "eventId",
+          "finishedAt",
+          "id",
+          "lastError",
+          "lastStatusCode",
+          "nextAttemptAt",
+          "reason",
+          "resubmitCount",
+          "resubmittedAt",
+          "status",
+          "subscriptionId"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "eventId": {
+            "type": "string"
+          },
+          "subscriptionId": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "inflight",
+              "delivered",
+              "dead",
+              "cancelled",
+              "discarded"
+            ]
+          },
+          "reason": {
+            "oneOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "subscription-disabled",
+                  "subscription-deleted"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "attempts": {
+            "type": "integer"
+          },
+          "resubmitCount": {
+            "type": "integer",
+            "description": "how many times a dead delivery was resubmitted"
+          },
+          "nextAttemptAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "lastStatusCode": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "lastError": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "resubmittedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "finishedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "attemptLog": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OutboundAttemptLogEntry"
+            }
+          },
+          "event": {
+            "oneOf": [
+              {
+                "type": "object",
+                "required": [
+                  "id",
+                  "type",
+                  "occurredAt",
+                  "payload"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "type": {
+                    "type": "string"
+                  },
+                  "occurredAt": {
+                    "type": "string",
+                    "format": "date-time"
+                  },
+                  "payload": {
+                    "description": "full envelope — exactly the request body"
+                  }
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "OutboundDeliveryList": {
+        "type": "object",
+        "required": [
+          "deliveries",
+          "nextCursor"
+        ],
+        "properties": {
+          "deliveries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OutboundDeliverySummary"
+            }
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "OutboundDeliveryMutation": {
+        "type": "object",
+        "required": [
+          "delivery"
+        ],
+        "properties": {
+          "delivery": {
+            "$ref": "#/components/schemas/OutboundDeliveryDetail"
+          }
+        }
+      },
+      "OutboundStats": {
+        "type": "object",
+        "required": [
+          "pending",
+          "inflight",
+          "dead",
+          "oldestPendingAt",
+          "oldestDeadAt",
+          "subscriptions",
+          "deadBySubscription"
+        ],
+        "properties": {
+          "pending": {
+            "type": "integer"
+          },
+          "inflight": {
+            "type": "integer"
+          },
+          "dead": {
+            "type": "integer"
+          },
+          "oldestPendingAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "oldestDeadAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "subscriptions": {
+            "type": "integer"
+          },
+          "deadBySubscription": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "description": "dead count per subscription id (dangling ids included)"
           }
         }
       }

@@ -277,6 +277,140 @@ export interface CreateTriggerTokenInput {
   expiresAt?: string | null;
 }
 
+export type OutboundAction = 'pause' | 'resume' | 'disable' | 'enable';
+
+export interface OutboundSubscriptionRow extends Record<string, unknown> {
+  id: string;
+  url: string;
+  types: string[];
+  taskNames: string[] | null;
+  externalIds: string[] | null;
+  headers: string[];
+  allowPrivate: boolean;
+  timeoutMs: number | null;
+  paused: boolean;
+  disabled: boolean;
+  disabledBy?: string | null;
+  disabledAt?: string | null;
+  preset?: string | null;
+  fileManaged: boolean;
+  dedupKey?: string | null;
+  hasSecret: boolean;
+  previousSecretExpiresAt?: string | null;
+  createdAt: string;
+  updatedAt: string;
+  lastDeliveredAt?: string | null;
+}
+
+export interface OutboundSubscriptionInput {
+  url: string;
+  types: string[];
+  taskNames?: string[] | null;
+  externalIds?: string[] | null;
+  headers?: Record<string, string> | null;
+  allowPrivate?: boolean;
+  timeoutMs?: number | null;
+  paused?: boolean;
+  secret?: string;
+}
+
+export type OutboundSubscriptionPatch = Partial<
+  Pick<OutboundSubscriptionInput, 'url' | 'types' | 'taskNames' | 'externalIds' | 'headers' | 'allowPrivate' | 'timeoutMs' | 'paused'>
+>;
+
+export interface OutboundSecretRotated {
+  id: string;
+  secret: string;
+  previousSecretExpiresAt: string;
+}
+
+export interface OutboundEventType {
+  type: string;
+  contractVersion: number;
+  description: string;
+}
+
+export interface OutboundEventRow extends Record<string, unknown> {
+  id: string;
+  type: string;
+  contractVersion: number;
+  occurredAt: string;
+  taskName?: string | null;
+  scheduleId?: string | null;
+  externalId?: string | null;
+  runId?: string | null;
+  payload?: unknown;
+  fanoutDone: boolean;
+  fanoutAttempts: number;
+  createdAt: string;
+}
+
+export interface OutboundEventList {
+  events: OutboundEventRow[];
+  nextCursor: string | null;
+}
+
+export interface OutboundEventFilter {
+  type?: string;
+  taskName?: string;
+  scheduleId?: string;
+  limit?: number;
+  cursor?: string;
+}
+
+export interface OutboundDeliverySummary extends Record<string, unknown> {
+  id: string;
+  eventId: string;
+  subscriptionId: string;
+  status: string;
+  reason?: string | null;
+  attempts: number;
+  nextAttemptAt: string;
+  lastStatusCode?: number | null;
+  lastError?: string | null;
+  createdAt: string;
+  resubmittedAt?: string | null;
+  finishedAt?: string | null;
+}
+
+export interface OutboundAttemptLogEntry {
+  n: number;
+  at: string;
+  statusCode?: number | null;
+  durationMs?: number | null;
+  error?: string | null;
+  responseBody?: string | null;
+}
+
+export interface OutboundDeliveryDetail extends OutboundDeliverySummary {
+  attemptLog: OutboundAttemptLogEntry[];
+  event: { id: string; type: string; occurredAt: string; payload?: unknown } | null;
+}
+
+export interface OutboundDeliveryList {
+  deliveries: OutboundDeliverySummary[];
+  nextCursor: string | null;
+}
+
+export interface OutboundDeliveryFilter {
+  subscriptionId?: string;
+  status?: string;
+  eventId?: string;
+  eventType?: string;
+  limit?: number;
+  cursor?: string;
+}
+
+export interface OutboundStats {
+  pending: number;
+  inflight: number;
+  dead: number;
+  oldestPendingAt: string | null;
+  oldestDeadAt: string | null;
+  subscriptions: number;
+  deadBySubscription: Record<string, number>;
+}
+
 export class AdminApiError extends Error {
   status: number;
   constructor(message: string, status: number) {
@@ -355,6 +489,20 @@ export interface AdminClient {
   listTriggerTokens(opts?: { limit?: number; offset?: number }): Promise<TriggerTokenRow[]>;
   createTriggerToken(input: CreateTriggerTokenInput): Promise<{ token: TriggerTokenRow; plaintext: string }>;
   revokeTriggerToken(id: string): Promise<void>;
+  // --- outbound webhooks (task:6083, canon C15) ---
+  listOutboundSubscriptions(): Promise<OutboundSubscriptionRow[]>;
+  createOutboundSubscription(input: OutboundSubscriptionInput): Promise<{ subscription: OutboundSubscriptionRow; secret: string }>;
+  updateOutboundSubscription(id: string, patch: OutboundSubscriptionPatch): Promise<OutboundSubscriptionRow>;
+  deleteOutboundSubscription(id: string): Promise<{ deleted: boolean; cancelledDeliveries: number }>;
+  outboundSubscriptionAction(id: string, action: OutboundAction): Promise<OutboundSubscriptionRow>;
+  rotateOutboundSubscriptionSecret(id: string): Promise<OutboundSecretRotated>;
+  listOutboundEventTypes(): Promise<OutboundEventType[]>;
+  listOutboundEvents(filter?: OutboundEventFilter): Promise<OutboundEventList>;
+  listOutboundDeliveries(filter?: OutboundDeliveryFilter): Promise<OutboundDeliveryList>;
+  getOutboundDelivery(id: string): Promise<OutboundDeliveryDetail>;
+  resubmitOutboundDelivery(id: string): Promise<OutboundDeliveryDetail>;
+  discardOutboundDelivery(id: string): Promise<OutboundDeliveryDetail>;
+  getOutboundStats(): Promise<OutboundStats>;
 }
 
 export interface AdminClientOptions {
@@ -629,6 +777,107 @@ export function createAdminClient(opts: AdminClientOptions): AdminClient {
     revokeTriggerToken: async (id) => {
       await send(`/tokens/${encodeURIComponent(id)}/revoke`, undefined, 'POST');
     },
+    listOutboundSubscriptions: async () => {
+      const body = await send<{ subscriptions?: OutboundSubscriptionRow[] }>('/outbound/subscriptions');
+      return body.subscriptions ?? [];
+    },
+    createOutboundSubscription: async (input) => {
+      const payload: Record<string, unknown> = { url: input.url, types: input.types };
+      if (input.taskNames !== undefined) payload.taskNames = input.taskNames;
+      if (input.externalIds !== undefined) payload.externalIds = input.externalIds;
+      if (input.headers !== undefined) payload.headers = input.headers;
+      if (input.allowPrivate !== undefined) payload.allowPrivate = input.allowPrivate;
+      if (input.timeoutMs !== undefined) payload.timeoutMs = input.timeoutMs;
+      if (input.paused !== undefined) payload.paused = input.paused;
+      if (input.secret !== undefined) payload.secret = input.secret;
+      const body = await send<{ subscription: OutboundSubscriptionRow; secret: string }>(
+        '/outbound/subscriptions',
+        undefined,
+        'POST',
+        payload,
+      );
+      return { subscription: body.subscription, secret: body.secret };
+    },
+    updateOutboundSubscription: async (id, patch) => {
+      const body = await send<{ subscription: OutboundSubscriptionRow }>(
+        `/outbound/subscriptions/${encodeURIComponent(id)}`,
+        undefined,
+        'PATCH',
+        patch,
+      );
+      return body.subscription;
+    },
+    deleteOutboundSubscription: async (id) =>
+      send<{ deleted: boolean; cancelledDeliveries: number }>(
+        `/outbound/subscriptions/${encodeURIComponent(id)}`,
+        undefined,
+        'DELETE',
+      ),
+    outboundSubscriptionAction: async (id, action) => {
+      const body = await send<{ subscription: OutboundSubscriptionRow }>(
+        `/outbound/subscriptions/${encodeURIComponent(id)}/${action}`,
+        undefined,
+        'POST',
+      );
+      return body.subscription;
+    },
+    rotateOutboundSubscriptionSecret: async (id) =>
+      send<OutboundSecretRotated>(
+        `/outbound/subscriptions/${encodeURIComponent(id)}/rotate`,
+        undefined,
+        'POST',
+      ),
+    listOutboundEventTypes: async () => {
+      const body = await send<{ types?: OutboundEventType[] }>('/outbound/event-types');
+      return body.types ?? [];
+    },
+    listOutboundEvents: async (filter = {}) => {
+      const body = await send<{ events?: OutboundEventRow[]; nextCursor?: string | null }>('/outbound/events', {
+        type: filter.type,
+        taskName: filter.taskName,
+        scheduleId: filter.scheduleId,
+        limit: filter.limit,
+        cursor: filter.cursor,
+      });
+      return { events: body.events ?? [], nextCursor: body.nextCursor ?? null };
+    },
+    listOutboundDeliveries: async (filter = {}) => {
+      const body = await send<{ deliveries?: OutboundDeliverySummary[]; nextCursor?: string | null }>(
+        '/outbound/deliveries',
+        {
+          subscriptionId: filter.subscriptionId,
+          status: filter.status,
+          eventId: filter.eventId,
+          eventType: filter.eventType,
+          limit: filter.limit,
+          cursor: filter.cursor,
+        },
+      );
+      return { deliveries: body.deliveries ?? [], nextCursor: body.nextCursor ?? null };
+    },
+    getOutboundDelivery: async (id) => {
+      const body = await send<{ delivery: OutboundDeliveryDetail }>(
+        `/outbound/deliveries/${encodeURIComponent(id)}`,
+      );
+      return body.delivery;
+    },
+    resubmitOutboundDelivery: async (id) => {
+      const body = await send<{ delivery: OutboundDeliveryDetail }>(
+        `/outbound/deliveries/${encodeURIComponent(id)}/resubmit`,
+        undefined,
+        'POST',
+      );
+      return body.delivery;
+    },
+    discardOutboundDelivery: async (id) => {
+      const body = await send<{ delivery: OutboundDeliveryDetail }>(
+        `/outbound/deliveries/${encodeURIComponent(id)}/discard`,
+        undefined,
+        'POST',
+      );
+      return body.delivery;
+    },
+    getOutboundStats: () => send<OutboundStats>('/outbound/stats'),
   };
 
   async function webhookActionRequest(id: string, action: WebhookAction): Promise<WebhookRow> {

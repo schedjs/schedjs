@@ -3,30 +3,36 @@ import { createServer, type Server } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
-  createAlerts,
+  alertsPresetMatcher,
   createDockerRunner,
   createEngine,
   createEventLogger,
   createHttpRunner,
   createIngestionHandler,
   createManifestFetcher,
+  createOutboundEmitter,
+  createOutboundReconciler,
+  createOutboundWorker,
   createProcessRunner,
+  fanoutEvent,
   createSourceSyncService,
   createSqliteStorage,
   createSshRunner,
   ensurePolicyInitialized,
-  loadTasksJson,
+  loadTasksJsonDocument,
   readPolicyStatus,
   readTasksJsonAlertsSync,
   readTasksJsonTaskAlertsSync,
   readTasksJsonRunnersSync,
+  syncAlertPresetSubscriptions,
+  syncOutboundSubscriptions,
   syncTasks,
 } from '@schedjs/core';
 import { createAdminApi, type AdminAuthConfig } from '@schedjs/admin-api';
 import { createMcpRunner } from '@schedjs/mcp';
 import { createIngressServer, type HookHandler, type IngressLimits, type IngressServer } from './ingress.js';
 import type { AdminApi } from '@schedjs/admin-api';
-import type { Engine, Runner, SourceRecord, SourceSyncService, Storage } from '@schedjs/core';
+import type { Engine, OutboundWorker, Runner, SourceRecord, SourceSyncService, Storage } from '@schedjs/core';
 
 /** @schedjs/daemon version — reported via /health (the shell footer shows it). */
 const DAEMON_VERSION = (() => {
@@ -214,6 +220,21 @@ export interface DaemonOptions {
   sourceFetcher?: (source: SourceRecord) => Promise<unknown>;
   /** Source pull-loop tick cadence (ms). Default 60 s; 0 disables the loop. */
   sourcePullTickMs?: number;
+  /**
+   * Outbound webhooks layer (task:6071/6073, canon §23 C5):
+   * `enabled: false` turns it off completely — no events, no fanout, no worker,
+   * no reconcile (requirements:266/267). Defaults: concurrency 8,
+   * perSubscriptionConcurrency 2, reconcileIntervalMs 60000,
+   * reconcileWindowMs 86400000, deliveryMaxLifetimeMs 96h.
+   */
+  outbound?: {
+    enabled?: boolean;
+    concurrency?: number;
+    perSubscriptionConcurrency?: number;
+    reconcileIntervalMs?: number;
+    reconcileWindowMs?: number;
+    deliveryMaxLifetimeMs?: number;
+  };
 }
 
 export interface Daemon {
@@ -315,7 +336,6 @@ export function createDaemon(options: DaemonOptions): Daemon {
     (fileAlerts !== undefined || (fileTaskAlerts && Object.keys(fileTaskAlerts).length > 0)
       ? { ...fileAlerts, ...(fileTaskAlerts ? { tasks: fileTaskAlerts } : {}) }
       : undefined);
-  const alerts = alertsConfig ? createAlerts(alertsConfig) : null;
 
   // Cancel-channel observability (battle-stand debugging 2026-08-21): every
   // cancel attempt lands on stdout so the operator can tell «signal never
@@ -333,15 +353,58 @@ export function createDaemon(options: DaemonOptions): Daemon {
           const impl = runners[runnerName];
           return impl?.validateConfig ? (t) => impl.validateConfig!(t) : undefined;
         },
-        ...(alerts ? { onAlert: (event) => alerts.handleEvent(event as never) } : {}),
         ...(options.now ? { now: options.now } : {}),
         ...(options.sourcePullTickMs !== undefined ? { tickIntervalMs: options.sourcePullTickMs } : {}),
       });
 
+  const outboundEnabled = options.outbound?.enabled ?? true;
+  let outboundWorker: OutboundWorker | undefined;
+  const outbound = createOutboundEmitter({
+    storage,
+    enabled: outboundEnabled,
+    fanout: async (event) => {
+      await fanoutEvent(event, {
+        storage,
+        enabled: outboundEnabled,
+        presetMatchers: { alerts: alertsPresetMatcher },
+        ...(options.now ? { now: options.now } : {}),
+      });
+    },
+    nudge: () => outboundWorker?.nudge(),
+    ...(options.now ? { now: options.now } : {}),
+  });
+  outboundWorker = createOutboundWorker({
+    storage,
+    enabled: outboundEnabled,
+    version: DAEMON_VERSION,
+    emit: (type, fields) => outbound.emit(type, fields),
+    ...(options.outbound?.concurrency !== undefined ? { concurrency: options.outbound.concurrency } : {}),
+    ...(options.outbound?.perSubscriptionConcurrency !== undefined
+      ? { perSubscriptionConcurrency: options.outbound.perSubscriptionConcurrency }
+      : {}),
+    ...(options.outbound?.deliveryMaxLifetimeMs !== undefined
+      ? { deliveryMaxLifetimeMs: options.outbound.deliveryMaxLifetimeMs }
+      : {}),
+    ...(options.now ? { now: options.now } : {}),
+  });
+  const outboundReconciler = createOutboundReconciler({
+    storage,
+    emit: outbound,
+    enabled: outboundEnabled,
+    presetMatchers: { alerts: alertsPresetMatcher },
+    ...(options.outbound?.reconcileIntervalMs !== undefined
+      ? { intervalMs: options.outbound.reconcileIntervalMs }
+      : {}),
+    ...(options.outbound?.reconcileWindowMs !== undefined
+      ? { windowMs: options.outbound.reconcileWindowMs }
+      : {}),
+    ...(options.now ? { now: options.now } : {}),
+  });
+
   const engine = createEngine({
     storage,
     runner,
-    ...(alerts ? { onRunFinal: alerts.handleFinal } : {}),
+    outbound,
     // Cancel-channel observability on stdout (docker logs) — the battle-stand
     // debugging contract 2026-08-21: `[cancel] POST <url> runId=<id>` before,
     // `[cancel] ack status=<n>` / `[cancel] failed: <причина>` after,
@@ -349,7 +412,6 @@ export function createDaemon(options: DaemonOptions): Daemon {
     // The alerts hook (if configured) still receives every event.
     onEvent: (event) => {
       cancelEventLogger(event);
-      if (alerts) alerts.handleEvent(event);
     },
     ...(options.missedSlotGraceMs !== undefined ? { missedSlotGraceMs: options.missedSlotGraceMs } : {}),
     ...(options.startupGraceMs !== undefined ? { startupGraceMs: options.startupGraceMs } : {}),
@@ -458,7 +520,8 @@ export function createDaemon(options: DaemonOptions): Daemon {
           await ensurePolicyInitialized(storage, fileRunners, { warn: (message) => console.warn(message) });
         }
         await startAdmin();
-        const defs = await loadTasksJson(options.tasksPath);
+        const doc = await loadTasksJsonDocument(options.tasksPath);
+        const defs = doc.tasks;
       const registered = new Set(Object.keys(runners));
       for (const def of defs) {
         const name = def.runner ?? 'http';
@@ -478,6 +541,8 @@ export function createDaemon(options: DaemonOptions): Daemon {
       }
       const now = options.now ? options.now() : new Date();
       await syncTasks(storage, defs, now);
+      await syncOutboundSubscriptions(storage, doc.subscriptions, now);
+      await syncAlertPresetSubscriptions(storage, alertsConfig, now);
       // Restart recovery: cancel orphaned in-flight runs and release locks left
       // by the previous process (engine-level; before the loops start).
       await engine.recoverOrphanRuns(now);
@@ -486,6 +551,8 @@ export function createDaemon(options: DaemonOptions): Daemon {
       // first tick cannot claim anything.
       if (startPaused) engine.pause(processStartedAt, { startPaused: true });
       engine.start();
+      outboundWorker?.start();
+      outboundReconciler.start();
       // Ingress listens only after the tasks.json webhooks are synced: a hook
       // POST arriving before sync used to hit a not-yet-existing webhook (401,
       // event silently lost) — K3 payloads must land on a ready config.
@@ -510,6 +577,8 @@ export function createDaemon(options: DaemonOptions): Daemon {
     async stop() {
       if (syncTimer) clearInterval(syncTimer);
       syncTimer = null;
+      outboundWorker?.stop();
+      outboundReconciler.stop();
       serviceSourceSync?.stop();
       engine.stop();
       if (adminServer) adminServer.close();
@@ -540,8 +609,11 @@ export function createDaemon(options: DaemonOptions): Daemon {
     if (syncing) return; // non-reentrant: a slow file read must never stack
     syncing = true;
     try {
-      const defs = await loadTasksJson(options.tasksPath);
-      await syncTasks(storage, defs, options.now ? options.now() : new Date());
+      const doc = await loadTasksJsonDocument(options.tasksPath);
+      const now = options.now ? options.now() : new Date();
+      await syncTasks(storage, doc.tasks, now);
+      await syncOutboundSubscriptions(storage, doc.subscriptions, now);
+      await syncAlertPresetSubscriptions(storage, alertsConfig, now);
       // sync OK — reset the failure streak so the NEXT incident alerts again
       // (alerts dedupe to the first failure of a streak; without this reset a
       // sync that heals then breaks again would stay silent).
@@ -556,10 +628,13 @@ export function createDaemon(options: DaemonOptions): Daemon {
       const message = err instanceof Error ? err.message : String(err);
       consecutiveSyncFailures += 1;
       console.error(`sched: tasks.json sync skipped: ${message}`);
-      if (alerts) {
-        await alerts
-          .handleEvent({ type: 'sync-failed', error: message, consecutiveFailures: consecutiveSyncFailures })
-          .catch(() => {}); // alerts never throw — belt and braces
+      // Outbound sync.failed is a first-of-streak event (canon §23 C3).
+      if (consecutiveSyncFailures === 1) {
+        await outbound.emit('sync.failed', {
+          error: message,
+          consecutiveFailures: consecutiveSyncFailures,
+          occurredAt: options.now ? options.now() : new Date(),
+        });
       }
     } finally {
       syncing = false;

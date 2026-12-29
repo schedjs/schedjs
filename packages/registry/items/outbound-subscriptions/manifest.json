@@ -1,0 +1,44 @@
+{
+  "name": "outbound-subscriptions",
+  "type": "registry:block",
+  "title": "Outbound subscriptions",
+  "description": "Outgoing webhook subscriptions: URL, event types, state badges, dead counter, secret status, lifecycle actions (pause/resume/disable/enable/rotate/delete) and file-managed rows without mutations.",
+  "docs": "https://schedjs.github.io/schedjs/docs/ui/outbound-subscriptions",
+  "version": "1.0.1",
+  "records": {
+    "react": {
+      "dependencies": [
+        "lucide-react@1.94.0",
+        "@schedjs/ui-headless@1.0.1"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/react@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "react/outbound-subscriptions.tsx",
+          "target": "components/ui/outbound-subscriptions.tsx"
+        }
+      ]
+    },
+    "vue": {
+      "dependencies": [
+        "@lucide/vue@1.94.0",
+        "@schedjs/ui-headless@1.0.1"
+      ],
+      "peerDependencies": [
+        "@ui-sdk/core@0.1.0-beta.25",
+        "@ui-sdk/vue@0.1.0-beta.25"
+      ],
+      "registryDependencies": [],
+      "files": [
+        {
+          "path": "vue/outbound-subscriptions.vue",
+          "target": "components/ui/outbound-subscriptions.vue"
+        }
+      ]
+    }
+  }
+}

@@ -17,6 +17,12 @@ import type { SecretPolicy, SecretRefKind, SecretStore } from './secrets.js';
 import { skipOverdueSlots } from './reschedule.js';
 import type { Storage } from './storage.js';
 import type { ArtifactRef, DeliveryRecord, RetryPolicy, RunRecord, ScheduleRecord, TaskRecord, WebhookRecord } from './types.js';
+import type { OutboundEmitter } from './outbound/emit.js';
+import type { OutboundEventFields, OutboundEventType } from './outbound/events.js';
+import { ORPHANED_RUN_ERROR } from './outbound/events.js';
+
+/** Orphaned-run error string (canon §23 C3) — defined in the outbound event registry, re-exported here. */
+export { ORPHANED_RUN_ERROR };
 
 export type RunOutcome =
   | {
@@ -289,6 +295,13 @@ const dispatchChains = new WeakMap<object, Map<string, Promise<unknown>>>();
 export interface EngineConfig {
   storage: Storage;
   runner: Runner;
+  /**
+   * Outbound webhook emitter (task:6071, canon §23 C3/C4). When present and
+   * enabled the engine emits run.started / terminal run.* / retry.scheduled /
+   * schedule.missed / schedule.overlap-skipped / queue.paused / queue.resumed.
+   * Absent or disabled -> no outbound events; emit never breaks a run.
+   */
+  outbound?: OutboundEmitter;
   /** Injectable clock for deterministic tests. Default: `() => new Date()`. */
   now?: () => Date;
   /**
@@ -557,6 +570,7 @@ export function createEngine(config: EngineConfig): Engine {
   /** Schedules already reported as startup-deferred (one event per window). */
   const startupDeferred = new Set<string>();
   const retentionIntervalMs = config.retentionIntervalMs ?? 60 * 60 * 1000; // 1 hour
+  const OUTBOUND_RETENTION_MS = 30 * 24 * 60 * 60 * 1000; // 30 days (canon C10)
   // 25 min < lockTtl 30 min: the poll must fail a hung async run before the
   // zombie watchdog could unlock its task and re-dispatch a live run.
   const pollTimeoutMs = config.pollTimeoutMs ?? 25 * 60 * 1000;
@@ -613,6 +627,37 @@ export function createEngine(config: EngineConfig): Engine {
     } catch {
       // an observer bug is an observability problem, not an engine bug
     }
+  }
+
+  /**
+   * Outbound seam (canon §23 C3/C4): append the matching outbound event via
+   * the injected emitter. Absent/disabled emitter = no-op; emit swallows its
+   * own errors and the belt-and-braces catch keeps an emitter bug away from
+   * the engine.
+   */
+  async function emitOutbound<T extends OutboundEventType>(type: T, fields: OutboundEventFields<T>): Promise<void> {
+    const out = config.outbound;
+    if (!out || !out.enabled) return;
+    try {
+      await out.emit(type, fields);
+    } catch {
+      // outbound is observability - never let it fail a run
+    }
+  }
+
+  async function emitRunStarted(
+    task: TaskRecord,
+    runId: string,
+    attempt: number,
+    trigger: 'schedule' | 'manual',
+    scheduleId: string | null,
+    startedAt: Date,
+    triggeredBy: string | null,
+  ): Promise<void> {
+    await emitOutbound('run.started', {
+      task: { name: task.name, runner: task.runner },
+      run: { id: runId, attempt, trigger, scheduleId, startedAt, triggeredBy },
+    });
   }
 
   /**
@@ -816,7 +861,8 @@ export function createEngine(config: EngineConfig): Engine {
       // alert; task:1390). The snapshot carries the identity fields (attempt
       // from the persisted record — the run's actual value); outcome supplies
       // the terminal ones.
-      const finalRecord = notify && config.onRunFinal ? await finalRunRecord(runId, outcome) : null;
+      const wantsFinal = notify && (config.onRunFinal !== undefined || (config.outbound?.enabled ?? false));
+      const finalRecord = wantsFinal ? await finalRunRecord(runId, outcome) : null;
       await storage.finishRun(runId, {
         status: outcome.status,
         error: outcome.status === 'failed' || outcome.status === 'cancelled' ? outcome.error : null,
@@ -829,8 +875,33 @@ export function createEngine(config: EngineConfig): Engine {
         if (outcome.status === 'failed') failureStreaks.set(taskName, previousFailures + 1);
         else if (outcome.status === 'succeeded') failureStreaks.delete(taskName);
       }
-      if (finalRecord) await config.onRunFinal!(finalRecord, { previousFailures });
+      if (finalRecord) await config.onRunFinal?.(finalRecord, { previousFailures });
+      if (notify && finalRecord) await emitRunFinal(finalRecord, outcome, previousFailures);
     })();
+  }
+
+  /** Terminal outbound event for a finished run (canon §23 C3 seams). */
+  async function emitRunFinal(run: RunRecord, outcome: SyncOutcome, previousFailures: number): Promise<void> {
+    const task = { name: run.taskName, runner: run.runner };
+    const finishedAt = run.finishedAt ?? clock();
+    const base = {
+      id: run.id,
+      attempt: run.attempt,
+      startedAt: run.startedAt,
+      finishedAt,
+      scheduleId: run.scheduleId,
+    };
+    if (outcome.status === 'succeeded') {
+      await emitOutbound('run.succeeded', { task, run: base, previousFailures });
+    } else if (outcome.status === 'failed') {
+      await emitOutbound('run.failed', {
+        task,
+        run: { ...base, error: outcome.error },
+        consecutiveFailures: previousFailures + 1,
+      });
+    } else {
+      await emitOutbound('run.cancelled', { task, run: { ...base, error: outcome.error ?? null } });
+    }
   }
 
   /** Per-attempt terminal event for a sync/async outcome (retry state excluded). */
@@ -875,6 +946,13 @@ export function createEngine(config: EngineConfig): Engine {
         attempt,
         nextRunAt: retryPlan.nextRunAt,
         backoffMs: retryPlan.nextRunAt.getTime() - finishedAt.getTime(),
+      });
+      await emitOutbound('run.retry.scheduled', {
+        task: { name: task.name, runner: task.runner },
+        run: { id: runId, attempt, error: outcome.status === 'succeeded' ? '' : outcome.error },
+        nextRunAt: retryPlan.nextRunAt,
+        backoffMs: retryPlan.nextRunAt.getTime() - finishedAt.getTime(),
+        occurredAt: finishedAt,
       });
       await storage.completeSchedule(schedule.id, {
         nextRunAt: retryPlan.nextRunAt,
@@ -1600,6 +1678,11 @@ export function createEngine(config: EngineConfig): Engine {
           liveRunId: liveRunId!,
           slotAt,
         });
+        await emitOutbound('schedule.overlap-skipped', {
+          task: { name: task.name, runner: task.runner },
+          schedule: { id: schedule.id, slotAt },
+          run: { id: liveRunId! },
+        });
       }
       return;
     }
@@ -1640,6 +1723,14 @@ export function createEngine(config: EngineConfig): Engine {
         runner: task.runner,
         scheduledAt: schedule.nextRunAt,
         delayMs: now.getTime() - schedule.nextRunAt.getTime(),
+      });
+      await emitOutbound('schedule.missed', {
+        task: { name: task.name, runner: task.runner },
+        schedule: {
+          id: schedule.id,
+          scheduledAt: schedule.nextRunAt,
+          delayMs: now.getTime() - schedule.nextRunAt.getTime(),
+        },
       });
     }
 
@@ -1741,6 +1832,7 @@ export function createEngine(config: EngineConfig): Engine {
 
       let outcome: RunOutcome;
       fire({ type: 'dispatch', taskName: task.name, runId, runner: task.runner, attempt: schedule.retryCount + 1 });
+      await emitRunStarted(task, runId, schedule.retryCount + 1, 'schedule', schedule.id, startedAt, null);
       try {
         // dispatch view: the runner sees the schedule's data as the payload
         // (config.data/body overridden when the schedule carries data); refs
@@ -1909,7 +2001,17 @@ export function createEngine(config: EngineConfig): Engine {
       for (const run of orphans) {
         await storage.finishRun(run.id, {
           status: 'failed',
-          error: 'orphaned run — no live worker holds it',
+          error: ORPHANED_RUN_ERROR,
+        });
+        await emitOutbound('run.orphaned', {
+          task: { name: run.taskName, runner: run.runner },
+          run: {
+            id: run.id,
+            attempt: run.attempt,
+            startedAt: run.startedAt,
+            finishedAt: now,
+            scheduleId: run.scheduleId,
+          },
         });
         fire({ type: 'orphaned-run', taskName: run.taskName, runId: run.id, startedAt: run.startedAt });
       }
@@ -1990,6 +2092,11 @@ export function createEngine(config: EngineConfig): Engine {
       if (deliveryRetentionMs > 0) {
         await storage.pruneDeliveries({ olderThan: new Date(now.getTime() - deliveryRetentionMs) });
       }
+      // Outbound webhook retention (canon §23 C10, task:6076): terminal
+      // deliveries and then their events past 30 days; dead/pending/inflight
+      // rows and events with live deliveries stay.
+      const outboundCutoff = new Date(now.getTime() - OUTBOUND_RETENTION_MS);
+      await storage.pruneOutbound({ eventsBefore: outboundCutoff, deliveriesBefore: outboundCutoff });
       await recoverDerivedSlots(now);
     } catch (err) {
       // Prod defect 1: a transient storage failure must not crash the daemon.
@@ -2083,6 +2190,7 @@ export function createEngine(config: EngineConfig): Engine {
       startPaused = opts?.startPaused ?? false;
       pauseGeneration += 1;
       fire({ type: 'queue-paused', pausedAt, startPaused });
+      void emitOutbound('queue.paused', { pausedAt, startPaused });
     },
 
     async resume(at) {
@@ -2103,6 +2211,7 @@ export function createEngine(config: EngineConfig): Engine {
       pauseGeneration += 1;
       const info = { pausedMs, skippedSchedules, deferredRuns };
       fire({ type: 'queue-resumed', ...info });
+      await emitOutbound('queue.resumed', { ...info, occurredAt: now });
       return info;
     },
 
@@ -2215,6 +2324,7 @@ export function createEngine(config: EngineConfig): Engine {
 
       let outcome: RunOutcome;
       fire({ type: 'dispatch', taskName: name, runId, runner: task.runner, attempt: task.retryCount + 1 });
+      await emitRunStarted(task, runId, task.retryCount + 1, 'manual', null, at, opts?.triggeredBy ?? null);
       const controller = new AbortController();
       let runFinished!: () => void;
       const runDone = new Promise<void>((r) => (runFinished = r));
@@ -2355,6 +2465,7 @@ export function createEngine(config: EngineConfig): Engine {
 
       let outcome: RunOutcome;
       fire({ type: 'dispatch', taskName: original.taskName, runId: newRunId, runner: task.runner, attempt: task.retryCount + 1 });
+      await emitRunStarted(task, newRunId, task.retryCount + 1, 'manual', null, at, opts?.triggeredBy ?? null);
       const controller = new AbortController();
       let runFinished!: () => void;
       const runDone = new Promise<void>((r) => (runFinished = r));

@@ -24,6 +24,25 @@ export interface RunListFilter {
   runner?: string;
 }
 
+export interface OutboundEventListFilter {
+  type?: string;
+  taskName?: string;
+  scheduleId?: string;
+  since?: string;
+  until?: string;
+  limit?: number;
+  cursor?: string;
+}
+
+export interface OutboundDeliveryListFilter {
+  subscriptionId?: string;
+  status?: string;
+  eventId?: string;
+  eventType?: string;
+  limit?: number;
+  cursor?: string;
+}
+
 /** Wire shape of `GET /queue` (R2): `pausedAt` is an ISO string, null when active. */
 export interface QueueState {
   paused: boolean;
@@ -309,5 +328,110 @@ export class AdminApiClient {
 
   async setPolicy(global: Record<string, unknown>): Promise<Record<string, unknown>> {
     return this.req<Record<string, unknown>>('PUT', '/policy', { global });
+  }
+
+  // --- outbound webhooks (task:6082, canon C14) ---
+
+  async listOutboundSubscriptions(): Promise<Record<string, unknown>> {
+    return this.req<Record<string, unknown>>('GET', '/outbound/subscriptions');
+  }
+
+  async getOutboundSubscription(subscriptionId: string): Promise<Record<string, unknown>> {
+    const body = await this.req<{ subscription: Record<string, unknown> }>(
+      'GET',
+      `/outbound/subscriptions/${encodeURIComponent(subscriptionId)}`,
+    );
+    return body.subscription;
+  }
+
+  /** Returns `{subscription, secret}` — plaintext secret is shown once. */
+  async createOutboundSubscription(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.req<Record<string, unknown>>('POST', '/outbound/subscriptions', payload);
+  }
+
+  async updateOutboundSubscription(subscriptionId: string, patch: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const body = await this.req<{ subscription: Record<string, unknown> }>(
+      'PATCH',
+      `/outbound/subscriptions/${encodeURIComponent(subscriptionId)}`,
+      patch,
+    );
+    return body.subscription;
+  }
+
+  async deleteOutboundSubscription(subscriptionId: string): Promise<Record<string, unknown>> {
+    return this.req<Record<string, unknown>>(
+      'DELETE',
+      `/outbound/subscriptions/${encodeURIComponent(subscriptionId)}`,
+    );
+  }
+
+  /** pause|resume|disable|enable → `{subscription}`; rotate → `{id, secret, previousSecretExpiresAt}`. */
+  async outboundSubscriptionAction(subscriptionId: string, action: string): Promise<Record<string, unknown>> {
+    return this.req<Record<string, unknown>>(
+      'POST',
+      `/outbound/subscriptions/${encodeURIComponent(subscriptionId)}/${encodeURIComponent(action)}`,
+    );
+  }
+
+  async listOutboundEventTypes(): Promise<Record<string, unknown>> {
+    return this.req<Record<string, unknown>>('GET', '/outbound/event-types');
+  }
+
+  /** Returns `{events, nextCursor}` verbatim (keyset pagination). */
+  async listOutboundEvents(filter: OutboundEventListFilter = {}): Promise<Record<string, unknown>> {
+    const params = new URLSearchParams();
+    for (const key of ['type', 'taskName', 'scheduleId', 'since', 'until', 'cursor'] as const) {
+      if (filter[key] !== undefined) params.set(key, filter[key]);
+    }
+    if (filter.limit !== undefined) params.set('limit', String(filter.limit));
+    const qs = params.toString();
+    return this.req<Record<string, unknown>>('GET', `/outbound/events${qs ? `?${qs}` : ''}`);
+  }
+
+  async getOutboundEvent(eventId: string): Promise<Record<string, unknown>> {
+    const body = await this.req<{ event: Record<string, unknown> }>(
+      'GET',
+      `/outbound/events/${encodeURIComponent(eventId)}`,
+    );
+    return body.event;
+  }
+
+  /** Returns `{deliveries, nextCursor}` verbatim (keyset pagination). */
+  async listOutboundDeliveries(filter: OutboundDeliveryListFilter = {}): Promise<Record<string, unknown>> {
+    const params = new URLSearchParams();
+    for (const key of ['subscriptionId', 'status', 'eventId', 'eventType', 'cursor'] as const) {
+      if (filter[key] !== undefined) params.set(key, filter[key]);
+    }
+    if (filter.limit !== undefined) params.set('limit', String(filter.limit));
+    const qs = params.toString();
+    return this.req<Record<string, unknown>>('GET', `/outbound/deliveries${qs ? `?${qs}` : ''}`);
+  }
+
+  async getOutboundDelivery(deliveryId: string): Promise<Record<string, unknown>> {
+    const body = await this.req<{ delivery: Record<string, unknown> }>(
+      'GET',
+      `/outbound/deliveries/${encodeURIComponent(deliveryId)}`,
+    );
+    return body.delivery;
+  }
+
+  async getOutboundStats(): Promise<Record<string, unknown>> {
+    return this.req<Record<string, unknown>>('GET', '/outbound/stats');
+  }
+
+  async resubmitOutboundDelivery(deliveryId: string): Promise<Record<string, unknown>> {
+    const body = await this.req<{ delivery: Record<string, unknown> }>(
+      'POST',
+      `/outbound/deliveries/${encodeURIComponent(deliveryId)}/resubmit`,
+    );
+    return body.delivery;
+  }
+
+  async discardOutboundDelivery(deliveryId: string): Promise<Record<string, unknown>> {
+    const body = await this.req<{ delivery: Record<string, unknown> }>(
+      'POST',
+      `/outbound/deliveries/${encodeURIComponent(deliveryId)}/discard`,
+    );
+    return body.delivery;
   }
 }

@@ -170,10 +170,12 @@ export function createAlerts(config: AlertsConfig = {}, deps: AlertDeps = {}): A
    */
   function resolveFor(taskName: string): { on: RunStatus[]; onMissed: boolean; onStreak: number; webhook: WebhookChannelConfig | undefined } {
     const t = config.tasks?.[taskName];
+    const rawStreak = t?.onStreak ?? config.onStreak ?? DEFAULT_ON_STREAK;
     return {
       on: t?.on ?? config.on ?? DEFAULT_ON,
       onMissed: t?.onMissed ?? config.onMissed ?? true,
-      onStreak: t?.onStreak ?? config.onStreak ?? DEFAULT_ON_STREAK,
+      // canon C11: onStreak < 1 normalizes to 1 (the same rule the outbound presets apply)
+      onStreak: rawStreak < 1 ? 1 : rawStreak,
       webhook: t?.webhook ?? config.webhook,
     };
   }

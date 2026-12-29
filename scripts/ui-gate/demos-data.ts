@@ -21,6 +21,79 @@ export function logLines(count: number): string[] {
   );
 }
 
+export const OUTBOUND_SUBSCRIPTION_ROWS = [
+  {
+    id: 'sub_alerts',
+    url: 'https://alerts.example/hook',
+    types: ['run.failed', 'run.succeeded'],
+    paused: false,
+    disabled: false,
+    hasSecret: true,
+    lastDeliveredAt: '2026-01-01T02:00:00.000Z',
+  },
+  {
+    id: 'sub_slow',
+    url: 'https://slow.example/hook',
+    types: ['run.failed'],
+    paused: true,
+    disabled: false,
+  },
+  {
+    id: 'sub_gone',
+    url: 'https://gone.example/hook',
+    types: ['run.failed'],
+    paused: false,
+    disabled: true,
+    disabledBy: 'gone',
+    previousSecretExpiresAt: '2026-01-02T00:00:00.000Z',
+  },
+  {
+    id: 'sub_file',
+    url: 'https://file.example/hook',
+    types: ['run.failed'],
+    paused: false,
+    disabled: false,
+    fileManaged: true,
+  },
+];
+
+export const OUTBOUND_SUBSCRIPTION_STATS = { deadBySubscription: { sub_alerts: 2 } };
+
+export const OUTBOUND_DELIVERY_ROWS = [
+  {
+    id: 'dlv_3f8a',
+    eventId: 'evt_1',
+    subscriptionId: 'sub_alerts',
+    status: 'dead',
+    attempts: 10,
+    lastStatusCode: 500,
+    lastError: 'server error',
+    nextAttemptAt: '2026-01-01T03:00:00.000Z',
+  },
+  {
+    id: 'dlv_7c21',
+    eventId: 'evt_2',
+    subscriptionId: 'sub_slow',
+    status: 'delivered',
+    attempts: 1,
+    lastStatusCode: 200,
+  },
+];
+
+export const OUTBOUND_DELIVERY_DETAIL = {
+  ...OUTBOUND_DELIVERY_ROWS[0]!,
+  attemptLog: [
+    { n: 1, at: '2026-01-01T01:00:00.000Z', statusCode: 500, durationMs: 120, error: 'server error', responseBody: 'oops' },
+    { n: 2, at: '2026-01-01T01:05:00.000Z', statusCode: null, durationMs: null, error: 'timeout', responseBody: null },
+  ],
+  event: {
+    id: 'evt_1',
+    type: 'run.failed',
+    occurredAt: '2026-01-01T01:00:00.000Z',
+    payload: { version: 1, event: 'run.failed', type: 'run.failed', taskName: 'nightly' },
+  },
+};
+
 export const DEMO_ITEMS = [
   'cron-field',
   'run-status',
@@ -41,6 +114,8 @@ export const DEMO_ITEMS = [
   'runs-block',
   'schedule-form',
   'webhook-deliveries',
+  'outbound-subscriptions',
+  'outbound-deliveries',
   'tokens-list',
   'date-picker',
   'time-input',

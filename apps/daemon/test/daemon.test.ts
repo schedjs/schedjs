@@ -586,6 +586,7 @@ describe('daemon — alerts from tasks.json', () => {
       });
       await daemon.start();
       await daemon.engine.runOnce(new Date('2026-08-16T12:02:00Z'));
+      await vi.waitFor(() => expect(s.bodies).toHaveLength(1));
       daemon.stop();
 
       expect(s.bodies).toHaveLength(1);
@@ -636,6 +637,7 @@ describe('daemon — alerts from tasks.json', () => {
       await daemon.start();
       await daemon.engine.runOnce(new Date('2026-08-16T12:02:00Z'));
       await daemon.engine.runPollOnce(new Date('2026-08-16T12:02:01Z'));
+      await vi.waitFor(() => expect(s.bodies).toHaveLength(1));
       daemon.stop();
 
       expect(s.bodies).toHaveLength(1);
@@ -670,6 +672,7 @@ describe('daemon — alerts from tasks.json', () => {
       });
       await daemon.start();
       await daemon.engine.runOnce(new Date('2026-08-16T12:02:00Z'));
+      await vi.waitFor(() => expect(optSink.bodies).toHaveLength(1));
       daemon.stop();
 
       expect(optSink.bodies).toHaveLength(1);
@@ -699,7 +702,7 @@ describe('daemon — alerts from tasks.json', () => {
       // file broken → first sync-failed alert
       writeFileSync(tasksPath, '{ not json');
       await daemon.runSyncOnce();
-      expect(s.bodies).toHaveLength(1);
+      await vi.waitFor(() => expect(s.bodies).toHaveLength(1));
       const first = JSON.parse(s.bodies[0]!) as Record<string, unknown>;
       expect(first.event).toBe('sync.failed');
       expect(first.consecutiveFailures).toBe(1);
@@ -714,7 +717,7 @@ describe('daemon — alerts from tasks.json', () => {
       await daemon.runSyncOnce();
       writeFileSync(tasksPath, '{ still broken');
       await daemon.runSyncOnce();
-      expect(s.bodies).toHaveLength(2);
+      await vi.waitFor(() => expect(s.bodies).toHaveLength(2));
       const second = JSON.parse(s.bodies[1]!) as Record<string, unknown>;
       expect(second.event).toBe('sync.failed');
       expect(second.consecutiveFailures).toBe(1); // fresh streak

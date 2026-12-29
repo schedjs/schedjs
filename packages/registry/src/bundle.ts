@@ -192,6 +192,22 @@ One error look across the whole admin: border, reddish background, triangle icon
 - A string \`note\` renders as the alert surface; a ready node (for example \`<Alert>\`) renders as is.
 - The dialog is modal (\`showModal()\`); the list stays behind it.`,
 
+  'outbound-subscriptions': `## Rows and actions
+
+- Each row shows URL, event types, state (\`active\` / \`paused\` / \`disabled (<reason>)\`), the dead counter from \`stats.deadBySubscription\`, secret status and \`lastDeliveredAt\`.
+- Lifecycle buttons call \`onAction(id, 'pause' | 'resume' | 'disable' | 'enable')\`; \`Rotate secret\` calls \`onRotate(id)\`; \`Delete\` arms a two-step confirm before \`onDelete(id)\`.
+- \`fileManaged\` rows carry no mutation buttons (declared in \`tasks.json\`); \`canMutate={false}\` locks every mutation and \`busy\` disables them while a request is in flight. The agent \`refresh\` action is gated by \`busy\` the same way as the button.
+- The root element is the single \`data-state\` carrier (\`loading\` / \`error\` / \`empty\` / \`ready\`).
+- The item is presentational: it never calls the API and never renders a secret value.`,
+
+  'outbound-deliveries': `## Filters and detail
+
+- Filters: subscription, delivery status and event type — each change calls \`onFilterChange\` with only the set keys.
+- Detail renders the event payload (JSON text) and the attempt log as plain text (\`responseBody\` is untrusted receiver output, never HTML).
+- \`Resubmit\` and \`Discard\` appear only for a \`dead\` delivery and call \`onResubmit(id)\` / \`onDiscard(id)\`; \`canMutate={false}\` locks them.
+- \`hasMore\` shows \`Load more\` → \`onLoadMore()\` for cursor paging.
+- The root element is the single \`data-state\` carrier (\`loading\` / \`error\` / \`empty\` / \`ready\`); the agent \`refresh\` action is gated by \`busy\` like the button.`,
+
   badge: `## Tones (semantics)
 
 One meaning, one variant: a tone means state, not decoration.
@@ -230,6 +246,16 @@ const EXAMPLES: Record<string, ItemExample[]> = {
   'webhook-deliveries': [
     { title: 'Basic', preset: 'default', code: '<UiDemo name="webhook-deliveries" preset="default" />' },
     { title: 'Empty', preset: 'empty', code: '<UiDemo name="webhook-deliveries" preset="empty" />' },
+  ],
+  'outbound-subscriptions': [
+    { title: 'Basic', preset: 'default', code: '<UiDemo name="outbound-subscriptions" preset="default" />' },
+    { title: 'Empty', preset: 'empty', code: '<UiDemo name="outbound-subscriptions" preset="empty" />' },
+    { title: 'Error', preset: 'error', code: '<UiDemo name="outbound-subscriptions" preset="error" />' },
+  ],
+  'outbound-deliveries': [
+    { title: 'Basic', preset: 'default', code: '<UiDemo name="outbound-deliveries" preset="default" />' },
+    { title: 'Detail', preset: 'detail', code: '<UiDemo name="outbound-deliveries" preset="detail" />' },
+    { title: 'Empty', preset: 'empty', code: '<UiDemo name="outbound-deliveries" preset="empty" />' },
   ],
   'tokens-list': [
     { title: 'Basic', preset: 'default', code: '<UiDemo name="tokens-list" preset="default" />' },

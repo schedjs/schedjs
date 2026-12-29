@@ -109,7 +109,7 @@ The component is built on `@ui-sdk/core`: `createAgent().snapshot()` sees parts 
 | Light | `docs/public/ui/alert-light-375.png` | `docs/public/ui/alert-light-768.png` | `docs/public/ui/alert-light-1440.png` |
 | Dark | `docs/public/ui/alert-dark-375.png` | `docs/public/ui/alert-dark-768.png` | `docs/public/ui/alert-dark-1440.png` |
 
-React frame (1280): `docs/public/ui/alert-react.png`. Frame manifest: `docs/public/ui/manifest.json` (168 files: 24 items × 6 Vue frames + 24 React frames).
+React frame (1280): `docs/public/ui/alert-react.png`. Frame manifest: `docs/public/ui/manifest.json` (182 files: 26 items × 6 Vue frames + 26 React frames).
 
 ## Changelog
 

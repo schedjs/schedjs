@@ -6,9 +6,15 @@
 // каталогом с файлами, который коммитится. Запускать из docs/ ПОСЛЕ generate.
 import { rmSync, cpSync, readFileSync, writeFileSync, readdirSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-rmSync('dist', { recursive: true, force: true });
-cpSync('.output/public', 'dist', { recursive: true });
+// Paths resolve against docs/ so the script works from any cwd (repo root or docs/).
+const DOCS = join(dirname(fileURLToPath(import.meta.url)), '..', 'docs');
+const p = (...parts) => join(DOCS, ...parts);
+
+rmSync(p('dist'), { recursive: true, force: true });
+cpSync(p('.output', 'public'), p('dist'), { recursive: true });
 console.log('docs/dist: real directory created from .output/public');
 
 // GitHub Pages project site lives under /schedjs/ (repo schedjs/schedjs).
@@ -21,13 +27,13 @@ const BASE = '/schedjs/';
 // 1) redirect pages → first docs page (`/` and `/docs` routeRules both emit
 //    meta-refresh with a base-less `url=/docs/…`; `/docs/` needs an index.html
 //    or GitHub Pages answers 404 on the trailing-slash URL)
-for (const f of ['dist/index.html', 'dist/docs.html']) {
+for (const f of [p('dist', 'index.html'), p('dist', 'docs.html')]) {
   const html = readFileSync(f, 'utf8');
   writeFileSync(f, html.replace('url=/docs/', `url=${BASE}docs/`));
 }
-const docsRedirect = readFileSync('dist/docs.html', 'utf8');
-mkdirSync('dist/docs', { recursive: true });
-writeFileSync('dist/docs/index.html', docsRedirect);
+const docsRedirect = readFileSync(p('dist', 'docs.html'), 'utf8');
+mkdirSync(p('dist', 'docs'), { recursive: true });
+writeFileSync(p('dist', 'docs', 'index.html'), docsRedirect);
 
 // 2) favicon link on every html page
 function walk(dir) {
@@ -42,5 +48,5 @@ function walk(dir) {
     }
   }
 }
-walk('dist');
+walk(p('dist'));
 console.log(`baseURL fixes applied (redirect → ${BASE}docs/…, favicon → ${BASE}favicon.ico)`);

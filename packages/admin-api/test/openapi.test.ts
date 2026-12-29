@@ -89,6 +89,21 @@ describe('openapi.json — route parity with the router', () => {
       '/keys',
       '/keys/{id}/revoke',
       '/me',
+      '/outbound/deliveries',
+      '/outbound/deliveries/{id}',
+      '/outbound/deliveries/{id}/discard',
+      '/outbound/deliveries/{id}/resubmit',
+      '/outbound/event-types',
+      '/outbound/events',
+      '/outbound/events/{id}',
+      '/outbound/stats',
+      '/outbound/subscriptions',
+      '/outbound/subscriptions/{id}',
+      '/outbound/subscriptions/{id}/disable',
+      '/outbound/subscriptions/{id}/enable',
+      '/outbound/subscriptions/{id}/pause',
+      '/outbound/subscriptions/{id}/resume',
+      '/outbound/subscriptions/{id}/rotate',
       '/policy',
       '/queue',
       '/queue/pause',
@@ -221,5 +236,78 @@ describe('openapi.json — response shapes match the server (F&F openapi-client 
       expect(SPEC.paths[`/webhooks/{id}/${action}`]).toBeDefined();
     }
     expect(SPEC.paths['/tokens/{id}/revoke']).toBeDefined();
+  });
+});
+
+describe('openapi.json — outbound webhooks contract (task:6081, canon C13)', () => {
+  const schemas = (SPEC as any).components.schemas;
+
+  it('Subscription schema: read view without secret/previousSecret/presetConfig; headers are names', () => {
+    const sub = schemas.OutboundSubscription;
+    expect(sub.required).toEqual(
+      [
+        'id', 'url', 'types', 'taskNames', 'externalIds', 'headers', 'allowPrivate', 'timeoutMs',
+        'paused', 'disabled', 'disabledBy', 'disabledAt', 'enabledAt', 'lastDeliveredAt', 'preset',
+        'fileManaged', 'dedupKey', 'hasSecret', 'previousSecretExpiresAt', 'createdAt', 'updatedAt',
+      ].sort(),
+    );
+    expect(Object.keys(sub.properties).sort()).toEqual([...sub.required].sort());
+    expect(sub.properties.secret).toBeUndefined();
+    expect(sub.properties.previousSecret).toBeUndefined();
+    expect(sub.properties.presetConfig).toBeUndefined();
+    expect(sub.properties.headers.type).toBe('array');
+    expect(sub.properties.headers.items).toEqual({ type: 'string' });
+    expect(sub.properties.disabledBy).toEqual({
+      oneOf: [{ type: 'string', enum: ['operator', 'sync', 'auto', 'gone'] }, { type: 'null' }],
+    });
+  });
+
+  it('Event / DeliverySummary / DeliveryDetail schemas match the wire views', () => {
+    expect(Object.keys(schemas.OutboundEvent.properties).sort()).toEqual(
+      [
+        'id', 'type', 'contractVersion', 'occurredAt', 'taskName', 'scheduleId', 'externalId', 'runId',
+        'payload', 'fanoutDone', 'fanoutAttempts', 'createdAt',
+      ].sort(),
+    );
+    expect(Object.keys(schemas.OutboundDeliverySummary.properties).sort()).toEqual(
+      [
+        'id', 'eventId', 'subscriptionId', 'status', 'reason', 'attempts', 'resubmitCount',
+        'nextAttemptAt', 'lastStatusCode', 'lastError', 'createdAt', 'resubmittedAt', 'finishedAt',
+      ].sort(),
+    );
+    const detail = schemas.OutboundDeliveryDetail;
+    expect(detail.required).toEqual(
+      [...schemas.OutboundDeliverySummary.required, 'attemptLog', 'event'].sort(),
+    );
+    expect(detail.properties.status.enum).toEqual([
+      'pending', 'inflight', 'delivered', 'dead', 'cancelled', 'discarded',
+    ]);
+    const eventNull = detail.properties.event.oneOf;
+    expect(eventNull[1]).toEqual({ type: 'null' });
+    expect(eventNull[0].required).toEqual(['id', 'type', 'occurredAt', 'payload']);
+    expect(detail.properties.attemptLog.items.$ref).toBe('#/components/schemas/OutboundAttemptLogEntry');
+    expect(schemas.OutboundAttemptLogEntry.properties.n.type).toBe('integer');
+  });
+
+  it('secrets only appear on create/rotate responses; delete/rotate/stats shapes declared', () => {
+    const created = resolveRef(SPEC, okSchema('/outbound/subscriptions', 'post').$ref as string) as any;
+    expect(Object.keys(created.properties).sort()).toEqual(['secret', 'subscription']);
+    expect([...schemas.OutboundSecretRotated.required].sort()).toEqual([
+      'id', 'previousSecretExpiresAt', 'secret',
+    ]);
+    expect([...schemas.OutboundSubscriptionDeleted.required].sort()).toEqual([
+      'cancelledDeliveries', 'deleted',
+    ]);
+    expect([...schemas.OutboundStats.required].sort()).toEqual([
+      'dead', 'deadBySubscription', 'inflight', 'oldestDeadAt', 'oldestPendingAt', 'pending', 'subscriptions',
+    ]);
+    for (const p of Object.values(SPEC.paths) as Array<Record<string, any>>) {
+      for (const [method, opObj] of Object.entries(p)) {
+        if (method === 'parameters') continue;
+        const text = JSON.stringify(opObj);
+        // read/list endpoints never declare a secret-valued response
+        if (method === 'get') expect(text).not.toContain('#/components/schemas/OutboundSecretRotated');
+      }
+    }
   });
 });

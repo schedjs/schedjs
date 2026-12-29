@@ -28,6 +28,35 @@ describe('table naming seam (task:6035)', () => {
     expect(rw('SELECT * FROM secrets')).toBe('SELECT * FROM "app"."sched_secrets"');
   });
 
+  it('rewrites every outbound table and index name from C1 (requirements:265 AC5)', () => {
+    const rw = createTableNameRewriter({ tablePrefix: 'sched_', schema: 'app' });
+    const tables = ['outbound_subscriptions', 'outbound_events', 'outbound_deliveries'];
+    const indexes = [
+      'idx_outbound_subs_dedup',
+      'idx_outbound_events_type_at',
+      'idx_outbound_events_at',
+      'idx_outbound_events_fanout',
+      'idx_outbound_del_sub_at',
+      'idx_outbound_del_claim',
+      'idx_outbound_del_lease',
+      'idx_outbound_del_event',
+      'idx_outbound_del_event_sub',
+    ];
+    for (const t of tables) {
+      expect(rw(`SELECT * FROM ${t}`)).toBe(`SELECT * FROM "app"."sched_${t}"`);
+    }
+    for (const idx of indexes) {
+      expect(rw(`CREATE INDEX ${idx} ON outbound_deliveries (status)`)).toBe(
+        `CREATE INDEX sched_${idx} ON "app"."sched_outbound_deliveries" (status)`,
+      );
+    }
+    // prefix only (no schema) leaves names unquoted, same as every other sched table
+    const prefixOnly = createTableNameRewriter({ tablePrefix: 'p_' });
+    expect(prefixOnly(`CREATE UNIQUE INDEX idx_outbound_del_event_sub ON outbound_deliveries (event_id)`)).toBe(
+      `CREATE UNIQUE INDEX p_idx_outbound_del_event_sub ON p_outbound_deliveries (event_id)`,
+    );
+  });
+
   it('rejects invalid identifiers', () => {
     expect(() => createTableNameRewriter({ tablePrefix: 'bad-prefix' })).toThrow();
     expect(() => createTableNameRewriter({ tablePrefix: 'sched_', schema: 'bad schema' })).toThrow();

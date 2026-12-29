@@ -55,6 +55,8 @@ export const PINS: PinList = {
     },
     'schedule-form': { dependencies: { react: ['cron-parser@5.10.0'], vue: ['cron-parser@5.10.0'] } },
     'webhook-deliveries': { dependencies: { react: [], vue: [] } },
+    'outbound-subscriptions': { dependencies: { react: [], vue: [] } },
+    'outbound-deliveries': { dependencies: { react: [], vue: [] } },
     'tokens-list': { dependencies: { react: [], vue: [] } },
     'badge': { dependencies: { react: [], vue: [] } },
     'button': { dependencies: { react: [], vue: [] } },

@@ -2,7 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import mysql from 'mysql2/promise';
 import { createMysqlStorage } from '../src/index.js';
 import type { Storage } from '@schedjs/core';
-import { makeTask, storageContractTests } from '@schedjs/core/storage-contract';
+import { makeTask, outboundStorageContractTests, storageContractTests } from '@schedjs/core/storage-contract';
 
 /**
  * Runs the shared storage contract suite against one MySQL-family database
@@ -33,6 +33,9 @@ export function runMysqlContractSuite(name: string, url: string): void {
     }, 300_000);
 
     beforeEach(async () => {
+      await pool.query('DELETE FROM outbound_deliveries');
+      await pool.query('DELETE FROM outbound_events');
+      await pool.query('DELETE FROM outbound_subscriptions');
       await pool.query('DELETE FROM deliveries');
       await pool.query('DELETE FROM webhooks');
       await pool.query('DELETE FROM trigger_tokens');
@@ -52,6 +55,7 @@ export function runMysqlContractSuite(name: string, url: string): void {
     }, 15_000);
 
     storageContractTests({ describe, it, expect, beforeEach }, name, () => storage);
+    outboundStorageContractTests({ describe, it, expect, beforeEach }, name, () => storage);
 
     describe('migrations', () => {
       it('first open creates both tables, indexes and the version row', async () => {
@@ -64,7 +68,17 @@ export function runMysqlContractSuite(name: string, url: string): void {
         await pool.query('DROP TABLE IF EXISTS task_runs');
         await pool.query('DROP TABLE IF EXISTS scheduled_tasks');
         await pool.query('DROP TABLE IF EXISTS schedules');
-        for (const t of ['sources', 'source_tokens', 'secrets', 'policy', 'source_audit', 'source_task_drift']) {
+        for (const t of [
+          'sources',
+          'source_tokens',
+          'secrets',
+          'policy',
+          'source_audit',
+          'source_task_drift',
+          'outbound_deliveries',
+          'outbound_events',
+          'outbound_subscriptions',
+        ]) {
           await pool.query(`DROP TABLE IF EXISTS \`${t}\``);
         }
         await pool.query('DROP TABLE IF EXISTS sched_schema_version');
@@ -77,6 +91,9 @@ export function runMysqlContractSuite(name: string, url: string): void {
         expect(names).toEqual([
           'api_keys',
           'deliveries',
+          'outbound_deliveries',
+          'outbound_events',
+          'outbound_subscriptions',
           'policy',
           'sched_schema_version',
           'scheduled_tasks',
@@ -183,6 +200,134 @@ export function runMysqlContractSuite(name: string, url: string): void {
         expect(scheds[0]!.file_managed).toBe(1);
       });
 
+      it('v17 applies outbound tables/indexes on an existing v16 DB, keeps ms precision, re-open is no-op', { timeout: 180_000 }, async () => {
+        // simulate an existing v16 database with REAL data: legacy task + schedule rows,
+        // outbound schema absent, version pinned to 16 (requirements:272 AC3)
+        await pool.query('DROP TABLE IF EXISTS outbound_deliveries');
+        await pool.query('DROP TABLE IF EXISTS outbound_events');
+        await pool.query('DROP TABLE IF EXISTS outbound_subscriptions');
+        await pool.query('UPDATE sched_schema_version SET version = 16');
+        // explicit guards: never depend on a previous it() having cleaned these rows
+        await pool.query(`DELETE FROM scheduled_tasks WHERE name = 'legacy-v16'`);
+        await pool.query(`DELETE FROM schedules WHERE id = 'legacy-v16'`);
+        await pool.query(
+          `INSERT INTO scheduled_tasks (name, runner, schedule_json, tz, config_json, created_at, updated_at)
+           VALUES ('legacy-v16', 'http', '{}', 'UTC', '{}', 1700000000000, 1700000000000)`,
+        );
+        await pool.query(
+          `INSERT INTO schedules (id, task_name, schedule_json, tz, created_at, updated_at)
+           VALUES ('legacy-v16', 'legacy-v16', ?, 'UTC', 1, 1)`,
+          [JSON.stringify({ kind: 'once', at: 1700000000000 })],
+        );
+
+        const storage17 = await createMysqlStorage(pool);
+
+        // non-empty DB: the pre-existing rows survive the v17 migration
+        const [legacyTaskRows] = await pool.query(`SELECT COUNT(*) AS c FROM scheduled_tasks WHERE name = 'legacy-v16'`);
+        expect(Number((legacyTaskRows as Array<{ c: number }>)[0]!.c)).toBe(1);
+        const [legacySchedRows] = await pool.query(`SELECT COUNT(*) AS c FROM schedules WHERE id = 'legacy-v16'`);
+        expect(Number((legacySchedRows as Array<{ c: number }>)[0]!.c)).toBe(1);
+        // baseline right after the migration: re-open must keep exactly this schema shape
+        const [baselineTablesRows] = await pool.query(
+          `SELECT COUNT(*) AS c FROM INFORMATION_SCHEMA.TABLES
+           WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME LIKE 'outbound_%'`,
+        );
+        const [baselineIdxRows] = await pool.query(
+          `SELECT COUNT(*) AS c FROM (
+             SELECT DISTINCT TABLE_NAME, INDEX_NAME FROM INFORMATION_SCHEMA.STATISTICS
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME LIKE 'outbound_%' AND INDEX_NAME LIKE 'idx_outbound_%'
+           ) t`,
+        );
+        const baselineTables = Number((baselineTablesRows as Array<{ c: number }>)[0]!.c);
+        const baselineIdx = Number((baselineIdxRows as Array<{ c: number }>)[0]!.c);
+        expect(baselineTables).toBe(3);
+        expect(baselineIdx).toBe(9);
+
+        const [tables] = await pool.query(
+          `SELECT TABLE_NAME AS name FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = DATABASE()`,
+        );
+        expect((tables as Array<{ name: string }>).map((t) => t.name)).toEqual(
+          expect.arrayContaining(['outbound_subscriptions', 'outbound_events', 'outbound_deliveries']),
+        );
+        const [idx] = await pool.query(
+          `SELECT TABLE_NAME AS tbl, INDEX_NAME AS name FROM INFORMATION_SCHEMA.STATISTICS WHERE TABLE_SCHEMA = DATABASE()`,
+        );
+        const keys = (idx as Array<{ tbl: string; name: string }>).map((i) => `${i.tbl}.${i.name}`);
+        expect(keys).toEqual(
+          expect.arrayContaining([
+            'outbound_subscriptions.idx_outbound_subs_dedup',
+            'outbound_events.idx_outbound_events_type_at',
+            'outbound_events.idx_outbound_events_at',
+            'outbound_events.idx_outbound_events_fanout',
+            'outbound_deliveries.idx_outbound_del_sub_at',
+            'outbound_deliveries.idx_outbound_del_claim',
+            'outbound_deliveries.idx_outbound_del_lease',
+            'outbound_deliveries.idx_outbound_del_event',
+            'outbound_deliveries.idx_outbound_del_event_sub',
+          ]),
+        );
+        const [vRows] = await pool.query('SELECT version FROM sched_schema_version LIMIT 1');
+        expect(Number((vRows as Array<{ version: number }>)[0]!.version)).toBe(17);
+
+        // millisecond precision survives a round-trip on the new tables
+        const stamp = new Date('2026-08-16T09:00:00.123Z');
+        await storage17.upsertOutboundSubscription({
+          id: 'sub-ms',
+          url: 'https://hooks.example.test/ms',
+          secret: 'whsec_ms',
+          previousSecret: null,
+          previousSecretExpiresAt: null,
+          types: ['run.failed'],
+          taskNames: null,
+          externalIds: null,
+          headers: null,
+          allowPrivate: false,
+          timeoutMs: null,
+          paused: false,
+          disabled: false,
+          disabledBy: null,
+          disabledAt: null,
+          enabledAt: stamp,
+          lastDeliveredAt: null,
+          preset: null,
+          presetConfig: null,
+          fileManaged: false,
+          dedupKey: null,
+          createdAt: stamp,
+          updatedAt: stamp,
+        });
+        const got = (await storage17.getOutboundSubscription('sub-ms'))!;
+        expect(got.createdAt.getTime()).toBe(stamp.getTime());
+        expect(got.enabledAt?.getTime()).toBe(stamp.getTime());
+
+        // re-open: no version bump, no schema error, legacy + outbound data survives
+        const before = Number((vRows as Array<{ version: number }>)[0]!.version);
+        await createMysqlStorage(pool);
+        const [after] = await pool.query('SELECT version FROM sched_schema_version LIMIT 1');
+        expect(Number((after as Array<{ version: number }>)[0]!.version)).toBe(before);
+        expect((await storage17.getOutboundSubscription('sub-ms'))?.id).toBe('sub-ms');
+        const [legacyTaskRows2] = await pool.query(`SELECT COUNT(*) AS c FROM scheduled_tasks WHERE name = 'legacy-v16'`);
+        expect(Number((legacyTaskRows2 as Array<{ c: number }>)[0]!.c)).toBe(1);
+        const [legacySchedRows2] = await pool.query(`SELECT COUNT(*) AS c FROM schedules WHERE id = 'legacy-v16'`);
+        expect(Number((legacySchedRows2 as Array<{ c: number }>)[0]!.c)).toBe(1);
+        // idempotent schema: re-open keeps the same tables/indexes as right after the migration
+        const [outboundCount] = await pool.query(
+          `SELECT COUNT(*) AS c FROM INFORMATION_SCHEMA.TABLES
+           WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME LIKE 'outbound_%'`,
+        );
+        expect(Number((outboundCount as Array<{ c: number }>)[0]!.c)).toBe(baselineTables);
+        const [idxAfter] = await pool.query(
+          `SELECT COUNT(*) AS c FROM (
+             SELECT DISTINCT TABLE_NAME, INDEX_NAME FROM INFORMATION_SCHEMA.STATISTICS
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME LIKE 'outbound_%' AND INDEX_NAME LIKE 'idx_outbound_%'
+           ) t`,
+        );
+        expect(Number((idxAfter as Array<{ c: number }>)[0]!.c)).toBe(baselineIdx);
+        // leave no fixture rows behind for the rest of the shared-DB contract suite
+        await pool.query(`DELETE FROM scheduled_tasks WHERE name = 'legacy-v16'`);
+        await pool.query(`DELETE FROM schedules WHERE id = 'legacy-v16'`);
+      });
+
       it('v16 migrates legacy trigger_tokens into api_keys: idempotent, race-safe, dual-write retry', { timeout: 180_000 }, async () => {
         await pool.query('DELETE FROM api_keys');
         await pool.query('DELETE FROM trigger_tokens');
@@ -243,7 +388,7 @@ export function runMysqlContractSuite(name: string, url: string): void {
           },
         ]);
         const [vRows] = await pool.query('SELECT version FROM sched_schema_version LIMIT 1');
-        expect(Number((vRows as Array<{ version: number }>)[0]!.version)).toBe(16);
+        expect(Number((vRows as Array<{ version: number }>)[0]!.version)).toBe(17);
         // legacy table is kept (drop is a next-major decision)
         const [tokCount] = await pool.query('SELECT COUNT(*) AS c FROM trigger_tokens');
         expect(Number((tokCount as Array<{ c: number | string }>)[0]!.c)).toBe(2);
@@ -323,7 +468,21 @@ export function runMysqlContractSuite(name: string, url: string): void {
 
     describe('scope seam (requirements:197 §16.3, task:5784)', () => {
       const SCOPED_EXISTING = ['scheduled_tasks', 'schedules', 'task_runs', 'webhooks', 'deliveries', 'trigger_tokens'];
-      const SCOPED_NEW = ['sources', 'source_tokens', 'secrets', 'policy', 'source_audit', 'source_task_drift', 'users', 'api_keys', 'sessions'];
+      const SCOPED_NEW = [
+        'sources',
+        'source_tokens',
+        'secrets',
+        'policy',
+        'source_audit',
+        'source_task_drift',
+        'users',
+        'api_keys',
+        'sessions',
+        // v17 outbound webhooks (task:6067) carry the same scope seam column
+        'outbound_subscriptions',
+        'outbound_events',
+        'outbound_deliveries',
+      ];
 
       it('v11 -> v12: old rows survive with scope=default, new tables and columns exist', { timeout: 180_000 }, async () => {
         // scheduled_tasks keeps its scope column on purpose — the migration must

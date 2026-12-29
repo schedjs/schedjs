@@ -8,6 +8,8 @@ import UiQueueHealth from './ui/queue-health.vue';
 import UiRunsBlock from './ui/runs-block.vue';
 import UiScheduleForm from './ui/schedule-form.vue';
 import UiWebhookDeliveries from './ui/webhook-deliveries.vue';
+import UiOutboundSubscriptions from './ui/outbound-subscriptions.vue';
+import UiOutboundDeliveries from './ui/outbound-deliveries.vue';
 import UiTokensList from './ui/tokens-list.vue';
 import UiUpcomingRuns from './ui/upcoming-runs.vue';
 import UiDataTable from './ui/data-table.vue';
@@ -124,6 +126,82 @@ const view = computed<{ component: unknown; props: Record<string, unknown>; slot
           hasMore: preset !== 'empty',
         },
       };
+    case 'outbound-subscriptions':
+      return {
+        component: UiOutboundSubscriptions,
+        props:
+          preset === 'empty'
+            ? { subscriptions: [] }
+            : preset === 'error'
+              ? { subscriptions: [], error: 'Subscriptions unavailable' }
+              : {
+                  subscriptions: [
+                    {
+                      id: 'sub_alerts',
+                      url: 'https://alerts.example/hook',
+                      types: ['run.failed', 'run.succeeded'],
+                      paused: false,
+                      disabled: false,
+                      hasSecret: true,
+                      lastDeliveredAt: '2026-01-01T02:00:00.000Z',
+                    },
+                    { id: 'sub_slow', url: 'https://slow.example/hook', types: ['run.failed'], paused: true, disabled: false },
+                    {
+                      id: 'sub_gone',
+                      url: 'https://gone.example/hook',
+                      types: ['run.failed'],
+                      paused: false,
+                      disabled: true,
+                      disabledBy: 'gone',
+                    },
+                    { id: 'sub_file', url: 'https://file.example/hook', types: ['run.failed'], paused: false, disabled: false, fileManaged: true },
+                  ],
+                  stats: { deadBySubscription: { sub_alerts: 2 } },
+                },
+      };
+    case 'outbound-deliveries': {
+      const rows = [
+        {
+          id: 'dlv_3f8a',
+          eventId: 'evt_1',
+          subscriptionId: 'sub_alerts',
+          status: 'dead',
+          attempts: 10,
+          lastStatusCode: 500,
+          lastError: 'server error',
+          nextAttemptAt: '2026-01-01T03:00:00.000Z',
+        },
+        { id: 'dlv_7c21', eventId: 'evt_2', subscriptionId: 'sub_slow', status: 'delivered', attempts: 1, lastStatusCode: 200 },
+      ];
+      const subscriptions = [
+        { id: 'sub_alerts', url: 'https://alerts.example/hook' },
+        { id: 'sub_slow', url: 'https://slow.example/hook' },
+      ];
+      if (preset === 'empty') return { component: UiOutboundDeliveries, props: { deliveries: [], subscriptions } };
+      if (preset === 'detail') {
+        return {
+          component: UiOutboundDeliveries,
+          props: {
+            deliveries: rows,
+            subscriptions,
+            detail: {
+              ...rows[0],
+              attemptLog: [
+                { n: 1, at: '2026-01-01T01:00:00.000Z', statusCode: 500, durationMs: 120, error: 'server error', responseBody: 'oops' },
+                { n: 2, at: '2026-01-01T01:05:00.000Z', statusCode: null, durationMs: null, error: 'timeout', responseBody: null },
+              ],
+              event: {
+                id: 'evt_1',
+                type: 'run.failed',
+                occurredAt: '2026-01-01T01:00:00.000Z',
+                payload: { version: 1, event: 'run.failed', type: 'run.failed', taskName: 'nightly' },
+              },
+            },
+          },
+        };
+      }
+      return { component: UiOutboundDeliveries, props: { deliveries: rows, subscriptions } };
+    }
     case 'tokens-list':
       return {
         component: UiTokensList,

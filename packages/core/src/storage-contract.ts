@@ -16,7 +16,88 @@ import type {
   TriggerToken,
   UserRecord,
   WebhookRecord,
+  OutboundSubscriptionRecord,
+  OutboundEventRecord,
+  OutboundDeliveryRecord,
 } from './types.js';
+
+
+/** Contract default: a runtime outbound subscription (enabled, fileManaged=false). */
+export function makeOutboundSubscription(
+  overrides: Partial<OutboundSubscriptionRecord> = {},
+): OutboundSubscriptionRecord {
+  return {
+    id: 'sub-1',
+    url: 'https://hooks.example.test/outbound',
+    secret: 'whsec_c2VjcmV0LWN1cnJlbnQtMzItYnl0ZXMtYmFzZTY0AAA',
+    previousSecret: null,
+    previousSecretExpiresAt: null,
+    types: ['run.failed'],
+    taskNames: null,
+    externalIds: null,
+    headers: null,
+    allowPrivate: false,
+    timeoutMs: null,
+    paused: false,
+    disabled: false,
+    disabledBy: null,
+    disabledAt: null,
+    enabledAt: new Date('2026-08-16T09:00:00Z'),
+    lastDeliveredAt: null,
+    preset: null,
+    presetConfig: null,
+    fileManaged: false,
+    dedupKey: null,
+    createdAt: new Date('2026-08-16T09:00:00Z'),
+    updatedAt: new Date('2026-08-16T09:00:00Z'),
+    ...overrides,
+  };
+}
+
+/** Contract default: a captured outbound event (fanout not done yet). */
+export function makeOutboundEvent(overrides: Partial<OutboundEventRecord> = {}): OutboundEventRecord {
+  return {
+    id: 'evt_1',
+    type: 'run.failed',
+    contractVersion: 1,
+    occurredAt: new Date('2026-08-16T09:00:00Z'),
+    taskName: 'task-a',
+    scheduleId: null,
+    externalId: null,
+    runId: 'run-1',
+    payload: { version: 1, event: 'run.failed', type: 'run.failed', run: { id: 'run-1', status: 'failed' } },
+    fanoutDone: false,
+    fanoutAttempts: 0,
+    createdAt: new Date('2026-08-16T09:00:00Z'),
+    ...overrides,
+  };
+}
+
+/** Contract default: a fresh pending outbound delivery due at T0. */
+export function makeOutboundDelivery(
+  overrides: Partial<OutboundDeliveryRecord> = {},
+): OutboundDeliveryRecord {
+  return {
+    id: 'dlv_1',
+    eventId: 'evt_1',
+    subscriptionId: 'sub-1',
+    status: 'pending',
+    reason: null,
+    attempts: 0,
+    attemptLogSeq: 0,
+    nextAttemptAt: new Date('2026-08-16T09:00:00Z'),
+    leaseToken: null,
+    leaseUntil: null,
+    lastStatusCode: null,
+    lastError: null,
+    attemptLog: [],
+    createdAt: new Date('2026-08-16T09:00:00Z'),
+    resubmittedAt: null,
+    resubmitCount: 0,
+    finishedAt: null,
+    ...overrides,
+  };
+}
 
 /**
  * The vitest surface the contract suite needs. Injected by the caller (their
@@ -1783,6 +1864,790 @@ export function storageContractTests(api: ContractTestApi, name: string, make: (
         await s.revokeSourceToken('tok-1', new Date('2026-08-18T00:00:00Z'));
         expect((await s.listSourceTokens('src1'))[0]!.revokedAt).toEqual(at);
         await expect(s.revokeSourceToken('nope')).resolves.toBeUndefined();
+      });
+    });
+  });
+}
+
+/**
+ * Outbound-webhooks contract (intent:90, requirements:265, brainstorm:303 §23 C2/C17).
+ * Kept as its own entry point so an adapter wires it next to `storageContractTests`
+ * once its outbound layer exists (memory now; sqlite/mysql/postgres/mongo in 6066-6069).
+ */
+export function outboundStorageContractTests(api: ContractTestApi, name: string, make: () => Storage): void {
+  const { describe, it, expect, beforeEach } = api;
+  describe(`outbound storage contract — ${name}`, () => {
+    let s: Storage;
+    beforeEach(() => {
+      s = make();
+    });
+
+    const T0 = new Date('2026-08-16T09:00:00Z');
+
+    const makeRun = (id: string, overrides: Partial<RunRecord> = {}): RunRecord => ({
+      id,
+      taskName: 'task-a',
+      runner: 'http',
+      startedAt: new Date('2026-08-16T09:00:00Z'),
+      finishedAt: null,
+      status: 'running',
+      data: null,
+      result: null,
+      error: null,
+      progress: null,
+      log: null,
+      artifacts: null,
+      workerRef: null,
+      attempt: 1,
+      trigger: 'schedule',
+      triggeredBy: null,
+      scheduleId: null,
+      temporary: false,
+      retryOf: null,
+      ...overrides,
+    });
+
+    describe('outbound subscriptions', () => {
+      it('upsertOutboundSubscription round-trips every field verbatim and reports created', async () => {
+        const full = makeOutboundSubscription({
+          id: 'sub-full',
+          previousSecret: 'whsec_old',
+          previousSecretExpiresAt: new Date('2026-08-17T09:00:00Z'),
+          types: ['run.failed', 'schedule.missed'],
+          taskNames: ['task-a', 'task-*'],
+          externalIds: ['tenant-1'],
+          headers: { 'X-Custom': 'yes' },
+          allowPrivate: true,
+          timeoutMs: 5000,
+          paused: true,
+          disabled: true,
+          disabledBy: 'operator',
+          disabledAt: new Date('2026-08-16T09:30:00Z'),
+          lastDeliveredAt: new Date('2026-08-16T09:15:00Z'),
+          preset: 'alerts',
+          presetConfig: { on: ['failed'], onStreak: 2 },
+          fileManaged: true,
+          dedupKey: 'root-alerts',
+          updatedAt: new Date('2026-08-16T09:45:00Z'),
+        });
+        expect(await s.upsertOutboundSubscription(full)).toEqual({ created: true });
+        expect(await s.getOutboundSubscription('sub-full')).toEqual(full);
+
+        const changed = { ...full, url: 'https://hooks.example.test/other', types: ['run.succeeded'] };
+        expect(await s.upsertOutboundSubscription(changed)).toEqual({ created: false });
+        expect(await s.getOutboundSubscription('sub-full')).toEqual(changed);
+        expect(await s.listOutboundSubscriptions()).toHaveLength(1);
+      });
+
+      it('get returns null for a missing id; list is ordered by id; delete reports presence', async () => {
+        expect(await s.getOutboundSubscription('nope')).toBeNull();
+        await s.upsertOutboundSubscription(makeOutboundSubscription({ id: 'sub-b' }));
+        await s.upsertOutboundSubscription(makeOutboundSubscription({ id: 'sub-a' }));
+        expect((await s.listOutboundSubscriptions()).map((x) => x.id)).toEqual(['sub-a', 'sub-b']);
+        expect(await s.deleteOutboundSubscription('sub-a')).toBe(true);
+        expect(await s.deleteOutboundSubscription('sub-a')).toBe(false);
+        expect(await s.getOutboundSubscription('sub-a')).toBeNull();
+        expect((await s.listOutboundSubscriptions()).map((x) => x.id)).toEqual(['sub-b']);
+      });
+
+      it('updateOutboundSubscription is CAS: undefined skips, null demands null, mismatch returns false', async () => {
+        await s.upsertOutboundSubscription(makeOutboundSubscription({ id: 'sub-cas', disabled: false, disabledBy: null }));
+        const at = new Date('2026-08-16T10:00:00Z');
+
+        // expect.disabledBy null matches only a genuinely-null column
+        expect(
+          await s.updateOutboundSubscription('sub-cas', {
+            expect: { disabled: false, disabledBy: null, secret: makeOutboundSubscription().secret },
+            patch: { disabled: true, disabledBy: 'auto', disabledAt: at, updatedAt: at },
+          }),
+        ).toBe(true);
+        const stored = (await s.getOutboundSubscription('sub-cas'))!;
+        expect(stored.disabled).toBe(true);
+        expect(stored.disabledBy).toBe('auto');
+        expect(stored.disabledAt).toEqual(at);
+
+        // the same expect no longer matches (disabled is true, disabledBy is 'auto')
+        expect(
+          await s.updateOutboundSubscription('sub-cas', {
+            expect: { disabled: false },
+            patch: { disabled: false },
+          }),
+        ).toBe(false);
+        expect(
+          await s.updateOutboundSubscription('sub-cas', {
+            expect: { disabledBy: null },
+            patch: { disabledBy: null },
+          }),
+        ).toBe(false);
+        // undefined = unchecked
+        expect(
+          await s.updateOutboundSubscription('sub-cas', {
+            expect: { disabledBy: 'auto' },
+            patch: { disabled: false, disabledBy: null, disabledAt: null, enabledAt: at },
+          }),
+        ).toBe(true);
+        expect((await s.getOutboundSubscription('sub-cas'))!.enabledAt).toEqual(at);
+        // unknown id → false
+        expect(await s.updateOutboundSubscription('missing', { patch: { paused: true } })).toBe(false);
+      });
+
+      it('rotateOutboundSecret is CAS on the current secret: one of two racing rotations wins', async () => {
+        const base = makeOutboundSubscription({ id: 'sub-rot', secret: 'whsec_old' });
+        await s.upsertOutboundSubscription(base);
+        const expires = new Date('2026-08-17T10:00:00Z');
+        const at = new Date('2026-08-16T10:00:00Z');
+        const [a, b] = await Promise.all([
+          s.rotateOutboundSecret('sub-rot', {
+            expectSecret: 'whsec_old',
+            newSecret: 'whsec_new_a',
+            previousSecret: 'whsec_old',
+            previousSecretExpiresAt: expires,
+            updatedAt: at,
+          }),
+          s.rotateOutboundSecret('sub-rot', {
+            expectSecret: 'whsec_old',
+            newSecret: 'whsec_new_b',
+            previousSecret: 'whsec_old',
+            previousSecretExpiresAt: expires,
+            updatedAt: at,
+          }),
+        ]);
+        expect([a, b].filter(Boolean)).toHaveLength(1);
+        const stored = (await s.getOutboundSubscription('sub-rot'))!;
+        expect(['whsec_new_a', 'whsec_new_b']).toContain(stored.secret);
+        expect(stored.previousSecret).toBe('whsec_old');
+        expect(stored.previousSecretExpiresAt).toEqual(expires);
+        expect(stored.updatedAt).toEqual(at);
+        // stale expectSecret no longer matches
+        expect(
+          await s.rotateOutboundSecret('sub-rot', {
+            expectSecret: 'whsec_old',
+            newSecret: 'whsec_new_c',
+            previousSecret: 'whsec_old',
+            previousSecretExpiresAt: expires,
+            updatedAt: at,
+          }),
+        ).toBe(false);
+      });
+    });
+
+    describe('outbound events', () => {
+      it('appendOutboundEvent is create-if-absent by id and keeps the first payload', async () => {
+        const ev = makeOutboundEvent({ id: 'evt_dup' });
+        expect(await s.appendOutboundEvent(ev)).toEqual({ created: true });
+        expect(await s.appendOutboundEvent({ ...ev, payload: { other: true }, fanoutDone: true })).toEqual({
+          created: false,
+        });
+        expect(await s.getOutboundEvent('evt_dup')).toEqual(ev);
+        expect(await s.getOutboundEvent('missing')).toBeNull();
+      });
+
+      it('updateOutboundEvent is CAS on fanoutDone/fanoutAttempts', async () => {
+        await s.appendOutboundEvent(makeOutboundEvent({ id: 'evt-cas' }));
+        expect(
+          await s.updateOutboundEvent('evt-cas', { expect: { fanoutDone: false }, patch: { fanoutAttempts: 3 } }),
+        ).toBe(true);
+        expect((await s.getOutboundEvent('evt-cas'))!.fanoutAttempts).toBe(3);
+        expect(
+          await s.updateOutboundEvent('evt-cas', {
+            expect: { fanoutDone: false, fanoutAttempts: 3 },
+            patch: { fanoutDone: true },
+          }),
+        ).toBe(true);
+        expect((await s.getOutboundEvent('evt-cas'))!.fanoutDone).toBe(true);
+        // fanoutDone is now true — the false expectation loses
+        expect(
+          await s.updateOutboundEvent('evt-cas', { expect: { fanoutDone: false }, patch: { fanoutAttempts: 9 } }),
+        ).toBe(false);
+        expect(
+          await s.updateOutboundEvent('evt-cas', { expect: { fanoutAttempts: 2 }, patch: { fanoutAttempts: 9 } }),
+        ).toBe(false);
+        expect((await s.getOutboundEvent('evt-cas'))!.fanoutAttempts).toBe(3);
+        expect(await s.updateOutboundEvent('missing', { expect: {}, patch: { fanoutDone: true } })).toBe(false);
+      });
+
+      it('listOutboundEvents filters by type/taskName/scheduleId and since >= / until <', async () => {
+        const at = (h: number) => new Date(`2026-08-16T${String(h).padStart(2, '0')}:00:00Z`);
+        await s.appendOutboundEvent(makeOutboundEvent({ id: 'e1', type: 'run.failed', taskName: 'task-a', scheduleId: 's1', occurredAt: at(8) }));
+        await s.appendOutboundEvent(makeOutboundEvent({ id: 'e2', type: 'run.failed', taskName: 'task-b', scheduleId: 's2', occurredAt: at(9) }));
+        await s.appendOutboundEvent(makeOutboundEvent({ id: 'e3', type: 'run.succeeded', taskName: 'task-a', scheduleId: 's1', occurredAt: at(10) }));
+        await s.appendOutboundEvent(makeOutboundEvent({ id: 'e4', type: 'run.failed', taskName: 'task-a', scheduleId: 's3', occurredAt: at(11) }));
+
+        const all = await s.listOutboundEvents();
+        expect(all.items.map((e) => e.id)).toEqual(['e4', 'e3', 'e2', 'e1']);
+        expect(all.nextCursor).toBeNull();
+        expect((await s.listOutboundEvents({ type: 'run.failed' })).items.map((e) => e.id)).toEqual(['e4', 'e2', 'e1']);
+        expect((await s.listOutboundEvents({ type: 'RUN.FAILED' })).items).toEqual([]);
+        expect((await s.listOutboundEvents({ taskName: 'task-a' })).items.map((e) => e.id)).toEqual(['e4', 'e3', 'e1']);
+        expect((await s.listOutboundEvents({ scheduleId: 's1' })).items.map((e) => e.id)).toEqual(['e3', 'e1']);
+        // since inclusive, until exclusive
+        expect((await s.listOutboundEvents({ since: at(9), until: at(11) })).items.map((e) => e.id)).toEqual(['e3', 'e2']);
+        expect(
+          (await s.listOutboundEvents({ type: 'run.failed', taskName: 'task-a', scheduleId: 's1' })).items.map((e) => e.id),
+        ).toEqual(['e1']);
+      });
+
+      it('listOutboundEvents keyset cursor walks equal timestamps without skips or duplicates and clamps limit', async () => {
+        const same = new Date('2026-08-16T09:00:00Z');
+        for (const id of ['evt_a', 'evt_b', 'evt_c', 'evt_d', 'evt_e']) {
+          await s.appendOutboundEvent(makeOutboundEvent({ id, occurredAt: same, createdAt: same }));
+        }
+        const seen: string[] = [];
+        let cursor: string | undefined;
+        for (let guard = 0; guard < 10; guard++) {
+          const page = await s.listOutboundEvents({ limit: 2, ...(cursor === undefined ? {} : { cursor }) });
+          seen.push(...page.items.map((e) => e.id));
+          if (page.nextCursor === null) break;
+          cursor = page.nextCursor;
+        }
+        expect(seen).toEqual(['evt_e', 'evt_d', 'evt_c', 'evt_b', 'evt_a']);
+        expect(new Set(seen).size).toBe(5);
+        // limit clamp: 0 → 1, 500 → 200
+        expect((await s.listOutboundEvents({ limit: 0 })).items).toHaveLength(1);
+        expect((await s.listOutboundEvents({ limit: 500 })).items).toHaveLength(5);
+        // cursor composes with filters: page 2 of a type-filtered list stays inside the filter
+        await s.appendOutboundEvent(makeOutboundEvent({ id: 'evt_other_type', type: 'run.started', occurredAt: same }));
+        const firstPage = await s.listOutboundEvents({ type: 'run.failed', limit: 2 });
+        expect(firstPage.items.map((e) => e.id)).toEqual(['evt_e', 'evt_d']);
+        const secondPage = await s.listOutboundEvents({
+          type: 'run.failed',
+          limit: 2,
+          ...(firstPage.nextCursor === null ? {} : { cursor: firstPage.nextCursor }),
+        });
+        expect(secondPage.items.map((e) => e.id)).toEqual(['evt_c', 'evt_b']);
+      });
+    });
+
+    describe('list limits (default 50, clamp 1..200)', () => {
+      it('listOutboundEvents defaults to 50 and clamps an oversized limit to 200', async () => {
+        const t = (i: number) => new Date(Date.UTC(2026, 7, 16, 9, 0, 0) + i * 1000);
+        for (let i = 0; i < 205; i++) {
+          await s.appendOutboundEvent(
+            makeOutboundEvent({ id: `evt_l${String(i).padStart(3, '0')}`, occurredAt: t(i), createdAt: t(i) }),
+          );
+        }
+        const def = await s.listOutboundEvents();
+        expect(def.items).toHaveLength(50);
+        expect(def.items[0]!.id).toBe('evt_l204');
+        expect(def.nextCursor).not.toBeNull();
+        const capped = await s.listOutboundEvents({ limit: 500 });
+        expect(capped.items).toHaveLength(200);
+        expect(capped.items[0]!.id).toBe('evt_l204');
+        expect(capped.items[199]!.id).toBe('evt_l005');
+        expect(capped.nextCursor).not.toBeNull();
+      }, 120_000);
+
+      it('listOutboundDeliveries defaults to 50 and clamps an oversized limit to 200', async () => {
+        const t = (i: number) => new Date(Date.UTC(2026, 7, 16, 9, 0, 0) + i * 1000);
+        for (let i = 0; i < 205; i++) {
+          await s.createOutboundDelivery(
+            makeOutboundDelivery({
+              id: `dlv_l${String(i).padStart(3, '0')}`,
+              eventId: `evt_l${i}`,
+              subscriptionId: 'sub-1',
+              createdAt: t(i),
+            }),
+          );
+        }
+        const def = await s.listOutboundDeliveries();
+        expect(def.items).toHaveLength(50);
+        expect(def.items[0]!.id).toBe('dlv_l204');
+        expect(def.nextCursor).not.toBeNull();
+        const capped = await s.listOutboundDeliveries({ limit: 999 });
+        expect(capped.items).toHaveLength(200);
+        expect(capped.items[0]!.id).toBe('dlv_l204');
+        expect(capped.items[199]!.id).toBe('dlv_l005');
+      }, 120_000);
+    });
+
+    describe('outbound deliveries', () => {
+      it('createOutboundDelivery is create-if-absent on UNIQUE(event_id, subscription_id)', async () => {
+        const d = makeOutboundDelivery({ id: 'dlv_u1', eventId: 'evt_u', subscriptionId: 'sub_u' });
+        expect(await s.createOutboundDelivery(d)).toEqual({ created: true });
+        expect(await s.createOutboundDelivery({ ...d, id: 'dlv_u2', status: 'dead' })).toEqual({ created: false });
+        expect(await s.getOutboundDelivery('dlv_u1')).toEqual(d);
+        expect(await s.getOutboundDelivery('dlv_u2')).toBeNull();
+        // same event, another subscription → allowed
+        expect(await s.createOutboundDelivery({ ...d, id: 'dlv_u3', subscriptionId: 'sub_other' })).toEqual({ created: true });
+        // same subscription, another event → allowed
+        expect(await s.createOutboundDelivery({ ...d, id: 'dlv_u4', eventId: 'evt_other' })).toEqual({ created: true });
+        expect(await s.getOutboundDelivery('missing')).toBeNull();
+      });
+
+      it('updateOutboundDelivery is CAS on status and leaseToken (undefined skips, null demands null)', async () => {
+        await s.createOutboundDelivery(makeOutboundDelivery({ id: 'dlv-cas', status: 'pending', leaseToken: null }));
+        const at = new Date('2026-08-16T10:00:00Z');
+        const log = [
+          { n: 1, at, statusCode: 500, durationMs: 42, error: 'http-500', responseBody: 'oops' },
+        ];
+        expect(
+          await s.updateOutboundDelivery('dlv-cas', {
+            expect: { status: 'pending', leaseToken: null },
+            patch: {
+              status: 'inflight',
+              attempts: 1,
+              leaseToken: 'lease-1',
+              leaseUntil: at,
+              attemptLog: log,
+              attemptLogSeq: 1,
+              nextAttemptAt: at,
+            },
+          }),
+        ).toBe(true);
+        const stored = (await s.getOutboundDelivery('dlv-cas'))!;
+        expect(stored.status).toBe('inflight');
+        expect(stored.attempts).toBe(1);
+        expect(stored.leaseToken).toBe('lease-1');
+        expect(stored.attemptLog).toEqual(log);
+        // wrong status / wrong lease / non-null expectation against null
+        expect(
+          await s.updateOutboundDelivery('dlv-cas', { expect: { status: 'pending' }, patch: { status: 'dead' } }),
+        ).toBe(false);
+        expect(
+          await s.updateOutboundDelivery('dlv-cas', {
+            expect: { status: 'inflight', leaseToken: 'lease-other' },
+            patch: { status: 'dead' },
+          }),
+        ).toBe(false);
+        expect(
+          await s.updateOutboundDelivery('dlv-cas', {
+            expect: { status: 'inflight', leaseToken: null },
+            patch: { status: 'dead' },
+          }),
+        ).toBe(false);
+        // matching leaseToken + richer terminal patch
+        expect(
+          await s.updateOutboundDelivery('dlv-cas', {
+            expect: { status: 'inflight', leaseToken: 'lease-1' },
+            patch: {
+              status: 'delivered',
+              reason: null,
+              leaseToken: null,
+              leaseUntil: null,
+              lastStatusCode: 200,
+              lastError: null,
+              finishedAt: at,
+              resubmittedAt: null,
+              resubmitCount: 0,
+            },
+          }),
+        ).toBe(true);
+        const done = (await s.getOutboundDelivery('dlv-cas'))!;
+        expect(done.status).toBe('delivered');
+        expect(done.leaseToken).toBeNull();
+        expect(done.lastStatusCode).toBe(200);
+        expect(done.finishedAt).toEqual(at);
+        expect(done.attemptLog).toEqual(log);
+        expect(await s.updateOutboundDelivery('missing', { expect: {}, patch: { status: 'dead' } })).toBe(false);
+      });
+
+      it('listOutboundDeliveries filters and supports eventType exact match plus combination filters', async () => {
+        await s.appendOutboundEvent(makeOutboundEvent({ id: 'evt-f', type: 'run.failed' }));
+        await s.appendOutboundEvent(makeOutboundEvent({ id: 'evt-s', type: 'run.succeeded' }));
+        const at = (m: number) => new Date(`2026-08-16T09:${String(m).padStart(2, '0')}:00Z`);
+        await s.createOutboundDelivery(makeOutboundDelivery({ id: 'd1', eventId: 'evt-f', subscriptionId: 'sub-1', status: 'pending', createdAt: at(1) }));
+        await s.createOutboundDelivery(makeOutboundDelivery({ id: 'd2', eventId: 'evt-s', subscriptionId: 'sub-1', status: 'dead', createdAt: at(2) }));
+        await s.createOutboundDelivery(makeOutboundDelivery({ id: 'd3', eventId: 'evt-f', subscriptionId: 'sub-2', status: 'pending', createdAt: at(3) }));
+
+        expect((await s.listOutboundDeliveries()).items.map((d) => d.id)).toEqual(['d3', 'd2', 'd1']);
+        expect((await s.listOutboundDeliveries({ subscriptionId: 'sub-1' })).items.map((d) => d.id)).toEqual(['d2', 'd1']);
+        expect((await s.listOutboundDeliveries({ status: 'pending' })).items.map((d) => d.id)).toEqual(['d3', 'd1']);
+        expect((await s.listOutboundDeliveries({ eventId: 'evt-f' })).items.map((d) => d.id)).toEqual(['d3', 'd1']);
+        expect((await s.listOutboundDeliveries({ eventType: 'run.failed' })).items.map((d) => d.id)).toEqual(['d3', 'd1']);
+        expect((await s.listOutboundDeliveries({ eventType: 'RUN.FAILED' })).items).toEqual([]);
+        expect(
+          (await s.listOutboundDeliveries({ subscriptionId: 'sub-1', status: 'pending', eventType: 'run.failed' })).items.map(
+            (d) => d.id,
+          ),
+        ).toEqual(['d1']);
+      });
+
+      it('listOutboundDeliveries keyset cursor walks equal timestamps without skips or duplicates and clamps limit', async () => {
+        const same = new Date('2026-08-16T09:00:00Z');
+        for (const [i, id] of ['dlv_a', 'dlv_b', 'dlv_c', 'dlv_d', 'dlv_e'].entries()) {
+          await s.createOutboundDelivery(
+            makeOutboundDelivery({ id, eventId: `evt_${i}`, subscriptionId: 'sub-1', createdAt: same }),
+          );
+        }
+        const seen: string[] = [];
+        let cursor: string | undefined;
+        for (let guard = 0; guard < 10; guard++) {
+          const page = await s.listOutboundDeliveries({ limit: 2, ...(cursor === undefined ? {} : { cursor }) });
+          seen.push(...page.items.map((d) => d.id));
+          if (page.nextCursor === null) break;
+          cursor = page.nextCursor;
+        }
+        expect(seen).toEqual(['dlv_e', 'dlv_d', 'dlv_c', 'dlv_b', 'dlv_a']);
+        expect(new Set(seen).size).toBe(5);
+        expect((await s.listOutboundDeliveries({ limit: 0 })).items).toHaveLength(1);
+        expect((await s.listOutboundDeliveries({ limit: 500 })).items).toHaveLength(5);
+      });
+    });
+
+    describe('claimOutboundDeliveries', () => {
+      const now = new Date('2026-08-16T10:00:00Z');
+
+      it('claims a due pending row: inflight, attempts+1, lease stamped, attemptLogSeq untouched, resolvedTimeoutMs', async () => {
+        await s.upsertOutboundSubscription(makeOutboundSubscription({ id: 'sub-1', timeoutMs: 5000 }));
+        await s.createOutboundDelivery(
+          makeOutboundDelivery({ id: 'd1', subscriptionId: 'sub-1', nextAttemptAt: new Date('2026-08-16T09:59:00Z') }),
+        );
+        const claimed = await s.claimOutboundDeliveries({
+          now,
+          limit: 10,
+          perSubscriptionLimit: 5,
+          leaseToken: 'lease-1',
+          leaseMs: 60_000,
+        });
+        expect(claimed).toHaveLength(1);
+        const row = claimed[0]!;
+        expect(row.id).toBe('d1');
+        expect(row.status).toBe('inflight');
+        expect(row.attempts).toBe(1);
+        expect(row.attemptLogSeq).toBe(0);
+        expect(row.attemptLog).toEqual([]);
+        expect(row.leaseToken).toBe('lease-1');
+        expect(row.leaseUntil).toEqual(new Date('2026-08-16T10:01:00Z'));
+        expect(row.resolvedTimeoutMs).toBe(5000);
+        const stored = (await s.getOutboundDelivery('d1'))!;
+        const { resolvedTimeoutMs: _resolved, ...rest } = row;
+        expect(stored).toEqual(rest);
+        // a second claim while the lease is live picks nothing
+        expect(
+          await s.claimOutboundDeliveries({ now, limit: 10, perSubscriptionLimit: 5, leaseToken: 'lease-2', leaseMs: 60_000 }),
+        ).toEqual([]);
+      });
+
+      it('resolvedTimeoutMs falls back to 15000 when subscription timeoutMs is null or the subscription is missing', async () => {
+        await s.upsertOutboundSubscription(makeOutboundSubscription({ id: 'sub-null', timeoutMs: null }));
+        await s.createOutboundDelivery(makeOutboundDelivery({ id: 'd-null', subscriptionId: 'sub-null' }));
+        await s.createOutboundDelivery(makeOutboundDelivery({ id: 'd-missing', eventId: 'evt_2', subscriptionId: 'ghost' }));
+        const claimed = await s.claimOutboundDeliveries({
+          now,
+          limit: 10,
+          perSubscriptionLimit: 5,
+          leaseToken: 'l',
+          leaseMs: 1000,
+        });
+        const byId = new Map(claimed.map((c) => [c.id, c]));
+        expect(byId.get('d-null')!.resolvedTimeoutMs).toBe(15000);
+        expect(byId.get('d-missing')!.resolvedTimeoutMs).toBe(15000);
+      });
+
+      it('does not claim future pending rows, paused subscriptions, or inflight rows with a live lease', async () => {
+        await s.upsertOutboundSubscription(makeOutboundSubscription({ id: 'sub-paused', paused: true }));
+        await s.createOutboundDelivery(
+          makeOutboundDelivery({ id: 'd-future', nextAttemptAt: new Date('2026-08-16T10:00:01Z') }),
+        );
+        await s.createOutboundDelivery(makeOutboundDelivery({ id: 'd-paused', eventId: 'evt_2', subscriptionId: 'sub-paused' }));
+        await s.createOutboundDelivery(
+          makeOutboundDelivery({
+            id: 'd-inflight',
+            eventId: 'evt_3',
+            status: 'inflight',
+            leaseToken: 'live',
+            leaseUntil: new Date('2026-08-16T10:00:01Z'),
+          }),
+        );
+        await s.createOutboundDelivery(
+          makeOutboundDelivery({
+            id: 'd-paused-inflight',
+            eventId: 'evt_4',
+            subscriptionId: 'sub-paused',
+            status: 'inflight',
+            leaseToken: 'live',
+            leaseUntil: new Date('2026-08-16T09:00:00Z'),
+          }),
+        );
+        expect(
+          await s.claimOutboundDeliveries({ now, limit: 10, perSubscriptionLimit: 5, leaseToken: 'l', leaseMs: 1000 }),
+        ).toEqual([]);
+      });
+
+      it('orders exempt rows (missing/disabled subscription) first, then by nextAttemptAt/createdAt/id', async () => {
+        await s.upsertOutboundSubscription(makeOutboundSubscription({ id: 'sub-off', disabled: true, timeoutMs: 4000 }));
+        await s.upsertOutboundSubscription(makeOutboundSubscription({ id: 'sub-ok' }));
+        const due = (m: number) => new Date(`2026-08-16T09:${String(m).padStart(2, '0')}:00Z`);
+        // exempt: disabled sub + two missing-sub rows
+        await s.createOutboundDelivery(makeOutboundDelivery({ id: 'x-off', eventId: 'e1', subscriptionId: 'sub-off', nextAttemptAt: due(1) }));
+        await s.createOutboundDelivery(makeOutboundDelivery({ id: 'x-ghost-2', eventId: 'e2', subscriptionId: 'ghost', nextAttemptAt: due(2) }));
+        await s.createOutboundDelivery(makeOutboundDelivery({ id: 'x-ghost-1', eventId: 'e3', subscriptionId: 'ghost', nextAttemptAt: due(3) }));
+        // cap-gated healthy rows: ordered nextAttemptAt ASC, then createdAt ASC, then id ASC
+        await s.createOutboundDelivery(makeOutboundDelivery({ id: 'g-1', eventId: 'e4', subscriptionId: 'sub-ok', nextAttemptAt: due(4) }));
+        await s.createOutboundDelivery(makeOutboundDelivery({ id: 'g-2', eventId: 'e5', subscriptionId: 'sub-ok', nextAttemptAt: due(5), createdAt: due(10) }));
+        await s.createOutboundDelivery(makeOutboundDelivery({ id: 'g-3', eventId: 'e6', subscriptionId: 'sub-ok', nextAttemptAt: due(5), createdAt: due(11) }));
+        await s.createOutboundDelivery(
+          makeOutboundDelivery({ id: 'g-4b', eventId: 'e7', subscriptionId: 'sub-ok', nextAttemptAt: due(5), createdAt: due(11) }),
+        );
+        await s.createOutboundDelivery(
+          makeOutboundDelivery({ id: 'g-4a', eventId: 'e8', subscriptionId: 'sub-ok', nextAttemptAt: due(5), createdAt: due(11) }),
+        );
+
+        const exempt = await s.claimOutboundDeliveries({ now, limit: 3, perSubscriptionLimit: 1, leaseToken: 'l1', leaseMs: 60_000 });
+        expect(exempt.map((r) => r.id)).toEqual(['x-off', 'x-ghost-2', 'x-ghost-1']);
+        expect(exempt.find((r) => r.id === 'x-off')!.resolvedTimeoutMs).toBe(4000);
+
+        // global limit is hard; healthy rows are cap-gated and only come in the next call, in order
+        const healthy = await s.claimOutboundDeliveries({ now, limit: 3, perSubscriptionLimit: 5, leaseToken: 'l2', leaseMs: 60_000 });
+        expect(healthy.map((r) => r.id)).toEqual(['g-1', 'g-2', 'g-3']);
+        // 3 inflight now → perSubscriptionLimit 5 leaves exactly 2 slots: the same-timestamp pair, id ASC
+        const rest = await s.claimOutboundDeliveries({ now, limit: 5, perSubscriptionLimit: 5, leaseToken: 'l3', leaseMs: 60_000 });
+        expect(rest.map((r) => r.id)).toEqual(['g-4a', 'g-4b']);
+      });
+
+      it('perSubscriptionLimit counts inflight rows in the snapshot before taking; reclaim works past an expired lease', async () => {
+        await s.upsertOutboundSubscription(makeOutboundSubscription({ id: 'sub-1', timeoutMs: null }));
+        await s.createOutboundDelivery(
+          makeOutboundDelivery({ id: 'p1', eventId: 'e1', nextAttemptAt: new Date('2026-08-16T09:58:00Z') }),
+        );
+        await s.createOutboundDelivery(
+          makeOutboundDelivery({ id: 'p2', eventId: 'e2', nextAttemptAt: new Date('2026-08-16T09:59:00Z') }),
+        );
+        const first = await s.claimOutboundDeliveries({ now, limit: 5, perSubscriptionLimit: 1, leaseToken: 'l1', leaseMs: 1000 });
+        expect(first.map((r) => r.id)).toEqual(['p1']);
+        // p2 is still due, but the subscription already has 1 inflight → cap 0
+        expect(
+          await s.claimOutboundDeliveries({ now, limit: 5, perSubscriptionLimit: 1, leaseToken: 'l2', leaseMs: 1000 }),
+        ).toEqual([]);
+
+        // after the lease expires the inflight row is reclaimed atomically with a lease-expired log entry.
+        // Deliberate: reclaim is NOT blocked by perSubscriptionLimit — it reuses the row's own inflight
+        // slot; blocking it would leave a subscription parked at cap with a dead worker forever.
+        const now2 = new Date('2026-08-16T10:01:00Z');
+        const reclaimed = await s.claimOutboundDeliveries({
+          now: now2,
+          limit: 5,
+          perSubscriptionLimit: 1,
+          leaseToken: 'l3',
+          leaseMs: 60_000,
+        });
+        expect(reclaimed.map((r) => r.id)).toEqual(['p1']);
+        const row = reclaimed[0]!;
+        expect(row.status).toBe('inflight');
+        expect(row.attempts).toBe(2);
+        expect(row.attemptLogSeq).toBe(1);
+        expect(row.attemptLog).toEqual([
+          { n: 1, at: now2, statusCode: null, durationMs: null, error: 'lease-expired', responseBody: null },
+        ]);
+        expect(row.leaseToken).toBe('l3');
+        expect(row.leaseUntil).toEqual(new Date('2026-08-16T10:02:00Z'));
+        expect(row.resolvedTimeoutMs).toBe(15000);
+        expect((await s.getOutboundDelivery('p1'))!.attemptLogSeq).toBe(1);
+      });
+
+      it('exempt rows escape perSubscriptionLimit: N pending of a deleted subscription come back within the global limit', async () => {
+        for (let i = 1; i <= 10; i++) {
+          await s.createOutboundDelivery(
+            makeOutboundDelivery({
+              id: `ghost-${String(i).padStart(2, '0')}`,
+              eventId: `e${i}`,
+              subscriptionId: 'deleted-sub',
+              nextAttemptAt: new Date(`2026-08-16T09:${String(i).padStart(2, '0')}:00Z`),
+            }),
+          );
+        }
+        const page = await s.claimOutboundDeliveries({ now, limit: 8, perSubscriptionLimit: 1, leaseToken: 'l', leaseMs: 1000 });
+        expect(page).toHaveLength(8);
+        expect(page.map((r) => r.id)).toEqual([
+          'ghost-01',
+          'ghost-02',
+          'ghost-03',
+          'ghost-04',
+          'ghost-05',
+          'ghost-06',
+          'ghost-07',
+          'ghost-08',
+        ]);
+      });
+
+      it('8 concurrent claimers: no duplicates, attempts increments equal the number of returned rows', async () => {
+        await s.upsertOutboundSubscription(makeOutboundSubscription({ id: 'sub-1' }));
+        for (let i = 1; i <= 12; i++) {
+          await s.createOutboundDelivery(
+            makeOutboundDelivery({
+              id: `c-${String(i).padStart(2, '0')}`,
+              eventId: `e${i}`,
+              nextAttemptAt: new Date(`2026-08-16T09:${String(i).padStart(2, '0')}:00Z`),
+            }),
+          );
+        }
+        const results = await Promise.all(
+          Array.from({ length: 8 }, (_, i) =>
+            s.claimOutboundDeliveries({
+              now,
+              limit: 2,
+              perSubscriptionLimit: 20,
+              leaseToken: `lease-${i}`,
+              leaseMs: 60_000,
+            }),
+          ),
+        );
+        const ids = results.flat().map((r) => r.id);
+        expect(new Set(ids).size).toBe(ids.length);
+        expect(ids.length).toBeGreaterThan(0);
+        // every returned row was claimed exactly once: attempts === 1, increments sum === returned rows
+        const stored = await Promise.all(ids.map((id) => s.getOutboundDelivery(id)));
+        expect(stored.every((d) => d !== null && d.status === 'inflight' && d.attempts === 1)).toBe(true);
+        const increments = stored.reduce((sum, d) => sum + (d?.attempts ?? 0), 0);
+        expect(increments).toBe(ids.length);
+        // and no unreturned row was touched
+        const all = await s.listOutboundDeliveries({ limit: 200 });
+        const totalAttempts = all.items.reduce((sum, d) => sum + d.attempts, 0);
+        expect(totalAttempts).toBe(ids.length);
+      });
+    });
+
+    describe('cancelPendingOutboundDeliveries', () => {
+      it('cancels pending rows of one subscription with reason/finishedAt and leaves everything else alone', async () => {
+        await s.createOutboundDelivery(makeOutboundDelivery({ id: 'p1', eventId: 'e1', subscriptionId: 'sub-1' }));
+        await s.createOutboundDelivery(makeOutboundDelivery({ id: 'p2', eventId: 'e2', subscriptionId: 'sub-1' }));
+        await s.createOutboundDelivery(
+          makeOutboundDelivery({
+            id: 'i1',
+            eventId: 'e3',
+            subscriptionId: 'sub-1',
+            status: 'inflight',
+            leaseToken: 'l',
+            leaseUntil: new Date('2026-08-16T10:00:00Z'),
+          }),
+        );
+        await s.createOutboundDelivery(
+          makeOutboundDelivery({ id: 'd1', eventId: 'e4', subscriptionId: 'sub-1', status: 'delivered', finishedAt: T0 }),
+        );
+        await s.createOutboundDelivery(makeOutboundDelivery({ id: 'other', eventId: 'e5', subscriptionId: 'sub-2' }));
+
+        const count = await s.cancelPendingOutboundDeliveries({
+          subscriptionId: 'sub-1',
+          now: new Date('2026-08-16T10:00:00Z'),
+          reason: 'subscription-disabled',
+        });
+        expect(count).toBe(2);
+        const cancelled = (await s.getOutboundDelivery('p1'))!;
+        expect(cancelled.status).toBe('cancelled');
+        expect(cancelled.reason).toBe('subscription-disabled');
+        expect(cancelled.finishedAt).toEqual(new Date('2026-08-16T10:00:00Z'));
+        expect(cancelled.leaseToken).toBeNull();
+        expect(cancelled.leaseUntil).toBeNull();
+        expect((await s.getOutboundDelivery('p2'))!.status).toBe('cancelled');
+        expect((await s.getOutboundDelivery('i1'))!.status).toBe('inflight');
+        expect((await s.getOutboundDelivery('d1'))!.status).toBe('delivered');
+        expect((await s.getOutboundDelivery('other'))!.status).toBe('pending');
+        expect(
+          await s.cancelPendingOutboundDeliveries({
+            subscriptionId: 'sub-1',
+            now: new Date('2026-08-16T10:05:00Z'),
+            reason: 'subscription-deleted',
+          }),
+        ).toBe(0);
+      });
+    });
+
+    describe('outboundStats', () => {
+      it('aggregates counts, oldest timestamps and per-subscription dead (dangling ids included)', async () => {
+        expect(await s.outboundStats()).toEqual({
+          pending: 0,
+          inflight: 0,
+          dead: 0,
+          oldestPendingAt: null,
+          oldestDeadAt: null,
+          subscriptions: 0,
+          deadBySubscription: {},
+        });
+
+        await s.upsertOutboundSubscription(makeOutboundSubscription({ id: 'sub-a' }));
+        await s.upsertOutboundSubscription(makeOutboundSubscription({ id: 'sub-b' }));
+        const t = (m: number) => new Date(`2026-08-16T09:${String(m).padStart(2, '0')}:00Z`);
+        await s.createOutboundDelivery(makeOutboundDelivery({ id: 'p1', eventId: 'e1', subscriptionId: 'sub-a', status: 'pending', createdAt: t(5) }));
+        await s.createOutboundDelivery(makeOutboundDelivery({ id: 'p2', eventId: 'e2', subscriptionId: 'sub-a', status: 'pending', createdAt: t(2) }));
+        await s.createOutboundDelivery(makeOutboundDelivery({ id: 'f1', eventId: 'e3', subscriptionId: 'sub-a', status: 'inflight', createdAt: t(1) }));
+        await s.createOutboundDelivery(
+          makeOutboundDelivery({ id: 'x1', eventId: 'e4', subscriptionId: 'sub-b', status: 'dead', finishedAt: t(9) }),
+        );
+        await s.createOutboundDelivery(
+          makeOutboundDelivery({ id: 'x2', eventId: 'e5', subscriptionId: 'ghost-sub', status: 'dead', finishedAt: t(3) }),
+        );
+        await s.createOutboundDelivery(
+          makeOutboundDelivery({ id: 'd1', eventId: 'e6', subscriptionId: 'sub-a', status: 'delivered', finishedAt: t(4) }),
+        );
+        const stats = await s.outboundStats();
+        expect(stats.pending).toBe(2);
+        expect(stats.inflight).toBe(1);
+        expect(stats.dead).toBe(2);
+        expect(stats.oldestPendingAt).toEqual(t(2));
+        expect(stats.oldestDeadAt).toEqual(t(3));
+        expect(stats.subscriptions).toBe(2);
+        // only non-zero keys — sub-a has dead=0 and must not appear; dangling ghost-sub must appear
+        expect(stats.deadBySubscription).toEqual({ 'sub-b': 1, 'ghost-sub': 1 });
+        expect('sub-a' in stats.deadBySubscription).toBe(false);
+        const sum = Object.values(stats.deadBySubscription).reduce((acc, n) => acc + n, 0);
+        expect(sum).toBe(stats.dead);
+      });
+    });
+
+    describe('pruneOutbound', () => {
+      it('prunes only terminal deliveries before the cutoff, then done events with no deliveries left', async () => {
+        const before = new Date('2026-08-16T09:00:00Z');
+        const old = new Date('2026-08-16T08:00:00Z');
+        const fresh = new Date('2026-08-16T09:30:00Z');
+
+        const ev = (id: string, over: Partial<OutboundEventRecord> = {}) =>
+          makeOutboundEvent({ id, createdAt: old, fanoutDone: true, ...over });
+        await s.appendOutboundEvent(ev('e-done')); // kept: still has a fresh delivered delivery
+        await s.appendOutboundEvent(ev('e-notdone', { fanoutDone: false })); // kept: fanout not done
+        await s.appendOutboundEvent(ev('e-dead')); // kept: has a dead delivery
+        await s.appendOutboundEvent(ev('e-fresh', { createdAt: fresh })); // kept: event too new
+        await s.appendOutboundEvent(ev('e-pruned-child')); // pruned after its terminal delivery goes
+        await s.appendOutboundEvent(ev('e-empty')); // pruned: done, no deliveries
+
+        const del = (id: string, eventId: string, over: Partial<OutboundDeliveryRecord> = {}) =>
+          makeOutboundDelivery({ id, eventId, subscriptionId: 'sub-1', ...over });
+        await s.createOutboundDelivery(del('d-old-delivered', 'e-pruned-child', { subscriptionId: 'sub-p1', status: 'delivered', finishedAt: old }));
+        await s.createOutboundDelivery(
+          del('d-old-cancelled', 'e-done', {
+            subscriptionId: 'sub-p2',
+            status: 'cancelled',
+            reason: 'subscription-disabled',
+            finishedAt: old,
+          }),
+        );
+        await s.createOutboundDelivery(del('d-old-discarded', 'e-done', { subscriptionId: 'sub-p3', status: 'discarded', finishedAt: old }));
+        await s.createOutboundDelivery(del('d-new-delivered', 'e-done', { subscriptionId: 'sub-p4', status: 'delivered', finishedAt: fresh }));
+        await s.createOutboundDelivery(del('d-old-dead', 'e-dead', { subscriptionId: 'sub-p5', status: 'dead', finishedAt: old }));
+        await s.createOutboundDelivery(del('d-old-pending', 'e-dead', { subscriptionId: 'sub-p6', status: 'pending', createdAt: old }));
+        await s.createOutboundDelivery(
+          del('d-old-inflight', 'e-dead', { subscriptionId: 'sub-p7', status: 'inflight', leaseToken: 'l', leaseUntil: fresh, createdAt: old }),
+        );
+
+        const result = await s.pruneOutbound({ eventsBefore: before, deliveriesBefore: before });
+        expect(result).toEqual({ deliveries: 3, events: 2 });
+        expect(await s.getOutboundDelivery('d-old-delivered')).toBeNull();
+        expect(await s.getOutboundDelivery('d-old-cancelled')).toBeNull();
+        expect(await s.getOutboundDelivery('d-old-discarded')).toBeNull();
+        expect(await s.getOutboundDelivery('d-new-delivered')).not.toBeNull();
+        expect(await s.getOutboundDelivery('d-old-dead')).not.toBeNull();
+        expect(await s.getOutboundDelivery('d-old-pending')).not.toBeNull();
+        expect(await s.getOutboundDelivery('d-old-inflight')).not.toBeNull();
+        // e-done keeps a fresh delivered delivery → kept; e-empty and e-pruned-child are gone
+        expect(await s.getOutboundEvent('e-done')).not.toBeNull();
+        expect(await s.getOutboundEvent('e-pruned-child')).toBeNull();
+        expect(await s.getOutboundEvent('e-empty')).toBeNull();
+        expect(await s.getOutboundEvent('e-notdone')).not.toBeNull();
+        expect(await s.getOutboundEvent('e-dead')).not.toBeNull();
+        expect(await s.getOutboundEvent('e-fresh')).not.toBeNull();
+      });
+    });
+
+    describe('listRuns({retryOf})', () => {
+      it('filters runs by their retry parent and countRuns honours it too', async () => {
+        await s.createRun(makeRun('r1', { retryOf: null }));
+        await s.createRun(makeRun('r2', { retryOf: 'r1' }));
+        await s.createRun(makeRun('r3', { retryOf: 'r1' }));
+        await s.createRun(makeRun('r4', { retryOf: 'r0' }));
+        const kids = await s.listRuns({ retryOf: 'r1' });
+        expect(kids.map((r) => r.id).sort()).toEqual(['r2', 'r3']);
+        expect(await s.countRuns({ retryOf: 'r1' })).toBe(2);
+        expect(await s.listRuns({ retryOf: 'nope' })).toEqual([]);
+        expect(await s.countRuns({ retryOf: 'nope' })).toBe(0);
       });
     });
   });

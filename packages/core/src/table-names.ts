@@ -20,6 +20,9 @@ export interface TableNamingOptions {
 /** sched's SQL tables (schema-qualified when a schema option is set). */
 const SCHED_TABLE_NAMES = [
   'sched_schema_version',
+  'outbound_subscriptions',
+  'outbound_events',
+  'outbound_deliveries',
   'source_task_drift',
   'scheduled_tasks',
   'source_tokens',
@@ -39,6 +42,15 @@ const SCHED_TABLE_NAMES = [
 
 /** sched's index/constraint names (prefixed, never schema-qualified). */
 const SCHED_OTHER_NAMES = [
+  'idx_outbound_subs_dedup',
+  'idx_outbound_events_type_at',
+  'idx_outbound_events_at',
+  'idx_outbound_events_fanout',
+  'idx_outbound_del_sub_at',
+  'idx_outbound_del_claim',
+  'idx_outbound_del_lease',
+  'idx_outbound_del_event',
+  'idx_outbound_del_event_sub',
   'idx_deliveries_webhook_received',
   'idx_source_audit_source_at',
   'idx_source_task_drift_scope',

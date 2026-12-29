@@ -8,9 +8,11 @@ import type { Schedule } from './human.js';
 import { assertValidInputSchema, validateInput } from './input-schema.js';
 import { MappingValidationError, validateFilter, validateTemplate } from './mapping.js';
 import { mirrorWebhookState } from './engine.js';
+import { OutboundError, validateOutboundSubscription } from './outbound/ssrf.js';
 import type { Storage } from './storage.js';
 import type {
   DisabledBy,
+  OutboundSubscriptionRecord,
   OverlapPolicy,
   RetryPolicy,
   RunStatus,
@@ -164,6 +166,26 @@ export interface TasksJsonFile {
    * `createDaemon({ alerts })` option overrides the file.
    */
   alerts?: AlertsConfig;
+  /**
+   * Optional file-managed outbound webhook subscriptions (canon §23 C12):
+   * runtime subscriptions are never touched by sync; env placeholders are
+   * resolved only in `secret` and header values.
+   */
+  subscriptions?: SubscriptionDeclaration[];
+}
+
+/** One `subscriptions[]` entry of tasks.json (canon §23 C12). */
+export interface SubscriptionDeclaration {
+  dedupKey: string;
+  url: string;
+  secret: string;
+  types: string[];
+  taskNames?: string[];
+  externalIds?: string[];
+  headers?: Record<string, string>;
+  allowPrivate?: boolean;
+  timeoutMs?: number;
+  paused?: boolean;
 }
 
 /** Runner-level sandbox ceiling from the `runners` block of tasks.json. */
@@ -722,8 +744,8 @@ export function toSchedules(defs: TaskDefinition[], now: Date, opts: { allowColo
   return out;
 }
 
-/** Read and parse a tasks.json file (path or file URL). */
-export async function loadTasksJson(path: string): Promise<TaskDefinition[]> {
+/** Read and validate the whole tasks.json document (tasks + top-level blocks). */
+export async function loadTasksJsonDocument(path: string): Promise<TasksJsonFile> {
   const raw = await readFile(path, 'utf8');
   const doc = JSON.parse(raw) as TasksJsonFile;
   if (!Array.isArray(doc.tasks)) throw new Error('tasks.json: expected a "tasks" array');
@@ -733,7 +755,12 @@ export async function loadTasksJson(path: string): Promise<TaskDefinition[]> {
     if (names.has(t.name)) throw new Error(`tasks.json: duplicate task name "${t.name}"`);
     names.add(t.name);
   }
-  return doc.tasks;
+  return doc;
+}
+
+/** Read and parse a tasks.json file (path or file URL). */
+export async function loadTasksJson(path: string): Promise<TaskDefinition[]> {
+  return (await loadTasksJsonDocument(path)).tasks;
 }
 
 /**
@@ -1117,5 +1144,277 @@ export async function syncTasks(storage: Storage, defs: TaskDefinition[], now: D
       updatedAt: now,
     });
     await mirrorWebhookState(storage, merged, 'webhook-disabled');
+  }
+}
+
+// --- outbound webhook subscriptions (canon §23 C12, task:6078) ---
+
+const SUBSCRIPTION_DECL_KEYS = new Set([
+  'dedupKey',
+  'url',
+  'secret',
+  'types',
+  'taskNames',
+  'externalIds',
+  'headers',
+  'allowPrivate',
+  'timeoutMs',
+  'paused',
+]);
+
+const SUBSCRIPTION_ROTATION_TTL_MS = 24 * 60 * 60 * 1000;
+
+/** Deterministic file subscription id: `sub_<sha256(dedupKey)[:24]>` (canon C12). */
+export function subscriptionIdFor(dedupKey: string): string {
+  return `sub_${createHash('sha256').update(dedupKey).digest('hex').slice(0, 24)}`;
+}
+
+function resolveSubscriptionEnv(
+  id: string,
+  where: string,
+  value: string,
+  env: NodeJS.ProcessEnv,
+): string {
+  if (!value.includes('${')) return value;
+  let leftover = value;
+  const resolved = value.replace(ENV_PLACEHOLDER_RE, (_m, name: string) => {
+    leftover = leftover.replace(`\${${name}}`, '');
+    const v = env[name];
+    if (v === undefined) failRoot(`outbound subscription ${id}: missing env ${name}`);
+    if (v === '') failRoot(`outbound subscription ${id}: empty env ${name}`);
+    return v;
+  });
+  if (leftover.includes('${')) {
+    failRoot(`outbound subscription ${id}: ${where} has a malformed environment placeholder (expected \${ENV_VAR})`);
+  }
+  return resolved;
+}
+
+/**
+ * Parse + validate the top-level `subscriptions[]` block (canon §23 C12).
+ * Whole list is validated eagerly: dedupKey trim/uniqueness/reserved
+ * (`alerts`, `alerts:*` → reserved-dedup-key), `${ENV}` only in secret and
+ * header values (missing env → fail-fast), then the C6 subscription validation.
+ */
+export function toOutboundSubscriptions(
+  raw: unknown,
+  now: Date,
+  env: NodeJS.ProcessEnv = process.env,
+): OutboundSubscriptionRecord[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) failRoot('"subscriptions" must be an array');
+  const out: OutboundSubscriptionRecord[] = [];
+  const seen = new Map<string, number>();
+  raw.forEach((entry, i) => {
+    const where = `subscriptions[${i}]`;
+    if (!isPlainObject(entry)) failRoot(`${where} must be an object`);
+    for (const key of Object.keys(entry)) {
+      if (!SUBSCRIPTION_DECL_KEYS.has(key)) failRoot(`${where}: unknown field "${key}"`);
+    }
+    if (!isNonEmptyString(entry.dedupKey)) failRoot(`${where}.dedupKey is required (non-empty string)`);
+    const dedupKey = entry.dedupKey.trim();
+    if (dedupKey.length === 0) failRoot(`${where}.dedupKey is required (non-empty string)`);
+    if (dedupKey === 'alerts' || dedupKey.startsWith('alerts:')) {
+      failRoot(`${where}.dedupKey "${dedupKey}": reserved-dedup-key`);
+    }
+    const dupIndex = seen.get(dedupKey);
+    if (dupIndex !== undefined) {
+      failRoot(
+        `duplicate subscriptions.dedupKey "${dedupKey}" in ${where} (also used by subscriptions[${dupIndex}])`,
+      );
+    }
+    seen.set(dedupKey, i);
+    const id = subscriptionIdFor(dedupKey);
+
+    if (typeof entry.url !== 'string') {
+      failRoot(`outbound subscription ${id}: invalid-url (url must be a string)`);
+    }
+    if (typeof entry.secret !== 'string' || entry.secret.length === 0) {
+      failRoot(`outbound subscription ${id}: invalid-secret (secret must be a non-empty string)`);
+    }
+    if (!Array.isArray(entry.types)) {
+      failRoot(`outbound subscription ${id}: invalid-type (types must be an array)`);
+    }
+    for (const listField of ['taskNames', 'externalIds'] as const) {
+      const list = entry[listField];
+      if (list !== undefined && list !== null && !Array.isArray(list)) {
+        failRoot(`outbound subscription ${id}: invalid-glob (${listField} must be an array)`);
+      }
+    }
+    if (entry.headers !== undefined && entry.headers !== null) {
+      if (!isPlainObject(entry.headers)) {
+        failRoot(`outbound subscription ${id}: invalid-header (headers must be an object)`);
+      }
+    }
+    if (entry.allowPrivate !== undefined && typeof entry.allowPrivate !== 'boolean') {
+      failRoot(`outbound subscription ${id}: invalid-url (allowPrivate must be a boolean)`);
+    }
+
+    const secret = resolveSubscriptionEnv(id, 'secret', entry.secret, env);
+    let headers: Record<string, string> | null = null;
+    if (isPlainObject(entry.headers)) {
+      headers = {};
+      for (const [name, value] of Object.entries(entry.headers)) {
+        if (typeof value !== 'string') {
+          failRoot(`outbound subscription ${id}: invalid-header (header value must be a string: ${name})`);
+        }
+        headers[name] = resolveSubscriptionEnv(id, `headers.${name}`, value, env);
+      }
+    }
+    const types = entry.types as string[];
+    const taskNames = (entry.taskNames ?? null) as string[] | null;
+    const externalIds = (entry.externalIds ?? null) as string[] | null;
+    const timeoutMs = (entry.timeoutMs ?? null) as number | null;
+    const allowPrivate = entry.allowPrivate === true;
+    try {
+      validateOutboundSubscription({
+        url: entry.url,
+        secret,
+        timeoutMs,
+        types,
+        taskNames,
+        externalIds,
+        headers,
+        allowPrivate,
+      });
+    } catch (err) {
+      if (err instanceof OutboundError) {
+        failRoot(`outbound subscription ${id}: ${err.code} (${err.message})`);
+      }
+      throw err;
+    }
+    out.push({
+      id,
+      url: entry.url,
+      secret,
+      previousSecret: null,
+      previousSecretExpiresAt: null,
+      types: [...types],
+      taskNames: taskNames === null ? null : [...taskNames],
+      externalIds: externalIds === null ? null : [...externalIds],
+      headers,
+      allowPrivate,
+      timeoutMs,
+      paused: entry.paused === true,
+      disabled: false,
+      disabledBy: null,
+      disabledAt: null,
+      enabledAt: now,
+      lastDeliveredAt: null,
+      preset: null,
+      presetConfig: null,
+      fileManaged: true,
+      dedupKey,
+      createdAt: now,
+      updatedAt: now,
+    });
+  });
+  return out;
+}
+
+/**
+ * Reconcile file-managed outbound subscriptions with the tasks.json
+ * `subscriptions[]` block (canon §23 C12/C7): validate the whole file first
+ * (fail-fast before any DB write), upsert fields preserving createdAt /
+ * previousSecret / lastDeliveredAt, removed → disabledBy:'sync' + pending
+ * cancelled, returning → lift sync-disable with enabledAt=now, url/secret
+ * change lifts auto|gone, operator stop untouched, secret change rotates via
+ * rotateOutboundSecret (one retry, then log+skip), runtime rows untouched.
+ */
+export async function syncOutboundSubscriptions(
+  storage: Storage,
+  declarations: unknown,
+  now: Date,
+  env: NodeJS.ProcessEnv = process.env,
+  log: (message: string) => void = (message) => console.error(message),
+): Promise<void> {
+  const desired = toOutboundSubscriptions(declarations, now, env);
+  const desiredIds = new Set(desired.map((s) => s.id));
+  const existing = await storage.listOutboundSubscriptions();
+
+  for (const cur of existing) {
+    if (!cur.fileManaged) continue;
+    if (desiredIds.has(cur.id)) continue;
+    if (cur.disabled) continue;
+    const won = await storage.updateOutboundSubscription(cur.id, {
+      expect: { disabled: false },
+      patch: { disabled: true, disabledBy: 'sync', disabledAt: now, updatedAt: now },
+    });
+    if (won) {
+      await storage.cancelPendingOutboundDeliveries({
+        subscriptionId: cur.id,
+        now,
+        reason: 'subscription-disabled',
+      });
+    }
+  }
+
+  for (const decl of desired) {
+    const cur = await storage.getOutboundSubscription(decl.id);
+    if (!cur) {
+      await storage.upsertOutboundSubscription(decl);
+      continue;
+    }
+    if (!cur.fileManaged) continue; // runtime row with a colliding id — never touched
+    const secretChanged = cur.secret !== decl.secret;
+    let base = cur;
+    if (secretChanged) {
+      let rotated = await storage.rotateOutboundSecret(cur.id, {
+        expectSecret: cur.secret,
+        newSecret: decl.secret,
+        previousSecret: cur.secret,
+        previousSecretExpiresAt: new Date(now.getTime() + SUBSCRIPTION_ROTATION_TTL_MS),
+        updatedAt: now,
+      });
+      if (!rotated) {
+        const fresh = await storage.getOutboundSubscription(cur.id);
+        if (fresh && fresh.secret !== decl.secret) {
+          base = fresh;
+          rotated = await storage.rotateOutboundSecret(cur.id, {
+            expectSecret: fresh.secret,
+            newSecret: decl.secret,
+            previousSecret: fresh.secret,
+            previousSecretExpiresAt: new Date(now.getTime() + SUBSCRIPTION_ROTATION_TTL_MS),
+            updatedAt: now,
+          });
+        } else if (fresh) {
+          // another writer already rotated to the file secret — nothing left to do
+          base = fresh;
+          rotated = true;
+        }
+      }
+      if (!rotated) {
+        log(`sched: outbound subscription ${cur.id}: secret rotation CAS conflict — skip`);
+        continue;
+      }
+      base = (await storage.getOutboundSubscription(cur.id)) ?? base;
+    }
+
+    const patch: Partial<Omit<OutboundSubscriptionRecord, 'id' | 'createdAt'>> = {
+      url: decl.url,
+      types: decl.types,
+      taskNames: decl.taskNames,
+      externalIds: decl.externalIds,
+      headers: decl.headers,
+      allowPrivate: decl.allowPrivate,
+      timeoutMs: decl.timeoutMs,
+      paused: decl.paused,
+      fileManaged: true,
+      dedupKey: decl.dedupKey,
+      updatedAt: now,
+    };
+    if (base.disabled) {
+      const syncDisabled = base.disabledBy === 'sync';
+      const autoGoneRecover =
+        (base.disabledBy === 'auto' || base.disabledBy === 'gone') &&
+        (cur.url !== decl.url || secretChanged);
+      if (syncDisabled || autoGoneRecover) {
+        patch.disabled = false;
+        patch.disabledBy = null;
+        patch.disabledAt = null;
+        patch.enabledAt = now;
+      }
+    }
+    await storage.updateOutboundSubscription(cur.id, { patch });
   }
 }
