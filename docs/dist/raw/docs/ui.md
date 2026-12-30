@@ -250,7 +250,7 @@ locally with `sched audit prune --before <ISO-8601>`.
 **Monitor and Access screens.** Overview, Webhooks and Tokens are real screens
 at `/overview`, `/webhooks`, `/tokens` (standalone pages, not registry items).
 
-- **Overview** (`Monitor`, see [Overview](/docs/ui/overview)) — the composition “is sched alive” page: health badge
+- **Overview** (`Monitor`) — the composition “is sched alive” page: health badge
 (`GET /health`, version or `unreachable`), queue state (`GET /queue`) with
 pause/resume for `operator`+ (disabled for viewers), what runs right now
 (`GET /runs?status=running`), how many runs wait (`status=queued`), failures started
