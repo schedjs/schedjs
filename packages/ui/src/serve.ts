@@ -161,7 +161,7 @@ function buildHandler(
     // SPA fallback (decision:125): known History API route prefixes
     // (/runs, /access/users, …) get index.html with 200 so deep links and
     // refresh work; anything else (missing assets, unknown paths) answers 404.
-    const isSpaRoute = /^\/(overview|runs|schedules|tasks|sources|webhooks|tokens|access)(\/|$)/.test(relPath);
+    const isSpaRoute = /^\/(overview|runs|schedules|tasks|sources|webhooks|outbound|tokens|access)(\/|$)/.test(relPath);
     if (isSpaRoute) {
       const indexPath = normalize(resolve(adminRoot, './index.html'));
       if (existsSync(indexPath) && statSync(indexPath).isFile()) {

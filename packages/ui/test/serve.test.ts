@@ -131,7 +131,16 @@ describe('sched-ui serve', () => {
 
   it('SPA fallback: History API deep links get index.html 200, missing assets still 404', async () => {
     const base = await startServe(await startDaemonStub());
-    for (const path of ['/runs', '/schedules', '/access/users', '/access/keys', '/access/users/john.doe']) {
+    for (const path of [
+      '/runs',
+      '/schedules',
+      '/outbound/subscriptions',
+      '/outbound/deliveries/dlv_1',
+      '/outbound/events',
+      '/access/users',
+      '/access/keys',
+      '/access/users/john.doe',
+    ]) {
       const res = await fetch(base + path);
       expect(res.status, path).toBe(200);
       expect(res.headers.get('content-type')).toContain('text/html');

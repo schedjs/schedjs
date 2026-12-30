@@ -175,13 +175,16 @@ answers `403 { "error": "csrf" }`.
 
 **Navigation (History API).** Screens are real views, not hash anchors: the shell
 uses `history.pushState` / `popstate` with paths `/runs`, `/schedules`, `/tasks`,
-`/sources`, `/overview`, `/webhooks`, `/tokens`, `/access/users`, `/access/keys`,
-`/access/audit` and a sidebar grouped Monitor / Configure / Access / Admin. The
+`/sources`, `/overview`, `/webhooks`, `/outbound/subscriptions`,
+`/outbound/deliveries`, `/outbound/events`, `/tokens`, `/access/users`,
+`/access/keys`, `/access/audit` (detail pages add `/:id`) and a sidebar grouped
+Monitor / Configure / Access / Admin. The
 sidebar has the app name on top and the user menu at the bottom, and collapses
 to an icon rail with the header trigger (state remembered in `localStorage`).
 Only the active view renders. Legacy `#runs`-style links are rewritten to `/runs`.
-`sched-ui serve` answers any non-asset GET with `index.html` (200, `no-store`), so
-deep links and refresh work; missing asset files still return 404. Embedded
+`sched-ui serve` answers GET on a known History API route with `index.html`
+(200, `no-store`), so deep links and refresh work; missing asset files and
+unknown paths still return 404. Embedded
 mounts must do the same fallback and set the SPA base via `?base=/sched` (or it is
 derived from `?api=/sched/api`); the app injects `<base>` before loading assets so
 `./assets/*` resolve on deep links.

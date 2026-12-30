@@ -1304,13 +1304,15 @@ export function AdminApp({ config }: { config: AppConfig }) {
           outboundError={outboundStatsError}
         />
       ) : null}
-      {route === 'webhooks' ? <WebhookTabs active="incoming" /> : null}
-      {onOutboundRoute ? <WebhookTabs active="outgoing" /> : null}
-      {onOutboundRoute ? (
-        <OutboundSubTabs
-          active={route === 'outbound/deliveries' ? 'deliveries' : route === 'outbound/events' ? 'events' : 'subscriptions'}
-        />
-      ) : null}
+      {route === 'webhooks' || onOutboundRoute ? (
+        <div className="flex flex-col gap-3">
+          {route === 'webhooks' ? <WebhookTabs active="incoming" /> : null}
+          {onOutboundRoute ? <WebhookTabs active="outgoing" /> : null}
+          {onOutboundRoute ? (
+            <OutboundSubTabs
+              active={route === 'outbound/deliveries' ? 'deliveries' : route === 'outbound/events' ? 'events' : 'subscriptions'}
+            />
+          ) : null}
       {route === 'outbound/subscriptions' && detailId === 'new' ? (
         <OutboundSubscriptionNewView
           eventTypes={outboundEventTypes}
@@ -1428,6 +1430,8 @@ export function AdminApp({ config }: { config: AppConfig }) {
           onAction={(id, action) => void webhookAction(id, action)}
           onRotate={(id, secret) => void rotateWebhookSecret(id, secret)}
         />
+      ) : null}
+        </div>
       ) : null}
       {route === 'tokens' && isAdmin && detailId === 'new' ? (
         <TokenNewView

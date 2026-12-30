@@ -38,6 +38,51 @@ export function AppLink({ target, children }: { target: string; children: ReactN
   );
 }
 
+/** Section tab bar: route links in the keyframery/shadcn pill-tabs look (same surface as SegmentedControl). */
+export function TabNav({
+  testId,
+  label,
+  tabs,
+}: {
+  testId: string;
+  label: string;
+  tabs: Array<{ target: string; label: string; active: boolean }>;
+}) {
+  const nav = useContext(NavContext);
+  return (
+    <nav
+      data-testid={testId}
+      aria-label={label}
+      className={
+        'inline-flex w-fit flex-wrap items-stretch gap-0.5 rounded-xl bg-muted p-1 ' +
+        'shadow-[inset_0_1px_2px_rgb(0_0_0/0.07),inset_0_0_0_1px_rgb(0_0_0/0.035)] ' +
+        'dark:shadow-[inset_0_1px_2px_rgb(0_0_0/0.5),inset_0_0_0_1px_rgb(255_255_255/0.04)]'
+      }
+    >
+      {tabs.map((tab) => (
+        <a
+          key={tab.target}
+          href={routePath(nav.appBase, tab.target)}
+          aria-current={tab.active ? 'page' : undefined}
+          className={
+            'relative inline-flex h-8 shrink-0 items-center justify-center rounded-[9px] px-3 text-[13px] leading-none font-medium whitespace-nowrap select-none outline-none transition-colors ' +
+            'focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background ' +
+            (tab.active
+              ? 'bg-background text-foreground shadow-[0_0_0_1px_rgb(0_0_0/0.06),0_1px_1px_rgb(0_0_0/0.05),0_3px_6px_-2px_rgb(0_0_0/0.1)] dark:bg-accent dark:shadow-[0_0_0_1px_rgb(255_255_255/0.07),inset_0_1px_0_rgb(255_255_255/0.08),0_2px_6px_-1px_rgb(0_0_0/0.6)]'
+              : 'text-muted-foreground hover:text-foreground')
+          }
+          onClick={(e: { preventDefault: () => void }) => {
+            e.preventDefault();
+            nav.go(tab.target);
+          }}
+        >
+          {tab.label}
+        </a>
+      ))}
+    </nav>
+  );
+}
+
 /** First-column entity link: name -> /<route>/<id>. */
 export function EntityLink({ route, id, children }: { route: string; id: string; children: ReactNode }) {
   return <AppLink target={entityPath(route as never, id)}>{children}</AppLink>;

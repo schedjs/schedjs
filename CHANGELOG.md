@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.3.1] — 2026-12-30
+
+ui 1.3.1
+
+### Fixed
+
+- **Admin UI pill tabs** — the Webhooks section tabs (`Incoming | Outgoing`)
+  and the Outgoing sub-tabs (`Subscriptions | Deliveries | Events`) render as
+  pill tabs in the keyframery/shadcn style, with no extra gap between the tab
+  rows and the content card.
+- **Deep links for outgoing webhooks** — `/outbound/subscriptions`,
+  `/outbound/deliveries/:id` and `/outbound/events` are now part of the History
+  API SPA fallback in `@schedjs/ui`'s `serve` and the custom single-binary
+  entry; refreshing those URLs no longer answers `not found`.
+
 ## [0.65.0] — 2026-12-29
 
 core 0.65.0 · storage-mongo 0.10.0 · storage-mysql 0.10.0 · storage-postgres 0.10.0 · admin-api 0.10.0 · mcp 0.9.0 · ui-headless 1.0.1 · ui 1.3.0 · daemon 0.17.1 · cli 0.4.4

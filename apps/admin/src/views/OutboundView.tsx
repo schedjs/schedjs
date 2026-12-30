@@ -19,7 +19,7 @@ import type {
 } from '../adapter.js';
 import { Alert } from '../components/alert.js';
 import { useDebounced } from '../components/use-debounced.js';
-import { AppLink, DetailScreen, EntityLink, Facts, ListScreen, NavContext, PagedTable } from '../components/screen.js';
+import { DetailScreen, EntityLink, Facts, ListScreen, NavContext, PagedTable, TabNav } from '../components/screen.js';
 import { CreateDialog, DialogActions } from '../components/dialog.js';
 import { IssuedSecret } from '../components/issued-secret.js';
 
@@ -28,31 +28,29 @@ const DELIVERY_STATUSES = ['pending', 'inflight', 'delivered', 'dead', 'cancelle
 /** Webhooks section tabs: Incoming (existing surface) | Outgoing (outbound webhooks). */
 export function WebhookTabs({ active }: { active: 'incoming' | 'outgoing' }) {
   return (
-    <nav data-testid="webhook-tabs" aria-label="Webhooks sections" className="mb-4 flex flex-wrap items-center gap-3">
-      <AppLink target="webhooks">
-        <span className={active === 'incoming' ? 'underline' : ''}>Incoming</span>
-      </AppLink>
-      <AppLink target="outbound/subscriptions">
-        <span className={active === 'outgoing' ? 'underline' : ''}>Outgoing</span>
-      </AppLink>
-    </nav>
+    <TabNav
+      testId="webhook-tabs"
+      label="Webhooks sections"
+      tabs={[
+        { target: 'webhooks', label: 'Incoming', active: active === 'incoming' },
+        { target: 'outbound/subscriptions', label: 'Outgoing', active: active === 'outgoing' },
+      ]}
+    />
   );
 }
 
 /** Outgoing sub-navigation: Subscriptions | Deliveries | Events. */
 export function OutboundSubTabs({ active }: { active: 'subscriptions' | 'deliveries' | 'events' }) {
   return (
-    <nav data-testid="outbound-tabs" aria-label="Outbound sections" className="mb-4 flex flex-wrap items-center gap-3">
-      <AppLink target="outbound/subscriptions">
-        <span className={active === 'subscriptions' ? 'underline' : ''}>Subscriptions</span>
-      </AppLink>
-      <AppLink target="outbound/deliveries">
-        <span className={active === 'deliveries' ? 'underline' : ''}>Deliveries</span>
-      </AppLink>
-      <AppLink target="outbound/events">
-        <span className={active === 'events' ? 'underline' : ''}>Events</span>
-      </AppLink>
-    </nav>
+    <TabNav
+      testId="outbound-tabs"
+      label="Outbound sections"
+      tabs={[
+        { target: 'outbound/subscriptions', label: 'Subscriptions', active: active === 'subscriptions' },
+        { target: 'outbound/deliveries', label: 'Deliveries', active: active === 'deliveries' },
+        { target: 'outbound/events', label: 'Events', active: active === 'events' },
+      ]}
+    />
   );
 }
 
