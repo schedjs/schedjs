@@ -54,6 +54,7 @@
 - [Input](https://schedjs.github.io/schedjs/raw/docs/ui/input.md): Text input and input group with clear button, on @ui-sdk/core input.
 - [Outbound deliveries](https://schedjs.github.io/schedjs/raw/docs/ui/outbound-deliveries.md): Outgoing webhook delivery log: subscription/status/event-type filters, rows with attempts and last response, detail with event payload and attempt log as text, resubmit/discard for dead deliveries.
 - [Outbound subscriptions](https://schedjs.github.io/schedjs/raw/docs/ui/outbound-subscriptions.md): Outgoing webhook subscriptions: URL, event types, state badges, dead counter, secret status, lifecycle actions (pause/resume/disable/enable/rotate/delete) and file-managed rows without mutations.
+- [Overview](https://schedjs.github.io/schedjs/raw/docs/ui/overview.md): Admin UI Overview screen — health, queue control, running and queued runs, last-24h failures, source drift and outgoing-webhook DLQ counters.
 - [Queue health](https://schedjs.github.io/schedjs/raw/docs/ui/queue-health.md): Queue state panel: active/queued/concurrency, paused badge, progress stripe, pause/resume callbacks, loading/empty/error/disabled states.
 - [Run log](https://schedjs.github.io/schedjs/raw/docs/ui/run-log.md): Virtualized run log viewer: 10k lines windowed, follow toggle, load more, loading/empty/error states.
 - [Run status](https://schedjs.github.io/schedjs/raw/docs/ui/run-status.md): Status badge for a sched run: five statuses, attempt/retry, optional progress, size and state variants.

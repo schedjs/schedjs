@@ -7,11 +7,12 @@ against in the Node ecosystem: **BullMQ** — plus its commercial tier **BullMQ-
 **Bull**, **Kue**, **Bee**, **pg-boss** and **Agenda**.
 
 A note on honesty before the table: our own column is written from sched's own code and
-docs. The columns for the other projects are taken from two published comparison charts —
+docs, re-verified on **2026-12-30** (wave 0.65.0 / daemon 0.17.1). The columns for the
+other projects are taken from two published comparison charts —
 [Agenda's](https://github.com/agenda/agenda#feature-comparison) (which credits the
 [Bull](https://www.npmjs.com/package/bull#feature-comparison) maintainers for the original)
 and [BullMQ's](https://github.com/taskforcesh/bullmq#feature-comparison) — plus package
-metadata from npm, all checked on **2026-09-19**. Where a chart was silent, the cell is
+metadata from npm, all checked on **2026-12-30**. Where a chart was silent, the cell is
 left empty rather than guessed: an empty cell means *unknown / not claimed*, not *no*.
 
 ## Backends, status and license
@@ -104,7 +105,7 @@ left empty rather than guessed: an empty cell means *unknown / not claimed*, not
     </td>
     
     <td>
-      active
+      0.65.0 wave (daemon 0.17.1, 2026-12-29)
     </td>
     
     <td>
@@ -112,7 +113,7 @@ left empty rather than guessed: an empty cell means *unknown / not claimed*, not
     </td>
     
     <td>
-      2026-09-18
+      2026-12-30
     </td>
     
     <td>
@@ -128,11 +129,11 @@ left empty rather than guessed: an empty cell means *unknown / not claimed*, not
     </td>
     
     <td>
-      2026-09-18
+      2026-12-17
     </td>
     
     <td>
-      2026-07-21
+      2026-12-09
     </td>
   </tr>
   
@@ -220,9 +221,9 @@ three as legacy.
 
 ## Features
 
-Rows in the first block come from the two charts above; the second block holds the
-capabilities we could not fill from a published chart, so only sched's column is filled
-there.
+Rows in the first block come from the two charts above (sched's cells re-verified against
+its code and docs on 2026-12-30); the second block holds the capabilities we could not
+fill from a published chart, so only sched's column is filled there.
 
 <table>
 <thead>
@@ -426,7 +427,7 @@ there.
     </td>
     
     <td>
-      
+      ✓³
     </td>
     
     <td>
@@ -502,7 +503,7 @@ there.
     </td>
     
     <td>
-      
+      ~⁴
     </td>
     
     <td>
@@ -574,7 +575,7 @@ there.
   
   <tr>
     <td>
-      Sandboxed worker
+      Sandboxed worker²
     </td>
     
     <td>
@@ -1316,7 +1317,7 @@ there.
   
   <tr>
     <td>
-      Polyglot workers (HTTP / Docker / SSH / process)
+      Polyglot workers (HTTP / Docker / SSH / process / MCP)
     </td>
     
     <td>
@@ -1476,7 +1477,247 @@ there.
   
   <tr>
     <td>
-      Incoming webhooks (HMAC verifiers, filter/template mapping)
+      Incoming webhooks (HMAC verifiers, filter/template mapping, journal, tokens, per-IP rate limit)
+    </td>
+    
+    <td>
+      ✓
+    </td>
+    
+    <td>
+      
+    </td>
+    
+    <td>
+      
+    </td>
+    
+    <td>
+      
+    </td>
+    
+    <td>
+      
+    </td>
+    
+    <td>
+      
+    </td>
+    
+    <td>
+      
+    </td>
+    
+    <td>
+      
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      Outgoing webhooks (signed events, retries, DLQ, resubmit/discard)
+    </td>
+    
+    <td>
+      ✓
+    </td>
+    
+    <td>
+      
+    </td>
+    
+    <td>
+      
+    </td>
+    
+    <td>
+      
+    </td>
+    
+    <td>
+      
+    </td>
+    
+    <td>
+      
+    </td>
+    
+    <td>
+      
+    </td>
+    
+    <td>
+      
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      Task sources (external <code>
+        sched.manifest/v1
+      </code>
+      
+       manifests)
+    </td>
+    
+    <td>
+      ✓
+    </td>
+    
+    <td>
+      
+    </td>
+    
+    <td>
+      
+    </td>
+    
+    <td>
+      
+    </td>
+    
+    <td>
+      
+    </td>
+    
+    <td>
+      
+    </td>
+    
+    <td>
+      
+    </td>
+    
+    <td>
+      
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      Secret store (<code>
+        secret:
+      </code>
+      
+       refs, AES-256-GCM, rotation)
+    </td>
+    
+    <td>
+      ✓
+    </td>
+    
+    <td>
+      
+    </td>
+    
+    <td>
+      
+    </td>
+    
+    <td>
+      
+    </td>
+    
+    <td>
+      
+    </td>
+    
+    <td>
+      
+    </td>
+    
+    <td>
+      
+    </td>
+    
+    <td>
+      
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      Runtime ceiling policy (global + per-source)
+    </td>
+    
+    <td>
+      ✓
+    </td>
+    
+    <td>
+      
+    </td>
+    
+    <td>
+      
+    </td>
+    
+    <td>
+      
+    </td>
+    
+    <td>
+      
+    </td>
+    
+    <td>
+      
+    </td>
+    
+    <td>
+      
+    </td>
+    
+    <td>
+      
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      Input schema validation (<code>
+        inputSchema
+      </code>
+      
+      )
+    </td>
+    
+    <td>
+      ✓
+    </td>
+    
+    <td>
+      
+    </td>
+    
+    <td>
+      
+    </td>
+    
+    <td>
+      
+    </td>
+    
+    <td>
+      
+    </td>
+    
+    <td>
+      
+    </td>
+    
+    <td>
+      
+    </td>
+    
+    <td>
+      
+    </td>
+  </tr>
+  
+  <tr>
+    <td>
+      Access control: users, API keys, roles, audit log
     </td>
     
     <td>
@@ -1526,12 +1767,29 @@ such isolation; its sandbox is a *policy*: each run is checked against
 [`allowedTools`](security) (an allowlist of commands, images or MCP `server:tool` specs)
 before it is allowed to spawn. That is why the allowlist appears as its own row.
 
+³ **Global events, sched's flavour.** In the charts this row means an in-process event
+emitter over all queues. sched emits every run, schedule, queue, sync and subscription
+event durably into the outgoing-webhook journal (12 event types, signed POSTs with retries
+and a DLQ — see [Outgoing webhooks](outbound-webhooks)) and exposes in-process hooks
+(`onRunFinal`, engine `onEvent`, `createEventLogger`) for your own listeners.
+
+⁴ **Deduplication, sched's flavour.** sched has no debounce window on an enqueued job.
+What it has: `dedupKey` as the idempotent upsert key for schedules, incoming webhooks and
+outbound subscriptions; idempotent dispatch via `x-sched-run-id`; and derived event ids
+(`evt_<hash>`) so a re-emitted event is a no-op for receivers.
+
 ## What the table does not say
 
 - **Schedulers versus queues.** sched and Agenda are cron schedulers with a job queue
 attached. BullMQ, Bull and Bee are queues that also happen to support repeatable jobs.
 If your unit of work is "a message that must be consumed fast and exactly once", that is
 their home ground, not ours.
+- **"Dead letter queue" means job-level.** That row stays empty for sched: failed *jobs*
+are retried or end as `failed` runs you can inspect and retry; sched's DLQ is for
+**outgoing webhook deliveries** (resubmit/discard), which is a different thing.
+- **Task definitions are a surface of their own.** sched can pull `sched.manifest/v1`
+manifests from external task sources with digest sync, drift accept/reject, pinning,
+runtime ceilings and `secret:` refs — none of the comparison projects ship that model.
 - **The paid line.** BullMQ-Pro's ticks are commercial features of that package. The UI
 rows are also not always in the box: Agenda's UI is the separate
 [Agendash](https://github.com/agenda/agenda/tree/main/packages/agendash) package, and
@@ -1558,4 +1816,4 @@ different class of tool entirely.
 - BullMQ's feature comparison chart — [https://github.com/taskforcesh/bullmq#feature-comparison](https://github.com/taskforcesh/bullmq#feature-comparison)
 - pg-boss README (cron/RRULE, maintenance model) — [https://github.com/timgit/pg-boss](https://github.com/timgit/pg-boss)
 - Release dates and licenses — npm registry metadata for `bullmq`, `bull`, `kue`,
-`bee-queue`, `pg-boss`, `agenda`, checked 2026-09-19.
+`bee-queue`, `pg-boss`, `agenda`, checked 2026-12-30.
