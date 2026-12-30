@@ -42,6 +42,7 @@
 - [Task sources (sources)](https://schedjs.github.io/schedjs/raw/docs/sources.md): Connect task definitions from an external manifest — sched.manifest/v1, transports, sync states, ownership, ceilings and secrets, all without a restart
 - [UI probe](https://schedjs.github.io/schedjs/raw/docs/ui-probe.md): Probe: a Vue component on @ui-sdk/vue inside Docus (checks SSR, hydration and the agent bridge)
 - [UI registry: token bridge](https://schedjs.github.io/schedjs/raw/docs/ui-tokens.md): Recipe for the shadcn ↔ Nuxt UI (or custom theme) token bridge: import @ui-sdk/core/layer.css first and map shadcn names onto theme variables with @theme inline.
+- [Overview](https://schedjs.github.io/schedjs/raw/docs/ui/overview.md): How the sched admin UI is built — a shadcn-compatible registry of React and Vue source items on the @ui-sdk engine and the @schedjs/ui-headless domain layer.
 - [Alert](https://schedjs.github.io/schedjs/raw/docs/ui/alert.md): Destructive alert surface — one error look for app and item errors (role=alert, warning icon, red-tinted box).
 - [Badge](https://schedjs.github.io/schedjs/raw/docs/ui/badge.md): Status badge with status dot, count and semantic tone variants (secondary = neutral/paused, success, warning, destructive, info; outline/default kept for compat).
 - [Button](https://schedjs.github.io/schedjs/raw/docs/ui/button.md): Button with variants, sizes and pending state, on @ui-sdk/core button.
@@ -54,7 +55,6 @@
 - [Input](https://schedjs.github.io/schedjs/raw/docs/ui/input.md): Text input and input group with clear button, on @ui-sdk/core input.
 - [Outbound deliveries](https://schedjs.github.io/schedjs/raw/docs/ui/outbound-deliveries.md): Outgoing webhook delivery log: subscription/status/event-type filters, rows with attempts and last response, detail with event payload and attempt log as text, resubmit/discard for dead deliveries.
 - [Outbound subscriptions](https://schedjs.github.io/schedjs/raw/docs/ui/outbound-subscriptions.md): Outgoing webhook subscriptions: URL, event types, state badges, dead counter, secret status, lifecycle actions (pause/resume/disable/enable/rotate/delete) and file-managed rows without mutations.
-- [Overview](https://schedjs.github.io/schedjs/raw/docs/ui/overview.md): How the sched admin UI is built — a shadcn-compatible registry of React and Vue source items on the @ui-sdk engine and the @schedjs/ui-headless domain layer.
 - [Queue health](https://schedjs.github.io/schedjs/raw/docs/ui/queue-health.md): Queue state panel: active/queued/concurrency, paused badge, progress stripe, pause/resume callbacks, loading/empty/error/disabled states.
 - [Run log](https://schedjs.github.io/schedjs/raw/docs/ui/run-log.md): Virtualized run log viewer: 10k lines windowed, follow toggle, load more, loading/empty/error states.
 - [Run status](https://schedjs.github.io/schedjs/raw/docs/ui/run-status.md): Status badge for a sched run: five statuses, attempt/retry, optional progress, size and state variants.

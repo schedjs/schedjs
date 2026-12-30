@@ -103,6 +103,9 @@
     <loc>/docs/ui-tokens</loc>
   </url>
   <url>
+    <loc>/docs/ui/overview</loc>
+  </url>
+  <url>
     <loc>/docs/ui/alert</loc>
   </url>
   <url>
@@ -137,9 +140,6 @@
   </url>
   <url>
     <loc>/docs/ui/outbound-subscriptions</loc>
-  </url>
-  <url>
-    <loc>/docs/ui/overview</loc>
   </url>
   <url>
     <loc>/docs/ui/queue-health</loc>
